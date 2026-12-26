@@ -82,6 +82,7 @@ typedef struct {
    mp_acc center, depth;         /* CNTR, DEP after the 2% glide (24.24) */
    int32_t span;                 /* DEP x (1 - |CNTR|) at the last block */
    int32_t width;                /* WID after the glide */
+   int32_t ye4[12];           /* WID sine ramp beyond the end of the EQ */
    int32_t rot_cos, rot_sin;     /* the WID rotation at the last block */
    int32_t feedback;             /* 2 x FB - 1 at the last block */
    int32_t ap[2][MP_STAGES + 1]; /* per channel: last allpass input, last output of each stage */
@@ -105,7 +106,7 @@ static void mp_ramp(mp_acc from, int32_t to, int32_t ramp[MP_FRAMES]) {
 
 /* One 16-frame block. ctl: the block words of CNTR DEP SPD MIX FB WID INP. */
 static void mp_block(MonoPhaser *p, const int32_t ctl[MP_CONTROLS],
-                     const int32_t in[2][MP_FRAMES], int32_t out[2][MP_FRAMES]) {
+                     const int32_t in[2][MP_FRAMES], int32_t out[2][MP_FRAMES], int32_t *work) {
    int32_t dry[2][MP_FRAMES], lfo[2][MP_FRAMES], rc[MP_FRAMES], rs[MP_FRAMES], span[MP_FRAMES], fb[MP_FRAMES];
 
    const int32_t gain = mp_sat(mp_mpy(ctl[MP_INPUT], ctl[MP_INPUT]));
@@ -136,6 +137,7 @@ static void mp_block(MonoPhaser *p, const int32_t ctl[MP_CONTROLS],
    p->rot_sin = !p->wide && k < 0 ? 0 : xr_signed_phase(mp_sine, k);
    p->rot_cos = xr_signed_phase(mp_sine, k + 0x800);
    mp_ramp(mp_w(old_s), p->rot_sin, rs);
+   memcpy(p->ye4, rs + 4, sizeof p->ye4);
    mp_ramp(mp_w(old_c), p->rot_cos, rc);
    for (int i = 0; i < MP_FRAMES; ++i) {
       lfo[0][i] = mp_sat(mp_mpy(rc[i], cs[i]) + mp_mpy(rs[i], sn[i]));
@@ -169,9 +171,16 @@ static void mp_block(MonoPhaser *p, const int32_t ctl[MP_CONTROLS],
             v = y;
          }
          m[MP_STAGES] = v;
+         if (work && c == 1) work[0x21 + i] = m[0];
          const int32_t wet = mp_sat(mp_mpy(0x5a8241, dry[c][i]) + mp_mpy(0x5a8241, v));
+         if (work) work[0x60 + 16*c + i] = wet;
          out[c][i] = mp_sat(mp_mpy(keep, dry[c][i]) + mp_mpy(mix, wet));
       }
+   }
+   if (work) {
+      memcpy(work + 0x31, p->ap[1] + 1, MP_STAGES * sizeof *work);
+      memcpy(work + 0x37, lfo[1] + 7, 9 * sizeof *work);
+      memcpy(work + 0xe0, span, sizeof span);
    }
 }
 

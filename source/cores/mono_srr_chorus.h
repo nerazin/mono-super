@@ -17,8 +17,8 @@
  * phase halves every block. After SRR drops, the phase can pass the new step
  * and the next block reads below its down-rate buffer, partly outside SRR's
  * memory, where the unit holds its filter's, EQ's and delay's working data.
- * This core keeps SRR's memory layout (X:$0..$fe) with the stores' timing and
- * reads those other stages' words as 0.
+ * Super keeps that working area per group of three tracks, including the
+ * previous delay pass and the samples written by the current machine.
  *
  * Chorus (SWAVE ENS's hook P:$145c48, which runs right after SRR). A mono sum
  * goes into a delay of 1024 samples, read at 400 +- 340 samples by two LFOs a
@@ -43,7 +43,7 @@
 #define SR_FRAMES 16
 #define SR_ONE 0x7fffff
 #define SR_GATE 64     /* blocks before the chorus's wet comes in */
-#define SR_MEM 0xff    /* X:$0..$fe: SRR's buffers ($0..$45), positions ($80..$90) and step ($fe) */
+#define SR_MEM 256     /* X:$0..$ff, shared by the signal path */
 
 enum { SR_SRR, SR_CHRL, SR_CHRW, SR_CONTROLS };   /* EFX SRR, ENS's CHRL and CHRW */
 
@@ -111,12 +111,12 @@ static void sr_tables(void) {
 
 typedef struct {
    /* SRR */
-   int32_t mem[SR_MEM];          /* X:$0..: input L (17) and R (17), the down-rate L (18) and R (18), ..., positions */
-   uint8_t junk[SR_MEM];         /* 1: the firmware has another stage's data there (filter, EQ, delay), not held here */
-   int junk_out;                 /* last block: output samples that read such data (test use) */
+   int32_t mem[SR_MEM];          /* local work area for a track running alone */
    int32_t last[2];              /* the previous block's last input sample */
    int32_t phase_hi;             /* where the next down-rate sample is taken, in samples (24.24) */
    uint32_t phase_lo;
+   int32_t y91[SR_MEM - 0x91];     /* clipper, EQ and delay words following the SRR fractions */
+   int32_t raw[2 * SR_FRAMES];   /* machine output before the EQ, on a negative carry */
    int32_t s1[2], s2[2];         /* the last two down-rate samples */
    /* chorus */
    int32_t count, gate, level;   /* blocks since the start (to 64), the wet's gate, CHRL smoothed */
@@ -131,21 +131,21 @@ typedef struct {
 static void sr_reset(MonoSrrChorus *s) {
    memset(s, 0, sizeof *s);
    s->lfo[0] = -SR_ONE - 1;
-   memset(s->junk + 0x46, 1, 0x80 - 0x46);
-   memset(s->junk + 0x91, 1, 0xfe - 0x91);
 }
 
 /* ---- SRR -------------------------------------------------------------------- */
 
-/* Reads and writes of the model of X memory; outside it, the firmware has
- * other kernel stages' data (filter, EQ), read here as 0 and marked junk. */
-static int32_t sr_rd(const MonoSrrChorus *s, int32_t addr, uint8_t *junk) {
-   if (addr >= 0 && addr < SR_MEM) { *junk |= s->junk[addr]; return s->mem[addr]; }
-   *junk = 1;
-   return 0;
-}
-static void sr_wr(MonoSrrChorus *s, int32_t addr, int32_t v, uint8_t junk) {
-   if (addr >= 0 && addr < SR_MEM) { s->mem[addr] = v; s->junk[addr] = junk; }
+/* Only a negative phase can make a used position reach another
+ * track's data. An isolated SRR stage has no external sample source. */
+typedef struct {
+   const void *context;
+   int32_t (*read)(const void *context, unsigned addr, int low);
+   int32_t aux;
+} SrMemory;
+
+static inline int32_t sr_rd(const int32_t *x, int addr, const SrMemory *shared) {
+   if ((unsigned)addr < SR_MEM) return x[addr];
+   return shared && addr >= SR_MEM ? shared->read(shared->context, (unsigned)addr, 0) : 0;
 }
 
 /* P:$397: 16 left/right pairs by linear interpolation at pos + fr (fr a Q23
@@ -154,36 +154,30 @@ static void sr_wr(MonoSrrChorus *s, int32_t addr, int32_t v, uint8_t junk) {
  * is stored between the two reads of output n, left and right each on its
  * own; at[c][0] is where first goes, at[c][n + 1] where output n goes. That
  * timing matters when a position reaches into the buffers being written.
- * Returns the outputs that read junk. */
-static int sr_lerp(MonoSrrChorus *s, const int32_t *pos, const int32_t *fr, int off, const int32_t first[2],
-                   uint8_t first_junk, const int at[2][17], int32_t out[2][SR_FRAMES]) {
+ */
+static void sr_lerp(int32_t *x, const int32_t *pos, const int32_t *fr, int off, const int32_t first[2],
+                    const int at[2][17], int32_t out[2][SR_FRAMES], const SrMemory *shared) {
    int32_t prev[2] = {first[0], first[1]};
-   uint8_t pj[2] = {first_junk, first_junk};
-   int junk = 0;
    for (int n = 0; n < 16; ++n)
       for (int c = 0; c < 2; ++c) {
          const int32_t p = pos[n] + (c ? off : 0), f = fr[n];
-         uint8_t j = 0;
-         const int32_t x0 = sr_rd(s, p, &j);
-         sr_wr(s, at[c][n], prev[c], pj[c]);
-         const int32_t x1 = sr_rd(s, p + 1, &j);
+         const int32_t x0 = sr_rd(x, p, shared);
+         x[at[c][n]] = prev[c];
+         const int32_t x1 = sr_rd(x, p + 1, shared);
          prev[c] = out[c][n] = sr_sat(sr_rnd(sr_w(x0) - sr_mpy(x0, f) + sr_mpy(x1, f)));
-         pj[c] = j;
-         junk += j;
       }
-   for (int c = 0; c < 2; ++c) sr_wr(s, at[c][16], prev[c], pj[c]);
-   return junk;
+   for (int c = 0; c < 2; ++c) x[at[c][16]] = prev[c];
 }
 
 /* Positions from a 24.24 start, every step: the integer part (also stored
  * at X:$80..), and the fraction kept beside it as a Q23 word that grows by df
  * and wraps (P:$929, P:$96e). */
-static void sr_positions(MonoSrrChorus *s, sr_acc a, sr_acc step, uint32_t df, int count, int32_t *pos, int32_t *fr) {
+static void sr_positions(int32_t *x, sr_acc a, sr_acc step, uint32_t df, int count, int32_t *pos, int32_t *fr) {
    uint32_t f = sr_lo(a) >> 1;
    for (int n = 0; n < count; ++n) {
       pos[n] = sr_hi(a);
       fr[n] = (int32_t)f;
-      sr_wr(s, 0x80 + n, pos[n], 0);
+      x[0x80 + n] = pos[n];
       a += step;
       f = (f + df) & 0x7fffff;
    }
@@ -209,7 +203,8 @@ static void sr_extended(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]
 }
 
 /* One block of SRR, in place. io: the AMP section's left and right. */
-static void sr_srr(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]) {
+static void sr_process(MonoSrrChorus *s, int32_t *x, int32_t word, int32_t io[2][SR_FRAMES], const SrMemory *shared) {
+   if (s->phase_hi >= 0) shared = NULL;
    static const int down[2][17] = {
       {0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33},
       {0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45}};
@@ -222,18 +217,14 @@ static void sr_srr(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]) {
    k = k < 0 ? 0 : k > 127 ? 127 : k;
    const int32_t g = sr_gain[k];
    const sr_acc step = sr_w(sr_step[k]) >> 16;      /* 24.24 samples */
-   sr_wr(s, 0xfe, sr_step[k], 0);
+   x[0xfe] = sr_step[k];
 
    /* the AMP section's products, each channel led by its previous block's last sample */
    for (int c = 0; c < 2; ++c) {
-      sr_wr(s, 0x11 * c, s->last[c], 0);
-      for (int n = 0; n < SR_FRAMES; ++n) sr_wr(s, 0x11 * c + 1 + n, io[c][n], 0);
+      x[0x11 * c] = s->last[c];
+      memcpy(x + 0x11 * c + 1, io[c], sizeof io[c]);
       s->last[c] = io[c][SR_FRAMES - 1];
    }
-
-   /* the delay, after SRR, uses X:$20..$61 as its own working space, so by
-    * now the down-rate buffers hold its data: unknown here, read as 0 */
-   for (int a = 0x22; a < 0x46; ++a) sr_wr(s, a, 0, 1);
 
    sr_acc p = sr_long(s->phase_hi, s->phase_lo);
    if (g == 0x400000) p >>= 1;                      /* SRR 0 */
@@ -242,20 +233,29 @@ static void sr_srr(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]) {
     * inside this block are used later. The down-rate buffers hold the last
     * two samples, then the 16 new ones. */
    int32_t pos[17], fr[17], scratch[2][SR_FRAMES];
-   sr_positions(s, p, step, sr_lo(step) >> 1, 17, pos, fr);
-   sr_wr(s, 0x22, s->s1[0], 0);
-   sr_wr(s, 0x34, s->s1[1], 0);
-   sr_lerp(s, pos, fr, 0x11, s->s2, 0, down, scratch);
+   sr_positions(x, p, step, sr_lo(step) >> 1, 17, pos, fr);
+   x[0x22] = s->s1[0];
+   x[0x34] = s->s1[1];
+   sr_lerp(x, pos, fr, 0x11, s->s2, down, scratch, shared);
 
    /* how many down-rate samples this block made: about (16 - phase) / step,
     * rounded up; the last two and the phase carry over */
    const int at = sr_hi(sr_rnd(sr_shl(sr_dmul(g, sr_w(16) - p), 1) + sr_long(0x22, 0x7fffff)));
-   int used = at - 0x22;
-   used = used < 0 ? 0 : used > 16 ? 16 : used;      /* shortcut: 1..16 in every case seen */
-   uint8_t j = 0;
-   s->s1[0] = sr_rd(s, at, &j); s->s1[1] = sr_rd(s, at + 0x12, &j);
-   s->s2[0] = sr_rd(s, at + 1, &j); s->s2[1] = sr_rd(s, at + 0x13, &j);
-   sr_acc next = sr_long(pos[used], (uint32_t)fr[used]) - sr_w(16);   /* the fraction is the halved one */
+   const int used = at - 0x22;
+   s->s1[0] = sr_rd(x, at, shared); s->s1[1] = sr_rd(x, at + 0x12, shared);
+   s->s2[0] = sr_rd(x, at + 1, shared); s->s2[1] = sr_rd(x, at + 0x13, shared);
+   /* Rounding the reciprocal can put the next phase just below zero.
+    * A drop to SRR 0 can then select position 17. P:$953 fetches an
+    * actual long word beyond the list, first from the filter at $91.
+    * A negative word can in turn select another position on the next
+    * block. Keep both reads bounded even if it is far outside scratch. */
+   const int addr = 0x80 + used;
+   uint32_t lo = 0;
+   if ((unsigned)used < 17) lo = (uint32_t)fr[used];
+   else if (addr == 0xfe) lo = (uint32_t)g;
+   else if (addr >= 0x91 && addr < SR_MEM) lo = (uint32_t)s->y91[addr - 0x91];
+   else if (addr >= SR_MEM && shared) lo = (uint32_t)shared->read(shared->context, (unsigned)addr, 1);
+   sr_acc next = sr_sat48(sr_long(sr_rd(x, addr, shared), lo) - sr_w(16));
    if (next > step) next = step;
    s->phase_hi = sr_hi(next);
    s->phase_lo = sr_lo(next);
@@ -267,8 +267,12 @@ static void sr_srr(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]) {
    const sr_acc inv = sr_w(g) >> 22;                /* 1 / step, 24.24 */
    int32_t q[16], qf[16];
    static const int32_t none[2] = {0, 0};
-   sr_positions(s, sr_w(0x23) - sr_shl(sr_dmul(g, p), 1), inv, sr_lo(inv >> 1), 16, q, qf);
-   s->junk_out = sr_lerp(s, q, qf, 0x12, none, 1, up, io);
+   sr_positions(x, sr_w(0x23) - sr_shl(sr_dmul(g, p), 1), inv, sr_lo(inv >> 1), 16, q, qf);
+   sr_lerp(x, q, qf, 0x12, none, up, io, shared);
+}
+
+static void sr_srr(MonoSrrChorus *s, int32_t word, int32_t io[2][SR_FRAMES]) {
+   sr_process(s, s->mem, word, io, NULL);
 }
 
 /* ---- ENS's chorus ------------------------------------------------------------ */

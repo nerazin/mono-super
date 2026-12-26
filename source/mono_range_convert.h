@@ -170,6 +170,22 @@ static void xr_seed(Super *u, SuOther *other, int slot) {
    memset(c.ven, -1, sizeof c.ven);
    const bool all = from != XR_CHORUS || upgrade, wide = slot != 0;
    const int current = atomic_load(&u->track[0]->ui.cur);
+   /* Each half of a split MULTI ENV follows its own physical curve.
+    * An automation write to the unused range still takes precedence. */
+   for (int i = 0; i < 5; ++i) {
+      const uint64_t value = su_env_field(u, !!from, i);
+      uint64_t field = value;
+      if (all && i != 2 && i != 4) {
+         field = 0;
+         for (int t = 0; t < SU_TRACKS; ++t) {
+            const int v = xr_byte(&c, i == 0 ? MU_ATK : MU_MFALL, su_env_byte(value, t), 0);
+            field |= (uint64_t)v << (8*t);
+         }
+      }
+      uint64_t old = atomic_load(&dst->env[i]);
+      if (i == 4 || upgrade || !atomic_load(&dst->written[SU_MENV+i]))
+         atomic_compare_exchange_strong(&dst->env[i], &old, field);
+   }
    for (int id = 0; id < SU_PARAMS; ++id) {
       double y = su_value(u, id);
       const int j = su_joy(id);
@@ -215,14 +231,19 @@ static void xr_seed(Super *u, SuOther *other, int slot) {
       for (int k = 0; k < UI_PATTERNS; ++k) {
          MtPattern *q = &s->ui.pat[k];
          const int speed = pat_speed(q), kit = atomic_load(&u->pat_kit[k]);
-         if (!upgrade) other->speed[t][k] = (uint8_t)(speed > 3 ? (wide ? 0 : 2) : speed);
+         if (!upgrade) {
+            other->speed[t][k] = (uint8_t)(speed > 3 ? (wide ? 0 : 2) : speed);
+            for (int l = 0; l < 3; ++l) for (int j = 0; j < 5; ++j)
+               for (int st = 0; st < UI_STEPS; ++st)
+                  other->list_byte[t][k][l][j][st] = atomic_load_explicit(&s->list_byte[k][l][j][st], memory_order_relaxed);
+         }
          int synth = m, vol = (int)lrint(old_vol);
          bool hp_key = value(s, P_HPKEY) >= 0.5;
          double base = old_base, next = knob_at(v, MU_ID_DBAS);
          if (k != current && kit < SU_KITS && u->kit_has[kit]) {
             const uint8_t *b = u->kit[kit];
             synth = MT_GND;
-            for (int j = 0; j < MT_MACHINES; ++j) if (su_unit_machine[j] == b[XK_MACHINE+t]) synth = j;
+            for (int j = 0; j < MT_MACHINES; ++j) if (mk_unit_machine[j] == b[XK_MACHINE+t]) synth = j;
             base = next = b[XK_PAGES + XK_PER*t + MU_ID_DBAS];
             vol = (int)fmin(127, b[XK_PAGES + XK_PER*t + 2]);
             hp_key = (b[XK_HP_KEY] >> t) & 1;
@@ -257,14 +278,21 @@ static bool xr_prepare(Super *u) {
 static void xr_recall_locks(Plugin *s) {
    int8_t a[MT_LOCKS];
    memset(a, -1, sizeof a);
-   const MtPattern *p = &s->ui.pat[atomic_load(&s->ui.cur)];
+   const int pat = atomic_load(&s->ui.cur);
+   const MtPattern *p = &s->ui.pat[pat];
    const int length = pat_length(p);
    int step = atomic_load(&s->ui.step);
    const uint64_t played = atomic_load(&s->lock_steps);
    for (int i = 0; step >= 0 && step < length && i < length; ++i) {
       if (i && !(played >> step & 1)) break;   /* no locks from a future step on the first pass */
-      for (int id = 0; id < MT_LOCKS; ++id)
-         if (a[id] < 0) a[id] = atomic_load(&p->lock[step][id]);
+      for (int id = 0; id < MT_LOCKS; ++id) {
+         if (a[id] >= 0) continue;
+         a[id] = atomic_load(&p->lock[step][id]);
+         if (a[id] < 0 || id < P_LFO) continue;
+         const int l = (id-P_LFO)/8, k = (id-P_LFO)%8;
+         if (lfo_size[k])
+            atomic_store_explicit(&s->relock_byte[l][k], (uint8_t)lock_byte(s, pat, step, id, a[id]), memory_order_relaxed);
+      }
       if ((pat_mask(p, UI_AMP) >> step) & 1) break;
       step = step ? step-1 : length-1;
    }
@@ -305,6 +333,13 @@ static bool xr_switch(Super *u, uint8_t mode) {
          const int k = (cur[t] + i) % UI_PATTERNS;
          MtPattern *p = &s->ui.pat[k];
          other->speed[t][k] = atomic_exchange(&p->speed, other->speed[t][k]);
+         for (int l = 0; l < 3; ++l) for (int j = 0; j < 5; ++j)
+            for (int st = 0; st < UI_STEPS; ++st) {
+               _Atomic uint8_t *at = &s->list_byte[k][l][j][st];
+               uint8_t *saved = &other->list_byte[t][k][l][j][st];
+               if (atomic_load_explicit(at, memory_order_relaxed) != *saved)
+                  *saved = atomic_exchange_explicit(at, *saved, memory_order_relaxed);
+            }
          for (int step = 0; step < UI_STEPS; ++step) {
             int8_t *row = other->lock[t][k][step];
             for (int id = 0; id < UI_LOCKS; ++id) {

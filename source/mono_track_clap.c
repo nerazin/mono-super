@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.31.0"
+#define MT_VERSION "0.32.0"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -282,6 +282,7 @@ typedef struct Plugin {
    uint32_t text_wait;                /* samples until it may be asked again */
    _Atomic uint64_t lock_steps;      /* steps heard since the last lock reset */
    _Atomic bool relock;              /* update the sequencer when the range changes */
+   _Atomic uint8_t relock_byte[3][5]; /* list positions behind the recalled active locks */
    _Atomic bool pattern_loaded;       /* new state: the sounding locks are stale */
    bool undo_long;                    /* the host's undo has a change open (main thread) */
    char undo_name[64];                /* the open change's last edit */
@@ -310,6 +311,9 @@ typedef struct Plugin {
    MtSeq seq;                         /* seq.pat: the pattern playing, published as ui.cur */
    bool seq_again;                    /* a pattern changed at once: its clock runs again, placed as at a jump */
    int seq_step;                      /* the step the playhead is in */
+   /* Original SysEx positions for the five lists of each LFO. Read by
+    * the audio thread without accessing the editor's pattern images. */
+   _Atomic uint8_t list_byte[UI_PATTERNS][3][5][UI_STEPS];
    MtSlide slide[MT_LOCKS];           /* locks sliding to their next value (Mono Super) */
    int swing_step, early_step;                    /* a swung step waiting for its time, -1 none */
    double swing_at;                   /* and that time, in MIDI clocks */
@@ -414,9 +418,9 @@ static void machine_start(MonoTrack *t, const VoiceInit *init, const int32_t *sy
       memcpy(t->in, in, sizeof in);
       memcpy(t->ext, ext, sizeof ext);
       mt_machine_init(t, syn);
-      for (int n = 0; n < start[init->machine - MT_THRU]; ++n) mt_fx(t, syn, init->pitch + 340, x);
+      for (int n = 0; n < start[init->machine - MT_THRU]; ++n) mt_fx(t, syn, init->pitch + 340, x, NULL, NULL);
    } else if (init->machine == MT_NOIS)
-      for (int n = 0; n < NOIS_START; ++n) mg_block(&t->gnd, syn, 0, x);
+      for (int n = 0; n < NOIS_START; ++n) mg_block(&t->gnd, syn, 0, x, NULL);
    else if (init->machine == MT_ENS) {
       int32_t pan[2];
       ms_pan(init->pan, pan);
@@ -453,6 +457,72 @@ static double active_or(const MtKnobs *k, int id) {
 /* A lockable parameter's word: value << 16, an LFO list entry as its kit byte. */
 static int32_t lock_word(int id, double v) {
    return id >= P_LFO ? lfo_raw((id - P_LFO) % 8, v) * 65536 : (int32_t)lrint(clamp(v, 0, 127) * 65536.0);
+}
+
+/* Interpolate list locks in the same 0..127 units that the OS slides.
+ * Two bytes in the same list entry can cross the next boundary on
+ * different clocks. Keep an imported byte while the entry agrees. */
+static int lfo_entry(int k, int raw) {
+   return lfo_size[k] ? (raw * lfo_size[k]) >> 7 : raw;
+}
+static int lock_byte(const Plugin *s, int pat, int step, int id, int value) {
+   if (value < 0 || id < P_LFO || id >= P_LEVEL) return value;
+   const int l = (id - P_LFO) / 8, k = (id - P_LFO) % 8;
+   if (!lfo_size[k]) return value;
+   const int raw = atomic_load_explicit(&s->list_byte[pat][l][k][step], memory_order_relaxed);
+   return raw <= 127 && lfo_entry(k, raw) == value ? raw : lfo_raw(k, value);
+}
+static int slide_byte(const Plugin *s, int step, int id, int value) {
+   return lock_byte(s, s->seq.pat, step, id, value);
+}
+
+/* An imported position belongs to the existing lock. After an edit or
+ * erase it must not reappear if the same list entry is selected again.
+ * Pasting uses mt_ui_paste_lists to install the source's positions. */
+int mt_ui_set_lock(const clap_plugin_t *p, MtPattern *q, int step, int id, int value) {
+   const int old = atomic_exchange_explicit(&q->lock[step][id], (int8_t)value, memory_order_relaxed);
+   if (id >= P_LFO && id < P_LEVEL && lfo_size[(id-P_LFO)%8]) {
+      Plugin *s = p->plugin_data;
+      const int l = (id-P_LFO)/8, k = (id-P_LFO)%8;
+      _Atomic uint8_t *raw = &s->list_byte[q - s->ui.pat][l][k][step];
+      if (value != old || value != lfo_entry(k, atomic_load_explicit(raw, memory_order_relaxed)))
+         atomic_store_explicit(raw, 0, memory_order_relaxed);
+   }
+   return old;
+}
+
+/* Consume a range switch on the audio thread. Recalling just the
+ * visible list entry could start a slide from the other range's byte. */
+static void seq_relock(Plugin *s) {
+   if (!atomic_exchange(&s->relock, false)) return;
+   memset(s->lock_on, 0, sizeof s->lock_on);
+   for (int id = 0; id < MT_LOCKS; ++id) {
+      const int v = atomic_load_explicit(&s->ui.active[id], memory_order_relaxed);
+      if (v < 0) continue;
+      s->lock_on[id >> 3] |= (uint8_t)(1 << (id & 7));
+      if (id >= P_LFO) {
+         const int l = (id-P_LFO)/8, k = (id-P_LFO)%8;
+         s->slide[id].raw = lfo_size[k] ? atomic_load_explicit(&s->relock_byte[l][k], memory_order_relaxed) : (uint8_t)v;
+         s->slide[id].clocked = 0;
+      }
+   }
+}
+
+/* Read the pattern that supplied the visible locks even if playback
+ * advances to another pattern between copying its notes and lists. */
+void mt_ui_copy_lists(const clap_plugin_t *p, const MtPattern *q, int first, int count, MtListStep *dst) {
+   const Plugin *s = p->plugin_data;
+   const int pat = (int)(q - s->ui.pat);
+   for (int l = 0; l < 3; ++l) for (int k = 0; k < 5; ++k)
+      for (int i = 0; i < count; ++i)
+         dst[i].raw[l][k] = atomic_load_explicit(&s->list_byte[pat][l][k][first+i], memory_order_relaxed);
+}
+void mt_ui_paste_lists(const clap_plugin_t *p, const MtPattern *q, int first, int count, const MtListStep *src) {
+   Plugin *s = p->plugin_data;
+   const int pat = (int)(q - s->ui.pat);
+   for (int l = 0; l < 3; ++l) for (int k = 0; k < 5; ++k)
+      for (int i = 0; i < count; ++i)
+         atomic_store_explicit(&s->list_byte[pat][l][k][first+i], src[i].raw[l][k], memory_order_relaxed);
 }
 
 /* Two 14-bit triples in one atomic read. The upper half identifies the kit/lock
@@ -526,11 +596,12 @@ static void publish_lfos(Plugin *s) {
 }
 
 static void su_assign(void *super, const Plugin *s, const Voice *v, MtHost *h);   /* in Mono Super: KIT ASSIGN's twelve rows, the joystick's from SUPER */
-/* Start of a control frame (three blocks): the words the main CPU sends. */
+/* Start of a control frame: the words the main CPU sends. */
 static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) {
    MtHost *h = &v->cpu;
    h->wide = ranges == XR_ALL;
    const bool remapped = v->ranges != ranges;
+   if (remapped) seq_relock(s);   /* a switch during this process call */
    v->ranges = ranges;
    const MtKnobs *bank = &s->knobs[ranges != XR_NORMAL];
    int32_t mod[MT_KNOBS + 24];
@@ -540,8 +611,16 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
       any |= mod[p] != 0;
    }
    for (int p = 0; p < MT_KNOBS; ++p) h->knob[p] = (int32_t)lrint(clamp(active_or(bank, p), 0, 127) * 65536.0);
+   const bool take_sound = !v->settled || remapped || v->assign || (v->reload && (v->pending & PEND_ON));
    for (int l = 0; l < 3; ++l)
-      for (int k = 0; k < 8; ++k) h->raw[l][k] = lfo_raw(k, active_or(bank, P_LFO + 8 * l + k));
+      for (int k = 0; k < 8; ++k) {
+         const int id = P_LFO + 8*l + k;
+         const MtSlide *slide = &s->slide[id];
+         const int active = atomic_load_explicit(&s->ui.active[id], memory_order_relaxed);
+         const bool same = active >= 0 && lfo_entry(k, slide->raw) == active;
+         const int raw = same ? slide->raw : lfo_raw(k, active >= 0 ? active : knob_at(bank, id));
+         mt_host_lfo_target(h, l, k, raw, same && slide->clocked && !take_sound);
+      }
    h->level = (int32_t)lrint(clamp(knob_at(bank, P_LEVEL), 0, 127) * 65536.0);
    h->level_mod = (int32_t)lrint(atomic_load_explicit(&bank->mod[P_LEVEL], memory_order_relaxed) * 65536.0);   /* not slewed: Bitwig's modulation sounds at once, as on the other knobs */
    h->bend = mf_bend(s->bend, (int)lrint(knob_at(bank, P_BEND)));
@@ -573,7 +652,14 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
          if (!slide->count && s->queue[id] == QUEUE_NONE) continue;
          const int8_t now = atomic_load(&s->ui.active[id]);
          if (s->queue[id] != QUEUE_NONE) s->queue[id] = now;
-         if (slide->count) mt_slide_retarget(slide, now, atomic_load(&s->ui.pat[s->seq.pat].lock[slide->next][id]));
+         if (id >= P_LFO) {
+            slide->raw = (uint8_t)h->raw[(id-P_LFO)/8][(id-P_LFO)%8];
+            slide->clocked = 0;
+         }
+         if (slide->count) {
+            const int end = atomic_load(&s->ui.pat[s->seq.pat].lock[slide->next][id]);
+            mt_slide_retarget(slide, now < 0 || id < P_LFO ? now : slide->raw, slide_byte(s, slide->next, id, end));
+         }
       }
    }
    if (remapped || (v->reload && (news & PEND_ON))) {   /* POLY: the voice takes the sound at its next note, with no slew (0x24b998) */
@@ -597,7 +683,9 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
    if (s->queued)
       for (int id = 0; id < MT_LOCKS; ++id) {
          if (s->queue[id] == QUEUE_NONE) continue;
-         mt_host_lock(h, id, lock_word(id, s->queue[id] >= 0 ? s->queue[id] : knob_at(bank, id)));
+         const int32_t word = id >= P_LFO && s->queue[id] >= 0 ? (int32_t)s->slide[id].raw << 16
+            : lock_word(id, s->queue[id] >= 0 ? s->queue[id] : knob_at(bank, id));
+         mt_host_lock(h, id, word);
          if (id >= P_LFO) lfos |= 1u << ((id - P_LFO) / 8);
       }
    if (lfos) mt_host_locked_lfos(h, any ? mod : NULL, lfos);
@@ -649,7 +737,7 @@ static int32_t word_of(double x) { return (int32_t)lrint(clamp(isfinite(x) ? x :
 static void native_frame(Plugin *s, const double in[4], double out[2]) {
    const bool fx = MT_FX(s->machine);
    if (s->pos == 0) {
-      const bool frame_start = s->blocks % 3 == 0;
+      const bool frame_start = s->blocks % MT_CONTROL_BLOCKS == 0;
       if (frame_start) poly_sync(s);
       const int voices = s->poly ? MT_VOICES : 1;
       s->blocks++;
@@ -732,10 +820,12 @@ static void host_frame(Plugin *s, const double in[4], double out[2]) {
 }
 
 static void seq_clear(Plugin *s) {
+   atomic_store(&s->relock, false);
    atomic_store(&s->lock_steps, 0);
    for (int i = 0; i < MT_LOCKS; ++i) atomic_store_explicit(&s->ui.active[i], -1, memory_order_relaxed);
    memset(s->lock_on, 0, sizeof s->lock_on);
    memset(s->queue, QUEUE_NONE, sizeof s->queue);
+   memset(s->slide, 0, sizeof s->slide);
    s->queued = false;
 }
 
@@ -926,11 +1016,11 @@ static void rec_arrive(Plugin *s) {
    bool edited = hold >= 0;
    if (atomic_load_explicit(&s->ui.erase, memory_order_relaxed)) {
       for (int m = 0; m < UI_MASKS; ++m) edited |= atomic_fetch_and_explicit(&q->mask[m], ~(1ull << step), memory_order_relaxed) >> step & 1;   /* 0x4f on ALL */
-      for (int i = 0; i < MT_LOCKS; ++i) edited |= atomic_exchange_explicit(&q->lock[step][i], -1, memory_order_relaxed) >= 0;
+      for (int i = 0; i < MT_LOCKS; ++i) edited |= mt_ui_set_lock(&s->plugin, q, step, i, -1) >= 0;
    }
    if (hold >= 0) {
       rec_mark(q, step);
-      atomic_store_explicit(&q->lock[step][hold >> 8], (int8_t)(hold & 0xff), memory_order_relaxed);
+      mt_ui_set_lock(&s->plugin, q, step, hold >> 8, hold & 0xff);
    }
    if (edited) atomic_store_explicit(&s->rec_edited, true, memory_order_relaxed);
 }
@@ -941,6 +1031,10 @@ static void rec_live(Plugin *s) {
       const int v = atomic_exchange_explicit(&s->ui.live[i], -1, memory_order_relaxed);
       if (s->seq_clock == SEQ_STOPPED || v < 0) continue;
       s->lock_on[i >> 3] |= (uint8_t)(1 << (i & 7));
+      if (i >= P_LFO) {
+         s->slide[i].raw = (uint8_t)lfo_raw((i-P_LFO)%8, v);
+         s->slide[i].clocked = 0;
+      }
       atomic_store_explicit(&s->ui.active[i], (int8_t)v, memory_order_relaxed);
    }
 }
@@ -966,6 +1060,11 @@ static void seq_apply(Plugin *s, int step, bool trig, bool only_returns) {
    const int n = mt_step_locks(s->lock_on, lock, trig, ids, values);
    for (int i = 0; i < n; ++i) {
       if (only_returns && values[i] >= 0) continue;
+      if (ids[i] >= P_LFO) {
+         MtSlide *slide = &s->slide[ids[i]];
+         slide->clocked = 0;
+         if (values[i] >= 0) slide->raw = (uint8_t)slide_byte(s, step, ids[i], values[i]);
+      }
       s->queue[ids[i]] = (int8_t)(values[i] >= 0 ? values[i] : QUEUE_KIT);
       s->queued = true;
       atomic_store_explicit(&s->ui.active[ids[i]], (int8_t)values[i], memory_order_relaxed);
@@ -980,7 +1079,8 @@ static void seq_apply(Plugin *s, int step, bool trig, bool only_returns) {
    for (int id = 0; id < MT_LOCKS; ++id) {
       if (atomic_load_explicit(&q->lock[step][id], memory_order_relaxed) < 0) continue;
       int8_t column[MT_STEPS];
-      for (int k = 0; k < MT_STEPS; ++k) column[k] = atomic_load_explicit(&q->lock[k][id], memory_order_relaxed);
+      for (int k = 0; k < MT_STEPS; ++k)
+         column[k] = (int8_t)slide_byte(s, k, id, atomic_load_explicit(&q->lock[k][id], memory_order_relaxed));
       mt_slide_set(&s->slide[id], column, step, pat_length(q), mt_clocks[s->seq.speed], amount, swing);
    }
 }
@@ -1099,8 +1199,17 @@ static void seq_run(Plugin *s, int64_t c, bool placed) {
       }
    }
    for (int id = 0; id < MT_LOCKS; ++id) {   /* the slides move a clock: the knob's target, which the word follows by the slew (0x23ada6) */
-      const int v = mt_slide_clock(&s->slide[id]);
-      if (v >= 0) atomic_store_explicit(&s->ui.active[id], (int8_t)v, memory_order_relaxed);
+      int v = mt_slide_clock(&s->slide[id]);
+      if (v < 0) continue;
+      if (id >= P_LFO) {
+         /* A queued step lock writes the target again in the frame
+          * routine, after this clock. Its value wins on that frame. */
+         if (s->queue[id] != QUEUE_NONE) continue;
+         s->slide[id].raw = (uint8_t)v;
+         s->slide[id].clocked = 1;
+         v = lfo_entry((id-P_LFO)%8, v);
+      }
+      atomic_store_explicit(&s->ui.active[id], (int8_t)v, memory_order_relaxed);
    }
    if (!s->seq.clock) rec_arrive(s);   /* one clock before the step, as the clock routine's message (0x23a82c) */
    atomic_store_explicit(&s->ui.rec_step, (int8_t)s->seq.rec, memory_order_relaxed);
@@ -1364,11 +1473,7 @@ static bool process_begin(Plugin *s, const clap_process_t *pr, double *at, doubl
       texts_changed(s);
       s->text_wait = (uint32_t)(s->rate / 5);
    }
-   if (atomic_exchange(&s->relock, false)) {
-      memset(s->lock_on, 0, sizeof s->lock_on);
-      for (int i = 0; i < MT_LOCKS; ++i)
-         if (atomic_load(&s->ui.active[i]) >= 0) s->lock_on[i >> 3] |= (uint8_t)(1 << (i & 7));
-   }
+   seq_relock(s);
    if (atomic_exchange_explicit(&s->pattern_loaded, false, memory_order_relaxed)) {
       seq_clear(s);
       s->seq_clock = SEQ_STOPPED;   /* a new pattern: placed again at the next sample, as at a start */
@@ -2411,8 +2516,9 @@ void mt_ui_rec_turn(const clap_plugin_t *p, int id, double x) {
    Plugin *s = p->plugin_data;
    const int8_t v = rec_value(id, x);
    const int step = atomic_load_explicit(&s->ui.rec_step, memory_order_relaxed);
-   rec_mark(pat_shown(s), step);
-   atomic_store_explicit(&pat_shown(s)->lock[step][id], v, memory_order_relaxed);
+   MtPattern *q = pat_shown(s);
+   rec_mark(q, step);
+   mt_ui_set_lock(p, q, step, id, v);
    atomic_store_explicit(&s->rec_edited, true, memory_order_relaxed);
    atomic_store_explicit(&s->ui.live[id], v, memory_order_relaxed);
 }
@@ -2446,6 +2552,7 @@ void mt_ui_copy_page(const clap_plugin_t *p, int page) {
    Plugin *s = p->plugin_data;
    const MtPattern *q = pat_shown(s);
    s->ui.page_full = 1;
+   mt_ui_copy_lists(p, q, UI_PAGE * page, UI_PAGE, s->ui.page_list);
    for (int m = 0; m < UI_MASKS; ++m) s->ui.page_mask[m] = (uint16_t)(pat_mask(q, m) >> (16 * page));
    for (int t = 0; t < UI_PAGE; ++t) {
       uint8_t notes[1 + UI_CHORD];
@@ -2460,6 +2567,7 @@ void mt_ui_paste_page(const clap_plugin_t *p, int page, bool locks_only) {
    Plugin *s = p->plugin_data;
    MtPattern *q = pat_shown(s);
    if (!s->ui.page_full) return;
+   mt_ui_paste_lists(p, q, UI_PAGE * page, UI_PAGE, s->ui.page_list);
    for (int t = 0; t < UI_PAGE; ++t)
       for (int i = 0; i < MT_LOCKS; ++i) atomic_store_explicit(&q->lock[16 * page + t][i], s->ui.page_lock[t][i], memory_order_relaxed);
    if (!locks_only) {
@@ -2481,13 +2589,17 @@ static bool su_paste_pattern(void *super, int k);
 void mt_ui_copy_pattern(const clap_plugin_t *p, int k) {
    Plugin *s = p->plugin_data;
    if (s->super && su_copy_pattern(s->super, k)) return;
+   mt_ui_copy_lists(p, &s->ui.pat[k], 0, UI_STEPS, s->ui.pat_list);
    pat_save(s, k, s->ui.pat_clip, true);   /* what a pin only hovers over is not copied */
    s->ui.pat_full = 1;
 }
 void mt_ui_paste_pattern(const clap_plugin_t *p, int k) {
    Plugin *s = p->plugin_data;
    if (!s->ui.pat_full) return;
-   if (!s->super || !su_paste_pattern(s->super, k)) pat_load(&s->ui.pat[k], s->ui.pat_clip, MT_STEPS, 10, true, true);
+   if (!s->super || !su_paste_pattern(s->super, k)) {
+      mt_ui_paste_lists(p, &s->ui.pat[k], 0, UI_STEPS, s->ui.pat_list);
+      pat_load(&s->ui.pat[k], s->ui.pat_clip, MT_STEPS, 10, true, true);
+   }
    mt_ui_pattern_changed(p, "Paste Pattern");
 }
 int mt_ui_bipolar(const clap_plugin_t *p, int id) { return bipolar(knobs(p->plugin_data), id); }
@@ -2618,6 +2730,8 @@ static Plugin *plugin_new(const clap_host_t *host, int m) {
    atomic_init(&s->text_due, false);
    atomic_init(&s->lock_steps, 0);
    atomic_init(&s->relock, false);
+   for (int l = 0; l < 3; ++l)
+      for (int k = 0; k < 5; ++k) atomic_init(&s->relock_byte[l][k], 0);
    atomic_init(&s->pattern_loaded, false);
    for (int k = 0; k < UI_PATTERNS; ++k) pat_clear(&s->ui.pat[k]);
    atomic_init(&s->ui.cur, 0);
@@ -2658,6 +2772,10 @@ static Plugin *plugin_new(const clap_host_t *host, int m) {
       atomic_init(&s->ui.active[i], -1);
       atomic_init(&s->ui.live[i], -1);
    }
+   for (int pat = 0; pat < UI_PATTERNS; ++pat)
+      for (int l = 0; l < 3; ++l)
+         for (int k = 0; k < 5; ++k)
+            for (int i = 0; i < UI_STEPS; ++i) atomic_init(&s->list_byte[pat][l][k][i], 0);
    s->plugin = (clap_plugin_t){
       .desc = &descriptors[m], .plugin_data = s, .init = plug_init, .destroy = plug_destroy,
       .activate = plug_activate, .deactivate = plug_deactivate, .start_processing = plug_start,

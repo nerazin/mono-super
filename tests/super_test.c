@@ -362,8 +362,8 @@ static void timing_test(int rate, int latency, int t, int transfer, bool mono) {
    set(p, T(t, AMP_DEC), 127);
    set(p, T(t, AMP_REL), 127);
    CHECK(lat && lat->get(p) == (uint32_t)latency, "%d Hz latency, track %d", rate, t + 1);
-   /* Control blocks start at 16 + 48*k. The last sample belongs to that block. */
-   const int edge = (int)floor((16 + 48 * 128 + 15) * (rate / 44100.0));
+   /* Control blocks start at 16 + 32*k. The last sample belongs to that block. */
+   const int edge = (int)floor((16 + 32 * 192 + 15) * (rate / 44100.0));
    timing_render(p, t, 127, -1, false);
    int peak = 0;
    for (int i = 1; i < 512; ++i)
@@ -390,6 +390,81 @@ static void timing_test(int rate, int latency, int t, int transfer, bool mono) {
       }
    }
    done(p);
+}
+
+/* A constant on A is the signal. An impulse on B can reach the
+ * right channel only as RINGMOD's external carrier. */
+static void ring_timing(void) {
+   enum { N = 2048 };
+   static float left[N], right[N];
+   for (int i = 0; i < N; ++i) left[i] = 0.125f;
+   right[1024] = 0.5f;
+   for (int t = 0; t < TRACKS; ++t) {
+      const clap_plugin_t *p = create(44100);
+      set(p, O(t, MACHINE), 12);   /* FX RINGMOD */
+      set(p, O(t, INPUT), 1);
+      set(p, O(t, OUT_AB), 1);
+      set(p, T(t, 1), 127);
+      set(p, T(t, 3), 127);
+      set(p, T(t, AMP_DEC), 127);
+      set(p, T(t, AMP_REL), 127);
+      p->reset(p);
+      float *src[] = {left, right}, *dst[] = {out[0], out[1]};
+      clap_audio_buffer_t ib = {.data32 = src, .channel_count = 2}, ob = {.data32 = dst, .channel_count = 2};
+      clap_process_t pr = {.steady_time = -1, .frames_count = N, .audio_inputs = &ib, .audio_inputs_count = 1,
+                           .audio_outputs = &ob, .audio_outputs_count = 1};
+      CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "external carrier input");
+      int peak = 0;
+      for (int j = 1; j < N; ++j) if (fabsf(out[1][j]) > fabsf(out[1][peak])) peak = j;
+      /* The fixed stages peak 16 samples after the carrier impulse.
+       * Include the input buffer and B's two extra transfer blocks. */
+      const int carrier[] = {8, 14, 19, 4, 9, 14};
+      const int when = 1024 + (t < 3 ? 67 : 35) + 16 - carrier[t];
+      CHECK(peak == when && fabsf(out[1][peak]) > 0.01f, "RINGMOD track %d peak at %d, expected %d", t + 1, peak, when);
+      done(p);
+   }
+}
+
+/* Two SysEx bytes that select TRI, then two that select RND. They
+ * sound alike as ordinary locks but cross list boundaries at different
+ * clocks when the first step slides to the third. */
+static void slide_lists(void) {
+   static float ref[FRAMES];
+   static uint8_t pat[MX_PATTERN_SIZE];
+   for (int slide = 0; slide <= 1; ++slide) {
+      for (int high = 0; high <= 1; ++high) {
+         const clap_plugin_t *p = create(44100);
+         pat_of(p, 0, pat);
+         pat[XP_PITCH] = 60;
+         mx_put_mask(pat + XP_AMP, 1);
+         mx_put_mask(pat + XP_FILT, 1);
+         mx_put_mask(pat + XP_LFO, 1);
+         mx_put_mask(pat + XP_NONE, 1);
+         mx_put_mask(pat + XP_SLIDE, (uint64_t)slide);
+         pat[XP_SLOTS + 4] = 8;   /* LFO 1 WAVE */
+         memset(pat + XP_LOCKS, 0xff, 64);
+         pat[XP_LOCKS] = high ? 11 : 0;
+         pat[XP_LOCKS + 2] = high ? 127 : 117;
+         pat_send(p, 0, pat);
+         set(p, T(0, AMP_DEC), 127);
+         set(p, T(0, 32), 2);   /* AMP VOL */
+         set(p, T(0, 33), 5);
+         set(p, T(0, 36), 4);
+         set(p, T(0, 39), 100);
+         p->reset(p);
+         playing = 1;
+         render(p, 0, -1, 0);
+         playing = 0;
+         CHECK(rms(0) > 0.001, "missing LFO slide reference");
+         if (!high) memcpy(ref, out[0], sizeof ref);
+         else {
+            CHECK(!memcmp(ref, out[0], 900 * sizeof(float)), "a list entry changed before the first clock");
+            const int changed = memcmp(ref, out[0], 10500 * sizeof(float)) != 0;
+            CHECK(changed == slide, "LFO list positions, slide %d", slide);
+         }
+         done(p);
+      }
+   }
 }
 
 int main(int argc, char **argv) {
@@ -1053,6 +1128,62 @@ int main(int argc, char **argv) {
       CHECK(loud() == 0, "MULTI TRIG off: outputs %x", loud());
       done(p);
    }
+   {  /* The kit can hold two different MULTI envelopes. Release only
+       * track 4's, and all three tracks on its DSP must fall together. */
+      const clap_plugin_t *p = create(44100), *q = create(44100);
+      for (int t = 0; t < TRACKS; ++t) {
+         set(p, O(t, MACHINE), SAW);
+         set(p, T(t, AMP_DEC), 127);
+         set(p, T(t, AMP_REL), 127);
+      }
+      uint8_t kit[MX_KIT_SIZE], back[MX_KIT_SIZE];
+      command(p, MX_SAVE_KIT, 8);
+      kit_of(p, 8, kit);
+      for (int t = 0; t < TRACKS; ++t) {
+         uint8_t *f = kit + XK_PAGES + XK_PER*t + 64;
+         f[0] = (uint8_t)(2 + t);
+         f[1] = (uint8_t)(51 + t);
+         f[2] = 127;
+         f[3] = t == 3 ? 0 : 127;
+         f[4] = (uint8_t)(17 + 2*t);
+      }
+      kit_send(p, 9, kit);
+      command(p, MX_LOAD_KIT, 9);
+      set(p, OWN + ROUTING, 2);
+      CHECK(get(p, OWN + MENV_ATK) == 2 && get(p, OWN + MENV_REL) == 127, "panel follows track 1");
+      set(p, OWN + MENV_REL, 127);   /* a host echo leaves the other side alone */
+      command(p, MX_SAVE_KIT, 10);
+      kit_of(p, 10, back);
+      CHECK(!memcmp(kit, back, sizeof kit), "unequal envelope kit round trip");
+      set(p, OWN + MENV_DEC, 44);
+      set(p, OWN + MENV_DEC, 51);
+      for (int t = 0; t < TRACKS; ++t) kit[XK_PAGES + XK_PER*t + 65] = 51;
+      Buffer data = {0};
+      clap_ostream_t os = {&data, buf_write};
+      clap_istream_t is = {&data, buf_read};
+      const clap_plugin_state_t *st = p->get_extension(p, CLAP_EXT_STATE);
+      CHECK(st->save(p, &os) && st->load(q, &is), "recall split MULTI ENV");
+      command(q, MX_SAVE_KIT, 11);
+      kit_of(q, 11, back);
+      CHECK(!memcmp(kit, back, sizeof kit), "only the touched knob became common");
+      q->reset(q);
+      render(q, 6, 60, 0);
+      CHECK(loud() == 0x3f, "split kit starts all tracks");
+      note_off(q, 6, 60);
+      render(q, 0, -1, 0);
+      for (int t = 0; t < TRACKS; ++t)
+         CHECK(t < 3 ? tail(t) > 1e-3 : tail(t) < 1e-5, "MULTI ENV release on track %d: %g", t + 1, tail(t));
+      set(q, OWN + MENV_REL, 1);
+      q->reset(q);
+      render(q, 6, 60, 0);
+      note_off(q, 6, 60);
+      render(q, 0, -1, 0);
+      for (int t = 0; t < TRACKS; ++t)
+         CHECK(tail(t) < 1e-5, "common MULTI ENV release on track %d: %g", t + 1, tail(t));
+      free(data.data);
+      done(p);
+      done(q);
+   }
    {  /* MULTI ENV: over every track, and only notes on MULTI TRIG's channel move it */
       const clap_plugin_t *p = create(44100);
       set(p, OWN + ROUTING, 2);
@@ -1374,12 +1505,17 @@ int main(int argc, char **argv) {
       playing = 1;
       render(p, 0, -1, 0);
       const double there = energy(0, 5700, 8600), after = energy(0, 8950, 11000);   /* step 2 starts at frame 5512, 0.6 of a step later at 8820 */
+      /* Compare step 3 directly with its unswung attack after the tail
+       * of step 2 has ended. Its phase need not match step 2's. */
+      float third[1800];
+      memcpy(third, out[0] + 11200, sizeof third);
+      CHECK(energy(0, 11200, 13000) > 0.001, "missing reference for step 3");
       set(p, OWN + SWING, 30);
       p->reset(p);
       render(p, 0, -1, 0);
       CHECK(energy(0, 5700, 8600) < 0.5 * there, "at 80%% step 2 is not there on time: %g of %g", energy(0, 5700, 8600), there);
       CHECK(energy(0, 8950, 11000) > 2 * after, "it comes 0.6 of a step later: %g for %g", energy(0, 8950, 11000), after);
-      CHECK(fabs(energy(0, 11200, 13000) - there * 1800 / 2900) < 0.5 * there, "step 3 is on time: %g", energy(0, 11200, 13000));
+      CHECK(!memcmp(third, out[0] + 11200, sizeof third), "swing changed step 3");
       set(p, OWN + SWING, 0);
       p->reset(p);
       render(p, 0, -1, 0);
@@ -2014,16 +2150,19 @@ int main(int argc, char **argv) {
       CHECK(loud() == 0, "GND GND is silent: outputs %x", loud());
       done(p);
    }
-   for (int t = 0; t <= 3; t += 3) {
-      timing_test(44100, 48, t, t ? 0 : 32, false);
-      timing_test(48000, 140, t, t ? 0 : 32, false);
-      timing_test(96000, 280, t, t ? 0 : 32, false);
+   ring_timing();
+   slide_lists();
+   for (int t = 0; t < TRACKS; ++t) {
+      const int transfer = t < 2 ? 32 : t == 2 ? 16 : -5;   /* bus delay minus ADC offset */
+      timing_test(44100, 67, t, transfer, false);
+      timing_test(48000, 161, t, transfer, false);
+      timing_test(96000, 321, t, transfer, false);
    }
-   timing_test(44100, 48, 0, 16, true);   /* 6xMONO takes B's previous block */
+   timing_test(44100, 67, 0, 16, true);   /* 6xMONO takes B's previous block */
    {  /* another rate */
       const clap_plugin_t *p = create(48000);
       const clap_plugin_latency_t *latency = p->get_extension(p, CLAP_EXT_LATENCY);
-      CHECK(latency->get(p) == 140, "latency at 48 kHz: %u", latency->get(p));
+      CHECK(latency->get(p) == 161, "latency at 48 kHz: %u", latency->get(p));
       render(p, 2, 48, 0);
       CHECK(loud() == 3, "48 kHz: outputs %x", loud());
       done(p);

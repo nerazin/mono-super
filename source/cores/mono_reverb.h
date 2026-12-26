@@ -144,7 +144,7 @@ static int mr_wrap(int p, int len) { return p >= len ? p - len : p < 0 ? p + len
 
 /* One 16-frame block. ctl: the block words of DEC DAMP GATE MIX HP LP INP. */
 static void mr_block(MonoReverb *v, const int32_t ctl[MR_CONTROLS],
-                     const int32_t in[2][MR_FRAMES], int32_t out[2][MR_FRAMES]) {
+                     const int32_t in[2][MR_FRAMES], int32_t out[2][MR_FRAMES], int32_t *work) {
    static const int32_t silent[MR_LINES] = {0};
    int32_t mono[MR_FRAMES], ln[MR_LINES][MR_FRAMES], fb[MR_LINES][MR_FRAMES], st[2][MR_FRAMES], gg[MR_FRAMES];
 
@@ -266,6 +266,8 @@ static void mr_block(MonoReverb *v, const int32_t ctl[MR_CONTROLS],
    for (int c = 0; c < 2; ++c)
       for (int i = 0; i < MR_FRAMES; ++i) st[c][i] = mr_sat(mr_mpy(gg[i], st[c][i]));
 
+   if (work) memcpy(work + 0x40, fb + 2, 3 * sizeof fb[0]);
+
    /* high-pass, then low-pass; each output trails its input by a sample */
    const int32_t ch = v->wide ? xr_hp[xr_index(ctl[MR_HIGHPASS])] : mr_coef[ctl[MR_HIGHPASS] >> 16], cl = mr_coef[ctl[MR_LOWPASS] >> 16];
    const int32_t gh = v->wide ? (8388608 - ch/2)/2 : mr_sat(-mr_mpy(0x400000, mr_sat(mr_w(ch) + mr_w(-MR_ONE - 1))));   /* (1 - c) / 2 */
@@ -276,6 +278,7 @@ static void mr_block(MonoReverb *v, const int32_t ctl[MR_CONTROLS],
       int32_t xp = v->hp_in[c];
       for (int i = 0; i < MR_FRAMES; ++i) {
          const int32_t yh = ch ? mr_sat(h) : st[c][i]/2, yl = mr_sat(l);
+         if (work) work[0x20 + 2*i + c] = mr_sat(h);
          h += -mr_mpy(xp, gh) - mr_mpy(ch, yh) + mr_mpy(st[c][i], gh);
          if (!ch) h = mr_w(yh);
          xp = st[c][i];

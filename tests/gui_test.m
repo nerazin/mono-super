@@ -1212,7 +1212,7 @@ int main(int argc, char **argv) {
       P->deactivate(P);
    }
 
-   /* INTL 6 at 120 BPM. One 1 Hz square, a stationary square, a fast
+   /* INTL 4 at 120 BPM. One 1 Hz square, a stationary square, a fast
     * square. A trig opens all three gates for about a quarter second. */
    {
       MtUi *ui = ui_of();
@@ -1221,7 +1221,7 @@ int main(int argc, char **argv) {
       for (int l = 0; l < 3; ++l) {
          const int id = P_LFO + l * 8;
          setp(id + 2, 1); setp(id + 3, 4); setp(id + 4, l == 2 ? 6 : 2);
-         setp(id + 5, l == 1 ? 0 : 64); setp(id + 6, 6); setp(id + 7, 64);
+         setp(id + 5, l == 1 ? 0 : 64); setp(id + 6, 4); setp(id + 7, 64);
       }
       CHECK(P->activate(P, 44100, 1, 512) && P->start_processing(P), "activate INTL");
       clap_event_note_t n = {{sizeof n, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON, 0}, -1, 0, 0, 60, 1.0};
@@ -1239,13 +1239,13 @@ int main(int argc, char **argv) {
       pump();
       const double x = atomic_load(&ui->lfo_pos[0]) / 8388608.0;
       CHECK(x > .3 && x < .4 && red(0, .07, 0) > 125 && red(0, .28, -1) > 145 && red(0, .76, 1) > 145 &&
-            red(0, x, 0) < 120 && red(0, .62, -1) < 120, "INTL moves the cut wave left, phase %.3f", x);
+            red(0, x, 0) < 120 && red(0, .55, -1) < 120, "INTL moves the cut wave left, phase %.3f", x);
       CHECK(redrawn(1096, 30) && redrawn(1172, 30) && red(1, .3, 1) > 150 && red(2, .3, 1) < 120 &&
             red(1, .07, 0) > 125 && red(2, .3, 0) > 125, "INTL moves across a stopped wave and gates a fast one");
-      clap_event_param_mod_t m = {{sizeof m, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD, 0}, P_LFO + 6, NULL, -1, -1, -1, -1, -6};
+      clap_event_param_mod_t m = {{sizeof m, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD, 0}, P_LFO + 6, NULL, -1, -1, -1, -1, -4};
       process(&m.header, 0, false); pump();
       CHECK(red(0, x, 1) > 220 && red(0, .88, -1) > 145 && red(0, .88, 0) < 120, "host modulation to INTL 0 restores the wave");
-      m.amount = 121; process(&m.header, 0, false); pump();
+      m.amount = 123; process(&m.header, 0, false); pump();
       for (int k = 0; k < 5; ++k)
          CHECK(red(0, .05 + k * .2, 1) > 125 && red(0, .15 + k * .2, 1) < 120 &&
                red(0, .15 + k * .2, 0) > 125, "INTL 127 pulse %d", k);
@@ -1325,7 +1325,7 @@ int main(int argc, char **argv) {
       CHECK(c[0] <= 230, "HOLD: a dot where the LFO runs: %d %d %d", c[0], c[1], c[2]);
       shot(dir, "17_lfo_hold");
       note(60, 0);
-      setp(P_LFO + 8 + 6, 3);
+      setp(P_LFO + 8 + 6, 2);
       param(4, 0);   /* POLY: two voices, trigged a third of a cycle apart */
       run(4);
       note(60, 1);
@@ -3228,6 +3228,8 @@ int main(int argc, char **argv) {
                pat[XP_SLOTS + 8 * t] = 1;
                pat[XP_LOCKS + 64 * t + t] = 90 + t;
             }
+            pat[XP_SLOTS + 8*5 + 4] = 8;   /* LFO 1 WAVE on the last track */
+            pat[XP_LOCKS + 6*64 + 5] = 50;
             CHECK(putPattern(36), "six tracks in C05");
             setp(OWN + SU_PAT_LINK, 0);
             click(1041 + 24, SCALEY);
@@ -3248,6 +3250,8 @@ int main(int argc, char **argv) {
                for (int i = t; i < 64; i += 16)
                   CHECK(pat[XP_PITCH + 64 * t + i] == 50 + t && pat[XP_LOCKS + 64 * t + i] == 90 + t, "track %d step %d pitch and lock", t + 1, i + 1);
             }
+            for (int i = 5; i < 64; i += 16)
+               CHECK(pat[XP_LOCKS + 6*64 + i] == 50, "growing bar lost WAVE position at step %d", i+1);
             /* Keep a trig on track 1 and a lone lock on track 6. The other tracks still grow. */
             mx_pattern_clear(pat);
             for (int t = 0; t < SU_TRACKS; ++t) mx_put_mask(pat + XP_AMP + 8 * t, 1ull << t);
@@ -3783,6 +3787,30 @@ int main(int argc, char **argv) {
             click(padx(7), PADY);
             CHECK(atomic_load(&ui_of()->pat[0].pitch[7]) == 48, "track 5 forgot C3 after switching tracks");
          }
+         {  /* A kit can hold a different envelope for tracks 4–6. */
+            kit = [V valueForKey:@"kitSysex"];
+            CHECK(mx_open(kit.bytes, (int)kit.length, &version, &number, image, MX_KIT_SIZE) == MX_KIT_SIZE, "kit before MULTI ENV");
+            const int a = XK_PAGES + 64, b = a + 3 * XK_PER;
+            const uint8_t first[] = {7, 45, 64, 127}, second[] = {91, 45, 64, 0};
+            memcpy(image + a, first, 4);
+            memcpy(image + b, second, 4);
+            file = [NSData dataWithBytes:msg length:(NSUInteger)mx_dump(MX_KIT, MX_KIT_VERSION, number, image, MX_KIT_SIZE, msg, runs)];
+            CHECK(import(V, sel_registerName("importSysexData:"), file), "kit with split MULTI ENV");
+            P->on_main_thread(P);
+            V = W.contentView.subviews.firstObject;
+            click(1312, 420);
+            pump();
+            CHECK([[V valueForKey:@"_setup"] intValue] == 4 && val(OWN + SU_MENV) == 7 && [[V valueForKey:@"_envSeen"] unsignedLongLongValue] == UINT64_C(0x00402d5b7f402d07),
+                  "MULTI TRIG did not show both envelopes");
+            shot(dir, "38_super_multi_split");
+            typeSetup(953, 142, OWN + SU_MENV, @"19", 19);
+            pump();
+            CHECK([[V valueForKey:@"_envSeen"] unsignedLongLongValue] == UINT64_C(0x00402d137f402d13), "attack edit replaced another field");
+            setp(OWN + SU_MENV + 3, 32);
+            pump();
+            CHECK([[V valueForKey:@"_envSeen"] unsignedLongLongValue] == UINT64_C(0x20402d1320402d13), "joined values after host edit");
+            click(1312, 420);
+         }
          {  /* Noncanonical LFO MULT bytes can select the default entry. Only a full reset replaces them. */
             kit = [V valueForKey:@"kitSysex"];
             CHECK(mx_open(kit.bytes, (int)kit.length, &version, &number, image, MX_KIT_SIZE) == MX_KIT_SIZE, "kit before LFO reset");
@@ -3911,6 +3939,8 @@ int main(int argc, char **argv) {
             pat[XP_TR_TRACK + 1] = 5;
             mx_put_mask(pat + XP_AMP + 8 * 5, 0x8);
             pat[XP_ARP_MODE + 5] = 1;
+            pat[XP_SLOTS + 8 + 4] = 8;   /* LFO 1 WAVE, inside entry 4 */
+            pat[XP_LOCKS] = 50;
             CHECK(putPattern(0), "taken");
             setp(OWN + SU_PER * 1 + SU_MACHINE, 2);   /* SWAVE SAW */
             P->on_main_thread(P);
@@ -3938,6 +3968,31 @@ int main(int argc, char **argv) {
                   (unsigned long long)mx_mask(pat + XP_SWING + 8 * 3), pat[XP_ARP_MODE + 3], pat[XP_TR_TRACK + 3]);
             CHECK(val(OWN + SU_PER * 3 + SU_MACHINE) == 2 && val(3 * 256 + 17) == 99 && val(OWN + SU_PORTA + 3) == 1 - porta, "and its machine, pages and trig settings");
             CHECK(lock(3, 0, 16) == 40, "and its lock");
+            CHECK(pat[XP_LOCKS + 3*64] == 50, "track paste rounded the original LFO position");
+            {
+               NSData *pasted = saveSuper();
+               const int edits = undoSteps;
+               void (*stepCmd)(id, SEL, int) = (void (*)(id, SEL, int))objc_msgSend;
+               stepCmd(V, sel_registerName("copyStep:"), 0);
+               stepCmd(V, sel_registerName("pasteStep:"), 14);
+               CHECK(image() && pat[XP_LOCKS + 3*64 + 14] == 50 && undoSteps == edits+1,
+                     "step paste rounded WAVE or lost the undo step");
+               /* A copied byte belongs to that lock. Deleting the lock and
+                * creating a new one in the same list entry must forget it. */
+               void (*edit)(id, SEL, int, uint64_t, int) = (void (*)(id, SEL, int, uint64_t, int))objc_msgSend;
+               const SEL setLock = sel_registerName("lock:steps:value:");
+               edit(V, setLock, P_LFO + 3, 1ull << 14, -1);
+               edit(V, setLock, P_LFO + 3, 1ull << 14, 4);
+               CHECK(image() && pat[XP_LOCKS + 3*64 + 14] == 47 && pat[XP_LOCKS + 3*64] == 50,
+                     "new WAVE lock reused a deleted position (%d)", pat[XP_LOCKS + 3*64 + 14]);
+               edit(V, setLock, P_LFO + 3, 1, 5);
+               edit(V, setLock, P_LFO + 3, 1, 4);
+               CHECK(image() && pat[XP_LOCKS + 3*64] == 47, "WAVE kept the old byte after changing entries");
+               restoreSuper(pasted);
+               CHECK(image() && pat[XP_LOCKS + 3*64] == 50 && pat[XP_LOCKS + 3*64 + 14] == 0xff,
+                     "restoring the track paste lost the LFO slide position");
+               undoSteps = edits;
+            }
             choose(1, @"Copy Melody");
             choose(5, @"Paste Melody from Track 2");
             CHECK(undoSteps == 2 && !strcmp(undoName, "Paste Melody"), "MELODY pasted: %d, %s", undoSteps, undoName);

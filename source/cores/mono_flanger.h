@@ -90,13 +90,14 @@ typedef struct {
    mfl_acc depth;                 /* minus DEP after the glide (24.24) */
    int32_t span;                 /* DEP x delay: the sweep at the last block */
    int32_t width;                /* WID after the glide */
+   int32_t ye4[12];           /* WID sine ramp beyond the end of the EQ */
    int32_t rot_cos, rot_sin;     /* the WID rotation at the last block */
    int32_t y40;   /* work word that can reach the next VO-6 init */
    int wide;
    int32_t gate, blocks;         /* output gate and block count, up to MFL_GATE */
    int32_t pos;                  /* write position in the rings */
    int32_t ring[2][MFL_RING];
-   int32_t yad[3];               /* Y:$ad..$af after the block: the left read's x^3 at frames 13..15 */
+   int32_t ya4[12];              /* Y:$a4..$af after the block: the left read's x^3 at frames 4..15 */
 } MonoFlanger;
 
 static int32_t mfl_target(int32_t del) { return mfl_sat(mfl_mpy(del, -1021) - mfl_w(3)); }   /* -(3 + 7.98 DEL) */
@@ -118,9 +119,18 @@ static void mfl_ramp(mfl_acc from, int32_t to, int32_t ramp[MFL_FRAMES]) {
    for (int i = 0; i < MFL_FRAMES; ++i) ramp[i] = mfl_sat(from + i * step);
 }
 
+/* A value inherited on a live change can put the first sweep outside
+ * both rings. Only that exceptional tap needs the rest of the DSP's
+ * sample memory. A single isolated effect has no neighbour. */
+typedef struct {
+   const void *kernel;
+   unsigned base;
+   int32_t (*sample)(const void *kernel, unsigned address);
+} MflMemory;
+
 /* One 16-frame block. ctl: the block words of DEL DEP SPD MIX FB WID INP. */
 static void mfl_block(MonoFlanger *f, const int32_t ctl[MFL_CONTROLS],
-                     const int32_t in[2][MFL_FRAMES], int32_t out[2][MFL_FRAMES]) {
+                     const int32_t in[2][MFL_FRAMES], int32_t out[2][MFL_FRAMES], int32_t *work, const MflMemory *memory) {
    int32_t dry[2][MFL_FRAMES], lfo[2][MFL_FRAMES], rc[MFL_FRAMES], rs[MFL_FRAMES], span[MFL_FRAMES], wet[2][MFL_FRAMES];
 
    const int32_t gate = f->blocks < MFL_GATE ? 0 : -MFL_ONE - 1;   /* -1 once open */
@@ -154,6 +164,7 @@ static void mfl_block(MonoFlanger *f, const int32_t ctl[MFL_CONTROLS],
    f->rot_sin = !f->wide && k < 0 ? 0 : xr_signed_phase(mfl_sine, k);
    f->rot_cos = xr_signed_phase(mfl_sine, k + 0x800);
    mfl_ramp(mfl_w(old_s), f->rot_sin, rs);
+   memcpy(f->ye4, rs + 4, sizeof f->ye4);
    mfl_ramp(mfl_w(old_c), f->rot_cos, rc);
    for (int i = 0; i < MFL_FRAMES; ++i) {
       lfo[0][i] = mfl_sat(mfl_mpy(rc[i], cs[i]) + mfl_mpy(rs[i], sn[i]));
@@ -188,29 +199,52 @@ static void mfl_block(MonoFlanger *f, const int32_t ctl[MFL_CONTROLS],
 
    /* wet: the ring at the swept delay, 4-point Lagrange interpolation */
    for (int c = 0; c < 2; ++c) {
-      const int32_t *r = f->ring[c];
       mfl_acc d = old_delay;
       for (int i = 0; i < MFL_FRAMES; ++i) {
          const mfl_acc at = ((mfl_mpy(lfo[c][i], span[i])) >> 10) + d;
          d += step;
-         /* A span inherited on assignment can exceed one revolution.
-          * The address generator adds the ring size just once. A right
-          * tap can land in the left ring, a left tap in unused space. */
-         const int offset = base + (int32_t)(at >> 24);
+         /* The DSP corrects the position by at most one revolution.
+          * An exact multiple of the length steps between aligned rings.
+          * All four interpolation reads wrap within the resulting ring. */
+         const int delta = (int32_t)(at >> 24);
+         int offset = base + delta;
+         if (delta & MFL_MASK) {
+            if (offset < 0) offset += MFL_RING;
+            else if (offset >= MFL_RING) offset -= MFL_RING;
+         }
          const int q = offset & MFL_MASK;
-         const int32_t *tap = r;
-         if (offset < -MFL_RING) tap = c && offset >= -2 * MFL_RING ? f->ring[0] : NULL;
+         const int page = c*MFL_RING + offset - q;
          const int32_t x = (int32_t)((at & 0xffffff) >> 1), x2 = mfl_sat(mfl_mpy(x, x)), x3 = mfl_sat(mfl_mpy(x, x2));
-         if (c == 0 && i >= 13) f->yad[i - 13] = x3;
+         if (c == 0 && i >= 4) f->ya4[i - 4] = x3;
          const int32_t h0 = mfl_sat(mfl_mpy(x3, -0x155555) + mfl_mpy(x2, 0x400000) + mfl_mpy(x, -0x2aaaab));
          const int32_t h1 = mfl_sat(mfl_mpy(x3, 0x400000) - mfl_w(x2) + mfl_mpy(x, -0x400000) + mfl_w(0x800000));
          const int32_t h2 = mfl_sat(mfl_mpy(x3, -0x400000) + mfl_mpy(x2, 0x400000) + mfl_mpy(x, MFL_ONE));
          const int32_t h3 = mfl_sat(mfl_mpy(x3, 0x155555) + mfl_mpy(x, -0x155555));
-         wet[c][i] = tap ? mfl_sat(mfl_mpy(tap[q], h0) + mfl_mpy(tap[(q + 1) & MFL_MASK], h1) +
-                                  mfl_mpy(tap[(q + 2) & MFL_MASK], h2) + mfl_mpy(tap[(q + 3) & MFL_MASK], h3)) : 0;
+         if (work) {
+            const int j = c*MFL_FRAMES + i;
+            work[0x20 + j] = (int32_t)(at >> 24);
+            work[0x40 + 4*j] = h0;
+            work[0x41 + 4*j] = h1;
+            work[0x42 + 4*j] = h2;
+            work[0x43 + 4*j] = h3;
+         }
+         if (page == 0 || page == MFL_RING) {
+            const int32_t *tap = f->ring[page != 0];
+            wet[c][i] = mfl_sat(mfl_mpy(tap[q], h0) + mfl_mpy(tap[(q + 1) & MFL_MASK], h1) +
+                                mfl_mpy(tap[(q + 2) & MFL_MASK], h2) + mfl_mpy(tap[(q + 3) & MFL_MASK], h3));
+         } else {
+            const int32_t h[4] = {h0, h1, h2, h3};
+            mfl_acc sum = 0;
+            if (memory) for (int j = 0; j < 4; ++j) {
+               const unsigned addr = memory->base + page + ((q + j) & MFL_MASK);
+               sum += mfl_mpy(memory->sample(memory->kernel, addr), h[j]);
+            }
+            wet[c][i] = mfl_sat(sum);
+         }
       }
    }
 
+   if (work) memcpy(work + 0xe0, wet, sizeof wet);
    const int32_t through = mfl_sat(-mfl_mpy(gate, mfl_half_root2));
    const int32_t mix = ctl[MFL_MIX], keep = mfl_sat(mfl_w(MFL_ONE) - mfl_w(mix));
    for (int c = 0; c < 2; ++c)

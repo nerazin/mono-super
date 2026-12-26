@@ -309,7 +309,7 @@ static double mu_value(MuKind kind, int32_t w, int32_t beside) {
    }
    case MU_VEN: return mu_ven(w, beside, false);
    case MU_RING: return w <= 0 ? 0 : 100 * fmin(1, w / (double)0x7f0000);   /* the carrier at MIX, the input itself at 127/128 - MIX */
-   case MU_INTL: return w >> 6 ? 2.0 * 96 * ((double)0x78f00000 / (w >> 6) + beside) / (44100.0 * 5760) : 0;   /* on and off once: the main OS's timer,
+   case MU_INTL: return w >> 6 ? 2.0 * MT_GATE_SAMPLES * ((double)0x78f00000 / (w >> 6) + beside) / (44100.0 * 5760) : 0;   /* on and off once: the main OS's timer,
       every other frame, takes a step more at each turn; beside: the tick, 24 x BPM */
    case MU_FB_CH: return -100 * (t + MH_FB_OFFSET / 8388608.0);
    case MU_FB_CH_EXT: return mh_bipolar_feedback(w) * (100.0 / 8388608);

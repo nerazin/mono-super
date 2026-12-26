@@ -134,7 +134,7 @@ static void mh_ramp(mh_acc from, int32_t to, int32_t ramp[MH_FRAMES]) {
 
 /* One 16-frame block. ctl: the block words of DEL DEP SPD MIX FB WID LP INP. */
 static void mh_block(MonoChorus *h, const int32_t ctl[MH_CONTROLS],
-                     const int32_t in[2][MH_FRAMES], int32_t out[2][MH_FRAMES]) {
+                     const int32_t in[2][MH_FRAMES], int32_t out[2][MH_FRAMES], int32_t *work) {
    int32_t dry[2][MH_FRAMES], cs[MH_FRAMES], sn[MH_FRAMES], rc[MH_FRAMES], rs[MH_FRAMES], span[MH_FRAMES];
    int32_t lfo[6][MH_FRAMES], wet[2][MH_FRAMES], lp[2][MH_FRAMES];
 
@@ -210,7 +210,13 @@ static void mh_block(MonoChorus *h, const int32_t ctl[MH_CONTROLS],
             const int origin = base - mask - 1, offset = (int)(at >> 24);
             const int32_t x0 = r[(origin + (offset & mask)) & MH_MASK];
             const int32_t x1 = r[(origin + ((offset + 1) & mask)) & MH_MASK];
-            sum[i] += mh_mpy(third, mh_sat(mh_w(x0) + (mh_acc)(x1 - x0) * (at & 0xffffff)));
+            const int32_t tap = mh_sat(mh_w(x0) + (mh_acc)(x1 - x0) * (at & 0xffffff));
+            if (work) {
+               const int j = MH_FRAMES * (3*c + l) + i;
+               work[0x20 + j] = offset;
+               work[0x80 + j] = tap;
+            }
+            sum[i] += mh_mpy(third, tap);
          }
       }
       for (int i = 0; i < MH_FRAMES; ++i) wet[c][i] = mh_sat(sum[i]);

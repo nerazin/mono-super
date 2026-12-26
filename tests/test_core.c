@@ -73,6 +73,69 @@ static uint32_t machine_changes(int note, int continuous) {
    return hash;
 }
 
+/* Change SRR and all eight machine knobs every block while the delay
+ * slows down across its wrap. The reference leaves the DSP work area
+ * intact. Hash the three buses and every word written to the lines. */
+static void work_words(int32_t w[MK_TRACKS][MT_WORDS], int32_t adc[MK_BUS], const int *mach, int b, uint32_t *seed) {
+   static const unsigned char page[24] = {0,0,127,127,64,64,64,0, 0,127,0,0,0,32,64,64, 64,64,0,98,57,38,7,104};
+   for (int i = 0; i < MK_BUS; ++i) adc[i] = (int32_t)(six_rng(seed) >> 1) - 0x400000;
+   for (int n = 0; n < MK_TRACKS; ++n) {
+      int32_t *v = w[n];
+      for (int i = 0; i < 24; ++i) v[i] = page[i] << 16;
+      v[W_PMOD] = 64 << 16;
+      v[W_LEVEL] = 100 << 16;
+      v[W_PITCH] = (55 + 3*n) * 2048 / 12;
+      v[W_ROUTE] = (1 << n) | (MT_FX(mach[n]) ? MT_INP_AB : 0);
+      v[W_TICK] = b < 8 ? 5992 : 720;
+      v[W_RECIP] = 0x800000 / v[W_TICK];
+      v[W_DTIM] = (b < 8 ? 98 : 127) << 16;
+      v[W_SRR] = (int32_t)(six_rng(seed) % 0x7f0001u);
+      v[W_NOTE] = b ? 0 : 0x81;
+      v[W_FTRIG] = b == 0;
+      for (int i = 0; i < 8; ++i) v[W_SYN + i] = (int32_t)(six_rng(seed) % 0x7f0001u);
+      if (mach[n] == MT_RINGMOD) v[W_SYN + 1] = 0;
+   }
+}
+
+/* A rounded reciprocal can carry a negative fraction across a block
+ * boundary. Switching to SRR 0 here consumes a word from the filter. */
+static int srr_drop(int block) {
+   return (block == 0 ? 87 : block <= 12 ? 26 : block <= 14 ? 28 : 0) << 16;
+}
+
+static uint32_t work_hash(int first, int rings, int drop) {
+   static MonoKernel k;
+   static MonoTrack tracks[MK_TRACKS];
+   MonoTrack *const tr[MK_TRACKS] = {tracks, tracks + 1, tracks + 2};
+   int mach[MK_TRACKS], wr[MK_TRACKS];
+   uint32_t seed = 123, hash = 2166136261u;
+   mk_reset(&k, rings, tr);
+   for (int n = 0; n < MK_TRACKS; ++n) mach[n] = (first + n) % MT_MACHINES;
+   for (int b = 0; b < 256; ++b) {
+      int32_t w[MK_TRACKS][MT_WORDS] = {{0}}, bus[3][MK_BUS] = {{0}}, adc[MK_BUS], mono[MK_TRACKS * MT_FRAMES];
+      work_words(w, adc, mach, b, &seed);
+      if (drop && b <= 20)
+         for (int n = 0; n < MK_TRACKS; ++n) w[n][W_SRR] = srr_drop(b);
+      for (int n = 0; n < MK_TRACKS; ++n) {
+         if (!b) {
+            mt_reset(tr[n], mach[n], w[n][W_PITCH]);
+            tr[n]->amp.stage = 0;
+            tr[n]->none = mach[n] == MT_GND;
+            md_settle(&tr[n]->delay, w[n][W_DTIM], w[n][W_TICK]);
+         }
+         wr[n] = md_hi(tr[n]->delay.wpos);
+      }
+      mk_block(&k, (const int32_t (*)[MT_WORDS])w, adc, bus, mono);
+      if (rings == 3) mk_modes(&k, 0, bus, NULL, mono);
+      for (int n = 0; n < MK_TRACKS; ++n) {
+         for (int i = 0; i < MK_BUS; ++i) hash = st_fnv(hash, bus[n][i]);
+         for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < MT_FRAMES; ++i) hash = st_fnv(hash, tr[n]->delay.line[ch][(wr[n] + i) & MD_MASK]);
+      }
+   }
+   return hash;
+}
+
 /* OS 1.32B wet output, both channels. Start with the read head just ahead
  * of the write head across the wrap, then slow the line after eight blocks.
  * The first case produces signal even with silence and the send closed. */
@@ -224,7 +287,7 @@ static uint32_t trig_hash(void) {
       if (six_rng(&seed) % 25 == 0) mt_host_lock(&h, 15, (int32_t)(six_rng(&seed) % 128) << 16);
       if (six_rng(&seed) % 300 == 0) { const int l = (int)(six_rng(&seed) % 3); h.raw[l][0] = six_rng(&seed) % 2 ? 32 : 0; h.raw[l][1] = 120; h.raw[l][7] = (int32_t)(six_rng(&seed) % 128); }
       if (six_rng(&seed) % 300 == 0) h.assign[six_rng(&seed) % 4] = (MtAssign){six_rng(&seed) % 2 ? 2 : 8, 7, mt_assign_value((int)(six_rng(&seed) % 128), 2, 7, (int)(six_rng(&seed) % 128) - 64)};
-      mt_host_frame(&h, NULL);
+      mt_host_frame_elapsed(&h, NULL, 24);   /* reference hash with 24 blocks between LFO steps */
       x = st_fnv(st_fnv(st_fnv(x, h.block[W_PORT]), h.word[W_PORT]), h.no_port);
    }
    return x;
@@ -264,9 +327,13 @@ static uint32_t note_hash(void) {
    return x;
 }
 
-static const uint32_t expect_track[MT_MACHINES] = {0xa26f567au, 0x8180bae7u, 0xb5c3f419u, 0xcafa0803u, 0x4ce5591du, 0xb9032731u, 0x6fc356dau, 0x99005988u,
-   0x7ffe5b3bu, 0xb27d9859u, 0xd5df00b7u, 0x269ef810u, 0x3013359au, 0xe2667fceu, 0x88c4c553u, 0x4278f15eu,
-   0xfa80274au, 0xc99a9c14u, 0x4d41862cu, 0x4b75ab11u, 0x4c6452e1u, 0xe7f2adc5u};   /* SID and the DigiPRO machines from the firmware (lab/dpro/golden.cpp) */
+/* OS 1.32B with the working buffers left intact, 12,000 blocks each. */
+static const uint32_t expect_track[MT_MACHINES] = {
+   0x43329e95u, 0xa00ad9a8u, 0xb5c3f419u, 0xbedddb0bu, 0xd609c4a3u, 0x4ab02c65u,
+   0xcc9916f2u, 0x7fd48c36u, 0x47d3378cu, 0x9ace8a0bu, 0x67d5af77u, 0xf3cba89au,
+   0x53acf593u, 0x3f8d16dbu, 0x286fea78u, 0xc66de843u, 0x63a00fc5u, 0x9bcb960du,
+   0x3d42c804u, 0x3a175b36u, 0xc2f4389bu, 0xe7f2adc5u
+};
 #define EXPECT_DPRO 0x4746c93bu   /* the copied and generated tables of SID and the DigiPRO machines; lab/dpro/tabs.c compares them with the firmware's */
 #define EXPECT_TABLE 0x00e321fau
 #define EXPECT_HOST 0xe67ee683u
@@ -296,7 +363,7 @@ static uint32_t host_hash(int assign) {
          if (st_rnd(12) == 0) { ctl[1] = (int)st_rnd(128); ctl[0] = (int)st_rnd(128); }
          for (int i = 0; i < 4; ++i) h.assign[i] = (MtAssign){row[i][0], row[i][1], mt_assign_value(ctl[i & 1], row[i][0], row[i][1], row[i][2])};
       }
-      mt_host_frame(&h, NULL);
+      mt_host_frame_elapsed(&h, NULL, 24);   /* reference hash with 24 blocks between LFO steps */
       for (int w = 0; w < 24; ++w) x = st_fnv(x, h.block[w]);
       x = st_fnv(x, h.block[W_PMOD]);
       x = st_fnv(x, h.block[W_LEVEL]);
@@ -322,12 +389,12 @@ static void fx_start(int machine) {
    mt_reset(&fx, machine, 0);
    mt_machine_init(&fx, fx_syn);
    int32_t out[2][MT_FRAMES];
-   for (int b = 0; b < 1100; ++b) mt_fx(&fx, fx_syn, 0, out);
+   for (int b = 0; b < 1100; ++b) mt_fx(&fx, fx_syn, 0, out, NULL, NULL);
 }
 static void fx_block(const double x[MT_FRAMES], double y[2][MT_FRAMES]) {
    int32_t out[2][MT_FRAMES];
    for (int i = 0; i < MT_FRAMES; ++i) fx.in[0][i] = fx.in[1][i] = (int32_t)lrint(x[i] * 8388607);
-   mt_fx(&fx, fx_syn, 0, out);
+   mt_fx(&fx, fx_syn, 0, out, NULL, NULL);
    for (int i = 0; i < MT_FRAMES; ++i) { y[0][i] = out[0][i] / 8388608.0; y[1][i] = out[1][i] / 8388608.0; }
 }
 static void fx_knobs(int k0, int k1, int k2, int k3, int k4, int k5, int k6, int k7) {
@@ -578,9 +645,9 @@ static double track_sine(int32_t w[MT_WORDS], double hz, double level, int settl
       whole.amp.level = MF_ONE;
       if (clip) {   /* the filter alone, for the words into its clipper */
          int32_t x[2][MT_FRAMES], low[2][MT_FRAMES], hp, lp;
-         mt_fx(&whole, w + W_SYN, 0, x);
+         mt_fx(&whole, w + W_SYN, 0, x, NULL, NULL);
          mt_positions(w, 0, 0, &hp, &lp);
-         mt_filter(&whole, w, hp, lp, x, low, NULL, NULL);
+         mt_filter(&whole, w, hp, lp, x, low, NULL, NULL, whole.srr.mem);
          if (b >= settle) for (int i = 0; i < 12; ++i) sum += pow(low[0][4 + i] / 8388608.0, 2);
          continue;
       }
@@ -803,7 +870,7 @@ static double mod_level(int m, const int32_t syn[8], double ratio, double hz) {
    fm.env[0] = fm.env[1] = fm.env[2] = MF_ONE;
    if (m == MT_DYN) fm.env[1] = fm.env[2] = 0;
    for (int b = 0; b < 1200; ++b) {
-      if (m == MT_STAT) mf_stat(&fm, syn, base, mod); else if (m == MT_PAR) mf_par(&fm, syn, base, mod); else mf_dyn(&fm, syn, base, mod);
+      if (m == MT_STAT) mf_stat(&fm, syn, base, mod); else if (m == MT_PAR) mf_par(&fm, syn, base, mod, NULL); else mf_dyn(&fm, syn, base, mod);
       if (b < 400) continue;
       for (int i = 0; i < MF_N; ++i) {
          const double a = 2 * M_PI * hz / 88200 * (b * (double)MF_N + i);
@@ -1066,9 +1133,9 @@ static void efx_syn(void) {
          static MonoFm fm;
          int32_t syn[8] = {60 << 16, j ? k << 16 : 64 << 16, 0, 0, 0, 0, 64 << 16, 0}, out[16];
          mf_init(&fm, MF_STAT);
-         for (int b = 0; b < 10; ++b) mf_block(&fm, syn, 0x2000, !b, out);
+         for (int b = 0; b < 10; ++b) mf_block(&fm, syn, 0x2000, !b, out, NULL);
          const mf_acc from = fm.fbo.phase;
-         mf_block(&fm, syn, 0x2000, 0, out);
+         mf_block(&fm, syn, 0x2000, 0, out, NULL);
          step[j] = (double)(((fm.fbo.phase - from) % ((mf_acc)0x2000 << 24) + ((mf_acc)0x2000 << 24)) % ((mf_acc)0x2000 << 24));
       }
       near_to("1FIN", k, step[1] / step[0], mu_value(MU_FINE, k << 16, 0), 1e-4);
@@ -1104,7 +1171,7 @@ static void efx_syn(void) {
          fm.env[env] = MF_ONE;
          const double want = mu_value(MU_ENV, syn[id], 0);
          if (want > 200000) continue;   /* minutes */
-         for (; fm.env[env] > MF_ONE / 1000; ++n) { if (m == MT_STAT) mf_stat(&fm, syn, 1 << 20, mod); else if (m == MT_PAR) mf_par(&fm, syn, 1 << 20, mod); else mf_dyn(&fm, syn, 1 << 20, mod); }
+         for (; fm.env[env] > MF_ONE / 1000; ++n) { if (m == MT_STAT) mf_stat(&fm, syn, 1 << 20, mod); else if (m == MT_PAR) mf_par(&fm, syn, 1 << 20, mod, NULL); else mf_dyn(&fm, syn, 1 << 20, mod); }
          near_to("an envelope's fall", 1000 * i + k, n * 16 / 44.1, want, 1.1 * 16 / 44.1 + 0.002 * want);
       }
    }
@@ -1169,7 +1236,7 @@ static void more_values(void) {
          mg_init(&g, 1);
          double e = 0;
          for (int b = 0; b < 2000; ++b) {
-            mg_block(&g, syn, 0, out);
+            mg_block(&g, syn, 0, out, NULL);
             for (int j = 0; j < MG_FRAMES; ++j) e += pow((out[0][j] - out[1][j]) / 8388608.0, 2);
          }
          diff[k] = sqrt(e);
@@ -1221,7 +1288,7 @@ static void more_values(void) {
          }
          if (h.lfo[0].gate != was) { was = h.lfo[0].gate; last = f; if (first < 0) first = f; else ++flips; }
       }
-      const double whole = 2.0 * (last - first) / flips * 48 / 44100 * bpm / 240;
+      const double whole = 2.0 * (last - first) / flips * MT_CONTROL_SAMPLES / 44100 * bpm / 240;
       near_to("INTL", k, whole / mu_value(MU_INTL, k << 16, 24 * bpm), 1, 0.002);
    }
    near_to("INTL 0", 0, mu_value(MU_INTL, 0, 2880), 0, 0);
@@ -1247,7 +1314,7 @@ static void more_values(void) {
             static MonoGnd g;
             int32_t syn[8] = {64 << 16, at3[k] << 16, 64 << 16}, out[2][MG_FRAMES];
             mg_init(&g, 1);
-            for (int b = 0; b < N / MG_FRAMES; ++b) { mg_block(&g, syn, 0, out); for (int j = 0; j < MG_FRAMES; ++j) z[k][b * MG_FRAMES + j] = out[0][j] / 8388608.0; }
+            for (int b = 0; b < N / MG_FRAMES; ++b) { mg_block(&g, syn, 0, out, NULL); for (int j = 0; j < MG_FRAMES; ++j) z[k][b * MG_FRAMES + j] = out[0][j] / 8388608.0; }
          } else if (kind == 1) {
             const int32_t syn[8] = {0, 0, 0, at3[k] << 16, 40 << 16};
             machine_run(MT_ENS, syn, 0x3000, z[k], N);
@@ -1337,7 +1404,7 @@ static void more_values(void) {
          mf_init(&fm, m - MT_STAT);
          double most = 0;
          for (int b = 0; b < 4000; ++b) {
-            mf_block(&fm, syn, 0x3000 + b % 7, !b, out);
+            mf_block(&fm, syn, 0x3000 + b % 7, !b, out, NULL);
             most = fmax(most, fabs((double)fm.fbo.fb / 16777216));
          }
          near_to("an FM+ feedback", 1000 * m + k, 2 * M_PI * most / 8192 / mu_value(MU_FBFM, k << 16, 0), 1, 0.01);
@@ -1378,6 +1445,94 @@ static void more_values(void) {
          const double want = mu_value(MU_VEN, k << 16, v << 16) - mu_value(MU_VEN, 64 << 16, v << 16);
          if (want > -60) near_to("1VEN", 1000 * v + k, 10 * log10(e[1] / e[0]), want, 0.15);
       }
+}
+
+/* Distinct pitches and stereo ramps make the one-block stagger and
+ * the DMA phase visible even when the audio path would be silent. */
+static void check_link(void) {
+   static MonoSix six;
+   static MonoTrack last[2];
+   MonoTrack *tracks[6] = {NULL, NULL, &last[0], NULL, NULL, &last[1]};
+   int32_t w[6][MT_WORDS] = {{0}};
+   for (int pass = 0; pass < 2; ++pass) {
+      m6_reset(&six, tracks);
+      last[0].pitch = last[1].pitch = 0;
+      for (int b = 0; b < 80; ++b) {
+         m6_prch(&six, w, b & 1);
+         const int from6 = b - 2 - !(b & 1), from3 = b - 2 - (b & 1);
+         near_to("PRCH 6 to 1", b, w[0][W_PRCH], from6 < 0 ? 0 : 600 + from6, 0);
+         near_to("PRCH 3 to 4", b, w[3][W_PRCH], from3 < 0 ? 0 : 300 + from3, 0);
+         last[0].pitch = 300 + b;
+         last[1].pitch = 600 + b;
+      }
+   }
+   const int in[] = {0, 0, 16, 5, 5, 5}, ext_at[] = {8, 14, 19, 4, 9, 14};
+   int32_t input[2 * M6_INPUT], ext[2][MT_FRAMES];
+   for (int i = 0; i < 2 * M6_INPUT; ++i) input[i] = 17*i - 193;
+   for (int t = 0; t < 6; ++t) {
+      m6_ext(t, input, ext);
+      for (int i = 0; i < MK_BUS; ++i) {
+         near_to("track input", t, m6_input(t, input)[i], input[i + 2*in[t]], 0);
+         near_to("RINGMOD EXT", t, ext[i&1][i/2], input[i + 2*ext_at[t]], 0);
+      }
+   }
+}
+
+/* With a negative filter sample, a second out-of-range position
+ * follows. Exercise both halves of each 24.24 carry, including $98. */
+static void check_srr_drop(void) {
+   for (int neg = 0; neg < 2; ++neg) {
+      MonoSrrChorus s;
+      int32_t io[2][16] = {{0}};
+      sr_reset(&s);
+      for (int b = 0; b < 15; ++b) sr_srr(&s, srr_drop(b), io);
+      near_to("SRR carry", neg, s.phase_hi, -1, 0);
+      near_to("SRR fraction", neg, s.phase_lo, 0x7fffd8, 0);
+      s.mem[0x91] = neg ? -43870 : 25677;
+      s.y91[0] = 0x2643;
+      sr_srr(&s, 0, io);
+      near_to("SRR at 17", neg, s.phase_hi, neg ? -43886 : 1, 0);
+      near_to("SRR at 17 fraction", neg, s.phase_lo, neg ? 0x2643 : 0, 0);
+      if (!neg) continue;
+      sr_srr(&s, 0, io);
+      near_to("SRR outside", 0, s.phase_hi, -16, 0);
+      near_to("SRR outside fraction", 0, s.phase_lo, 0, 0);
+      s.mem[0x98] = -54239;
+      s.y91[7] = 0xffd8e5;
+      sr_srr(&s, 0, io);
+      near_to("SRR at 24", 0, s.phase_hi, -54255, 0);
+      near_to("SRR at 24 fraction", 0, s.phase_lo, 0xffd8e5, 0);
+   }
+}
+
+/* A clock target can wait through the LFO evaluation on frame 8.
+ * A new lock cancels only its own pending copy. Modulation continues
+ * to reach the running LFO during that wait. */
+static void check_lfo_slide(void) {
+   for (int l = 0; l < 3; ++l)
+      for (int k = 0; k < 8; ++k)
+         for (int when = 2; when <= 9; ++when) {
+            MtHost h = {0};
+            int32_t mod[MT_LOCKS] = {0};
+            const int id = MT_KNOBS + 8*l + k;
+            const int other = (l + 1) % 3;
+            mt_host_reset(&h);
+            h.word[W_TICK] = 2880;
+            mt_host_lock(&h, id, 23 << 16);
+            mod[id] = 3 << 16;
+            for (int f = 0; f < 11; ++f) {
+               if (f == when) {
+                  mt_host_lfo_target(&h, l, k, 66, 1);
+                  mt_host_lfo_target(&h, other, k, 81, 1);
+                  mt_host_lock(&h, MT_KNOBS + 8*other + k, 17 << 16);
+               }
+               if (f == 9) mt_host_lfo_target(&h, l, k, 77, 1);
+               mt_host_frame(&h, mod);
+               near_to("LFO target waits for slew", id, h.raw[l][k], f < 9 ? 23 : 77, 0);
+               near_to("LFO host offset", id, h.shadow[l][k], (f < 9 ? 26 : 80) << 16, 0);
+               if (f >= when) near_to("lock supersedes LFO target", id, h.raw[other][k], 17, 0);
+            }
+         }
 }
 
 /* The editor reads the actual additions. Start from a locked BASE with a
@@ -1435,14 +1590,14 @@ static void check_machine_units(void) {
          MonoSid s = {0};
          int32_t syn[8] = {w, w, 0, 0x400000, 0, 0, w};
          sid_init(&s);
-         sid_block(&s, syn, ms_freq(10000), 0, 0, out);
+         sid_block(&s, syn, ms_freq(10000), 0, 0, out, NULL);
          near_to("MFRQ", k, (s.y[0x18] & 0xffffff) * hz, mu_value(MU_MFRQ, w, 0), 0.001);
          near_to("SID PWAD", k, s.y[0x19] * hz, mu_value(MU_PWAD, w, 0), 0.00001);
          syn[1] = s.y[0x19] = 0;
          int positive = 0;
          for (int i = 0; i < 256; ++i) {
             s.y[0x17] = dp_sx((i << 16) + 0x8000);
-            sid_block(&s, syn, 0, 0, 0, out);
+            sid_block(&s, syn, 0, 0, 0, out, NULL);
             positive += s.y6d[0] > 0;
          }
          near_to("SID PW", k, 100.0 * positive / 256, mu_value(MU_SID_PW, w, 0), 0);
@@ -1451,18 +1606,18 @@ static void check_machine_units(void) {
          MonoWave s = {0};
          int32_t syn[8] = {0, w, w, 0, 0x400000, w};
          dw_init(&s);
-         dw_block(&s, syn, ms_freq(10000), 0, 0, out);
+         dw_block(&s, syn, ms_freq(10000), 0, 0, out, NULL);
          near_to("WP", k, 100.0 * (s.y[0x1f] - 512) / 512, mu_value(MU_MIX, w, 0), 0.01);
          near_to("WPM", k, s.y[0x17] * hz, mu_value(MU_WPM, w, 0), 0.00001);
          int blocks = 1;
-         while (s.y[0x19] && blocks < 1000) { dw_block(&s, syn, ms_freq(10000), 0, 0, out); ++blocks; }
+         while (s.y[0x19] && blocks < 1000) { dw_block(&s, syn, ms_freq(10000), 0, 0, out, NULL); ++blocks; }
          near_to("SFRQ", k, k ? 44100.0 / 16 / blocks : blocks - 1, mu_value(MU_SFRQ, w, 0), 0.001);
       }
       {
          MonoVo6 s = {0};
          int32_t syn[8] = {w, w, 0, 0, 0, w, w};
          mv_init(&s, syn);
-         mv_block(&s, syn, ms_freq(10000), 0, 1, out);
+         mv_block(&s, syn, ms_freq(10000), 0, 1, out, NULL);
          for (int i = 0; i < 2; ++i) {
             const double a = acos(s.ramp[0][i][1] / (double)mv_cosk[i]);
             near_to(i ? "VOC2" : "VOC1", k, a * 44100 / (2 * acos(-1.0)), mu_value(i ? MU_VOC2 : MU_VOC1, w, 0), 0.1);
@@ -1481,11 +1636,11 @@ static void check_machine_units(void) {
          near_to("RTRG", k, s.y[0x19] == 0x7fffff ? INFINITY : s.y[0x19] + 1, mu_value(MU_RTRG, w, 0), 0);
          s.y[0x19] = 1;
          int blocks = 0;
-         while (s.y[0x19] && blocks < 3000) { db_block(&s, syn, 0x400000, out); ++blocks; }
+         while (s.y[0x19] && blocks < 3000) { db_block(&s, syn, 0x400000, out, NULL); ++blocks; }
          near_to("RTIM", k, blocks * 16 / 44.1, mu_value(MU_RTIM, w, 0), 0.001);
          const double step = dp_ulong(s.y[0x12], s.y[0x13]);
          syn[0] = 64 << 16;
-         db_block(&s, syn, 0x400000, out);
+         db_block(&s, syn, 0x400000, out, NULL);
          near_to("PTCH", k, 12 * log2(step / dp_ulong(s.y[0x12], s.y[0x13])), mu_value(MU_PTCH, w, 0), 0.01);
       }
       for (int i = 0; i < 3; ++i) {
@@ -1493,11 +1648,11 @@ static void check_machine_units(void) {
          MonoDdrw s = {0};
          int32_t syn[8] = {0, w, 0, w, w, 0, w};
          dd_init(&s, syn);
-         dd_block(&s, syn, ms_freq(10000), tick, out);
+         dd_block(&s, syn, ms_freq(10000), tick, out, NULL);
          const double step = ms_long(s.x[0x10], (uint32_t)s.y[0x10]);
          syn[2] = 0x20000;
          syn[5] = 96 << 16;
-         dd_block(&s, syn, ms_freq(10000), tick, out);
+         dd_block(&s, syn, ms_freq(10000), tick, out, NULL);
          for (int voice = 1; voice <= 2; ++voice) {
             const double ratio = ms_long(s.x[16 * voice], (uint32_t)s.y[16 * voice]) / step;
             near_to("DDRW WID", k, 1200 * log2(ratio), mu_dd_cents(syn[5], w, voice), 0.001);
@@ -1556,8 +1711,8 @@ static void check_chorus_range(void) {
       const int32_t ctl[8] = {0, 0, 0, 0x7f0000, mh_bipolar_control(x << 16), 0, 0x7f0000, 0x400000};
       const int32_t pulse[2][16] = {{0x200000}, {0x200000}}, quiet[2][16] = {{0}};
       int32_t out[2][16], first[2];
-      mh_block(&h, ctl, pulse, out);
-      mh_block(&h, ctl, quiet, out);
+      mh_block(&h, ctl, pulse, out, NULL);
+      mh_block(&h, ctl, quiet, out, NULL);
       for (int c = 0; c < 2; ++c) {
          first[c] = out[c][0];
          near_to("extended FB first tap", x, first[c] / 2097152.0, (1 + (wide ? fabs(want) : -want)) * 0.5 * 127 / 128, 0.00001);
@@ -1565,7 +1720,7 @@ static void check_chorus_range(void) {
       /* Even fully open, LP shapes the impulse. Check its first sample on each pass. */
       const double peak = want * md_coef[127] / 8388608.0;
       for (int i = 1; i <= 2; ++i) {
-         mh_block(&h, ctl, quiet, out);
+         mh_block(&h, ctl, quiet, out, NULL);
          for (int c = 0; c < 2; ++c) {
             near_to("extended FB repeat", x, (double)out[c][i] / first[c], i == 1 ? peak : peak * peak, 0.0005);
             if (x == 64) for (int j = 0; j < 16; ++j) near_to("extended FB silence", j, out[c][j], 0, 0);
@@ -1617,19 +1772,19 @@ static void check_range_times(void) {
    r.wide = 1;
    int32_t ctl[MR_CONTROLS] = {126*65536, 0, XR_TOP, XR_TOP, 0, XR_TOP, XR_MID};
    int active = 0;
-   for (int j = 0; j < 600; ++j) mr_block(&r, ctl, (const int32_t (*)[16])in, out);
+   for (int j = 0; j < 600; ++j) mr_block(&r, ctl, (const int32_t (*)[16])in, out, NULL);
    for (int i = 0; i < MR_LINES; ++i) memcpy(saved[i], mr_line(&r, i), mr_len[i] * sizeof(int32_t));
    ctl[MR_DECAY] = XR_TOP;
    memset(in, 0, sizeof in);
    for (int j = 0; j < 1000; ++j) {
-      mr_block(&r, ctl, (const int32_t (*)[16])in, out);
+      mr_block(&r, ctl, (const int32_t (*)[16])in, out, NULL);
       if (j > 900 && out[0][0]) active = 1;
    }
    near_to("frozen reverb audible", 127, active, 1, 0);
    for (int i = 0; i < MR_LINES; ++i)
       near_to("frozen reverb lines", i, memcmp(saved[i], mr_line(&r, i), mr_len[i] * sizeof(int32_t)), 0, 0);
    ctl[MR_DECAY] = 0;
-   mr_block(&r, ctl, (const int32_t (*)[16])in, out);
+   mr_block(&r, ctl, (const int32_t (*)[16])in, out, NULL);
    int changed = 0;
    for (int i = 0; i < MR_LINES; ++i)
       changed |= memcmp(saved[i], mr_line(&r, i), mr_len[i] * sizeof(int32_t)) != 0;
@@ -1641,7 +1796,7 @@ static void check_range_times(void) {
       b.wide = 1;
       db_trig(&b, syn, (n*2048 + 6) / 12);
       near_to("BBOX final pair", n, b.y[0x14], dp_drum[n+1]-2, 0);
-      db_block(&b, syn, XR_MID, samples);
+      db_block(&b, syn, XR_MID, samples, NULL);
    }
    int32_t words[MT_WORDS] = {0}, hp, lp;
    words[W_ROUTE] = MT_LP_KEY | MT_HP_KEY;
@@ -1704,6 +1859,109 @@ static void check_machine_memory(void) {
    tr[2].delay.line[1][MD_MASK] = 123;
    near_to("last delay sample", 2, mk_sample(&k, 0x137fff), 123, 0);
    near_to("outside delay memory", 2, mk_sample(&k, 0x138000), 0, 0);
+
+   /* An index can also land in the current bus, an earlier set or
+    * the aux row. The three-set kernel uses X:$260..$2bf for aux. */
+   k.at = 2;
+   k.sent[1][1][31] = 721;
+   k.aux[2][22] = -932;
+   bus[1][0] = 456;
+   near_to("prior bus read", 0, mk_pole_sample(&k, 0x1df, bus), 721, 0);
+   near_to("current bus read", 0, mk_pole_sample(&k, 0x1e0, bus), 456, 0);
+   near_to("current aux read", 0, mk_pole_sample(&k, 0x2b6, bus), -932, 0);
+   near_to("after current aux", 0, mk_pole_sample(&k, 0x2c0, bus), 0, 0);
+
+   /* These inherited indices point outside the tables, into another
+    * track's right interpolator, resonator and last impulse ring. */
+   tr[2].filter.ch[1].up[0] = -409;
+   tr[2].filter.ch[1].hp_b = mc_w(354) + 35;
+   k.impulse[1][8] = 694;
+   near_to("previous interpolator", 0, mk_pole_sample(&k, 0x7c9, bus), -409, 0);
+   near_to("previous resonator", 0, mk_pole_sample(&k, 0x7ed, bus), 354, 0);
+   near_to("other oscillator", 0, mk_pole_sample(&k, 0x688, bus), 694, 0);
+   k.work[0x7b] = -5100;
+   near_to("shared work", 0, mk_pole_sample(&k, 0x7b, bus), -5100, 0);
+   k.sums[2][47] = -325;
+   near_to("last mono A", 0, mk_pole_sample(&k, 0x35b, bus), -325, 0);
+   near_to("after mono A", 0, mk_pole_sample(&k, 0x35c, bus), 0, 0);
+   mk_reset(&k, 2, tracks);
+   k.sums[1][33] = 8366;
+   near_to("previous mono B", 0, mk_pole_sample(&k, 0x29e, bus), 8366, 0);
+   near_to("after mono B", 0, mk_pole_sample(&k, 0x2ad, bus), 0, 0);
+
+   /* After a negative carry the next phase can come from the filter
+    * or another machine. Check both live values and retained samples. */
+   const MkSources src = {&k, (const int32_t (*)[MT_WORDS])w, adc, 0, bus};
+   near_to("resonator low word", 0, mk_srr_word(&src, 0x7ed, 1), 35, 0);
+   tr[2].delay.wpos = md_long(93, 0xfedcba);
+   near_to("delay write position", 0, mk_srr_word(&src, 0x7d6, 0), 93, 0);
+   near_to("delay write fraction", 0, mk_srr_word(&src, 0x7d6, 1), -0x12346, 0);
+   mt_reset(&tr[0], MT_RINGMOD, 0);
+   mt_machine_init(&tr[0], w[0] + W_SYN);
+   tr[0].ringmod.delay8[1][5] = 451;
+   tr[0].ringmod.ring[20] = -74;
+   near_to("live RINGMOD input", 0, mk_srr_word(&src, 0x577, 0), 451, 0);
+   near_to("live RINGMOD impulse", 0, mk_srr_word(&src, 0x594, 0), -74, 0);
+   mt_assign(&tr[0], MT_THRU, 0);
+   near_to("retained RINGMOD input", 0, mk_srr_word(&src, 0x577, 0), 451, 0);
+   mt_reset(&tr[0], MT_REVERB, 0);
+   mt_machine_init(&tr[0], w[0] + W_SYN);
+   tr[0].reverb.wr[4] = 0x6c7;
+   near_to("reverb write head", 0, mk_srr_word(&src, 0x565, 1), 0x1176c7, 0);
+   near_to("unmapped SRR", 0, mk_srr_word(&src, 0xffffff, 0), 0, 0);
+
+   /* A self read happens after the impulses of the new oscillator.
+    * A read of another slot sees the word already there instead. */
+   for (int n = 0; n < MK_TRACKS; ++n) mt_reset(&tr[n], MT_THRU, w[n][W_PITCH]);
+   tr[0].history.x[0x33] = 0x688 - 0x1435c6;
+   tr[1].history.x[0x33] = 0x7c9 - 0x1435c6;
+   tr[2].history.x[0x2e] = 0x7a1 - 0x1435c6;
+   tr[2].filter.ch[1].up[0] = -409;
+   k.impulse[1][8] = 694;
+   k.impulse[2][33] = -11;
+   for (int n = 0; n < MK_TRACKS; ++n) mt_assign(&tr[n], n == 2 ? MT_SAW : MT_PULS, w[n][W_PITCH]);
+   mk_block(&k, (const int32_t (*)[MT_WORDS])w, adc, bus, mono);
+   near_to("PULS inherited impulse", 0, tr[0].sw.initial_pole, 694, 0);
+   near_to("PULS inherited filter", 0, tr[1].sw.initial_pole, -409, 0);
+   near_to("SAW tap number", 0, tr[2].sw.pole_tap, 34, 0);
+   near_to("written impulse", 0, k.impulse[2][33], tr[2].sw.ring[33], 0);
+   tr[2].sw.dc_index = -1;
+   tr[2].sw.ring[33] = 5391;
+   near_to("SAW new impulse", 0, ms_dc_pole(&tr[2].sw), 5391, 0);
+   tr[2].sw.dc_index = 0;
+   near_to("SAW ordinary lookup", 0, ms_dc_pole(&tr[2].sw), ms_dc[0], 0);
+
+   /* Hash across every reconstructed static range, including the
+    * curves between the normal DC lookup and the sample bank. */
+   static const unsigned ranges[][2] = {
+      {0x1001d1,0x101a51}, {0x101a7b,0x114000}, {0x140000,0x144cc9},
+      {0x14561c,0x145621}, {0x14562c,0x1457ac}, {0x1457b2,0x145932},
+      {0x147632,0x14764b}, {0x14a000,0x14c000}, {0x150000,0x170000}
+   };
+   uint32_t hash = 2166136261u;
+   for (unsigned j = 0; j < sizeof ranges / sizeof *ranges; ++j)
+      for (unsigned a = ranges[j][0]; a < ranges[j][1]; ++a)
+         hash = st_fnv(hash, mt_initial_pole(&tr[0], (int32_t)a - 0x1435c6));
+   near_to("241132 coefficient addresses", 0, hash, 0x99afc6b4u, 0);
+   near_to("no program memory", 0, mt_initial_pole(&tr[0], 0x146417 - 0x1435c6), 0, 0);
+   near_to("wrapped negative index", 0, mt_initial_pole(&tr[0], -0x800000), 0, 0);
+   near_to("highest positive index", 0, mt_initial_pole(&tr[0], MC_ONE), 0, 0);
+
+   /* Seed a large sweep on assignment as left by a previous machine.
+    * The first tap reaches the tail of sample memory on track 1 and
+    * track 1's effects buffer on track 2. Compare X:$e0 before mixing. */
+   for (int j = 0x2000; j < 0x4000; ++j) tr[0].reverb.ram[j] = (j - 0x3000)*270 + 105042;
+   for (int n = 0; n < 2; ++n) {
+      MonoFlanger *f = &tr[n].flanger;
+      const int32_t ctl[MFL_CONTROLS] = {64 << 16};
+      const int32_t input[2][MT_FRAMES] = {{0}};
+      int32_t output[2][MT_FRAMES];
+      const MflMemory memory = {&k, 0x114000u + n*0x4000u, mk_sample};
+      mfl_reset(f, ctl[0]);
+      f->span = f->rot_sin = MC_ONE;
+      mfl_block(f, ctl, input, output, k.work, &memory);
+      near_to("FLANGER inherited sweep", n, k.work[0xe0], dp_sx(n ? 0xff7d44 : 0xe5493b), 0);
+   }
 }
 
 /* Drive every machine through both endpoints, moving locks and transitions
@@ -1739,6 +1997,9 @@ static void check_extended_blocks(void) {
 
 int main(void) {
    mt_tables();
+   check_link();
+   check_srr_drop();
+   check_lfo_slide();
    check_motion();
    check_machine_units();
    check_chorus_range();
@@ -1746,6 +2007,22 @@ int main(void) {
    check_extended_blocks();
    check_machine_memory();
    int bad = delay_glides();
+   /* DYNAMIX prefetches from a buffer whose address differs between the two kernels. */
+   static const uint32_t hashes[2][8] = {
+      {0x3b4cef05u, 0x0094c758u, 0x9ec6fe2fu, 0x85a919c4u, 0xd7001024u, 0x7a15e76bu, 0x2b3a4514u, 0x4ea92a06u},
+      {0xed56e99eu, 0xd7a3fd35u, 0x4f86f1ddu, 0x6e817fcfu, 0x0a0bfa64u, 0x59d02c88u, 0xad5d9d04u, 0x7c5a1d37u}
+   };
+   for (int drop = 0; drop <= 1; ++drop)
+      for (int rings = 2; rings <= 3; ++rings)
+         for (int m = 0; m < MT_MACHINES; m += 3) {
+            uint32_t expect = hashes[drop][m/3];
+            if (rings == 2 && m == 9) expect = drop ? 0xf34c93a7u : 0x1c6edb19u;
+            const uint32_t got = work_hash(m, rings, drop);
+            if (got != expect) {
+               printf("FAIL SRR and delay %d/%d drop %d: got %08x, expected %08x\n", rings, m, drop, got, expect);
+               bad = 1;
+            }
+         }
    const uint32_t expected[2][2] = {{0xf2349d22u, 0x42b1559bu}, {0xafafec9au, 0xb637d8f1u}};
    for (int continuous = 0; continuous < 2; ++continuous) {
       for (int note = 0; note < 2; ++note) {
@@ -1813,7 +2090,7 @@ int main(void) {
             }
          }
       }
-   /* what SPD's note values rest on: a cycle lasts 512 / (SPD x MULT) beats. Over 300 steps of 384 samples the
+   /* what SPD's note values rest on: a cycle lasts 512 / (SPD x MULT) beats. Over 300 LFO steps the
     * phase is within one unit of the step's own rounding, which the remainder carries. */
    for (int tick = 720; tick <= 7200 && !bad; tick += 1296)
       for (int mult = 0; mult < 7; ++mult)
@@ -1822,8 +2099,8 @@ int main(void) {
             h.shadow[0][L_SPD] = spd << 16;
             h.shadow[0][L_MULT] = ((mult * 128 + 6) / 7) << 16;
             int64_t phase = 0;
-            for (int n = 0; n < 300; ++n) { mt_lfo_step(&h, 24, tick); phase += h.lfo[0].inc; }
-            const double beats = 300 * 384 / 44100.0 * tick / 24 / 60, cycles = beats * (spd << mult) / 512;
+            for (int n = 0; n < 300; ++n) { mt_lfo_step(&h, MT_LFO_BLOCKS, tick); phase += h.lfo[0].inc; }
+            const double beats = 300 * MT_LFO_SAMPLES / 44100.0 * tick / 24 / 60, cycles = beats * (spd << mult) / 512;
             if (fabs(phase / 8388608.0 - cycles) > (64 << mult) / 8388608.0) {
                printf("FAIL cycle: SPD %d MULT %d tick %d: %.9g, not %.9g\n", spd, 1 << mult, tick, phase / 8388608.0, cycles);
                bad = 1;

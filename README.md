@@ -33,6 +33,10 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
+**Upgrading to 0.32.0.** Old projects open with their saved settings. Attacks, LFO slides,
+input effects and machine changes can sound different. The plug-in also reports a longer
+[latency](#how-it-behaves). See [Accuracy](#accuracy) for the measurements and limits.
+
 ## Controls
 
 - **Tracks 1-3 and 4-6 are two groups**, as the unit has two DSPs of three tracks.
@@ -54,10 +58,11 @@ data pages. See [Precise values](#precise-values) for the readouts added here.
 - **OUT AB, OUT CD, OUT EF** (per track): the buses the track is added to. They are the plug-in's three stereo
   outputs, A/B the main one. Every sum goes through the unit's 24-bit limiter.
 - **INPUT** (per track, read by an FX machine):
-  - **NEIBOR**: the track before. Track 4 hears track 3, which the other DSP sends with its buses, as late as
-    those reach the outputs (32 samples after track 4 reaches track 5); before 0.14.1 it heard nothing. Track 1 is the
-    first of its DSP and gets that DSP's third track, track 3, two or three blocks late. Nothing hears track 6.
-  - **INP A, INP B, INP A+B**: the plug-in's audio input.
+  - **NEIBOR** takes the previous track's audio. Tracks 1 and 4 both hear track 3
+    two blocks later (32 samples at 44.1 kHz). Track 6 sends pitch to track 1 for
+    SID and WAVE, but its audio is unavailable on NEIBOR.
+  - **INP A, INP B, INP A+B** take the plug-in's audio input. The six tracks read
+    it at [different positions](#how-it-behaves).
   - **BUS AB, BUS CD, BUS EF**: that bus as it stands when the track runs. On tracks 1-3 that is the earlier tracks
     of the group; on 4-6 it is all of tracks 1-3 and the earlier ones of 4-6. A track that also goes out to the
     bus it reads replaces it: an insert.
@@ -67,9 +72,9 @@ data pages. See [Precise values](#precise-values) for the readouts added here.
   newest sounds, and when it is let go the one under it sounds on, at its pitch, **with no new trig**.
 - **PORTAMENTO** (per track; the unit's KIT > TRIG): **ALWAYS**, every note glides by the AMP page's PORT;
   **ONLY LEGATO**, a note played alone does not glide and a note played over a held one does. The unit does this
-  by sending PORT as 0 from a note played alone until its next knob slew (9 ms at most) and letting it come back
-  from there, a quarter of the way each slew: PORT is back at nine tenths after about 50 ms, so a note played over
-  another sooner than that glides faster than the knob says.
+  by sending PORT as 0 from a note played alone until its next knob slew (up to 5.8 ms later).
+  PORT returns a quarter of the remaining distance each time, reaching nine tenths after
+  about 46 ms. A second note played sooner glides faster than the knob says.
 - **LEGATO AMP, LEGATO FILT, LEGATO LFO** (per track, ON unless set; the unit's LEGATO TRIG MODES): whether a note
   played over a held one trigs the AMP envelope, the filter envelope and the LFOs. A note played alone trigs all
   three. They act on notes from outside and on the sequencer's alike (a sequencer's note over a key held from
@@ -78,9 +83,10 @@ data pages. See [Precise values](#precise-values) for the readouts added here.
   track named, and on along the chain if that track has a TRIG POS too. A track that names itself names none.
 - **MULTI TRIG CH** (OFF, 1 to 16; 7 unless set, as the unit): notes on it play several tracks at once, by
   **MULTI MODE**:
-  - **ALL TRK**: all six. These notes also run **MULTI ENV**, one more envelope over the level of all six tracks:
-    **MULTI ENV ATK, DEC, SUS, REL**. A note on the channel starts its attack, the last one let go its release;
-    REL 127 holds. It is fully open until the first such note, and notes on other channels leave it alone.
+  - **ALL TRK** plays all six and starts **MULTI ENV**. One envelope controls tracks 1–3
+    and one controls 4–6. They use the ATK, DEC, SUS and REL of tracks 1 and 4 respectively.
+    Both stay open until the first MULTI TRIG note. Each new note starts the attack and
+    releasing the last note starts the release. REL 127 holds. Other channels leave them alone.
   - **SPLIT KEY**: keys below **SPLIT KEY** play the tracks before **SPLIT TRACK**, the others that track and
     those after it. MULTI ENV does not move.
 - **PATTERN BANK, PATTERN NUMBER, PATTERN CHANGE**: the pattern all six tracks play, A01 to H16: the unit has one
@@ -240,6 +246,10 @@ Windows open over the LFO page, as VEL's and KEY's do, and close by their cross,
 - **TRANSPOSE**: each track's transpose, SCALE and KEY, and the pattern's.
 - **TRIG**: the six tracks' TRIG POS, PORTAMENTO and the three LEGATO switches (the unit's KIT > TRIG).
 - **MULTI TRIG**: MULTI ENV's ATK, DEC, SUS and REL, the split's key and track, the channel and the mode.
+  When a kit has different envelopes, **MULTI ENV · 1–3** shows the first group's
+  settings on the dials. The **4–6** row below highlights the values that differ.
+  Moving a dial, typing a new value or changing it through automation sets that
+  field across all six tracks. For example, changing ATK leaves separate releases intact.
 
 JOY and ARP stay open when you select another track and show its settings.
 Click a list to open it or a switch to toggle it. Drag a dial or a numeric box
@@ -281,8 +291,8 @@ the bottom for IRMP. In ONE the dot continues along the zero line.
 
 **INTL on the LFO tabs.** Choose the TRI wave and TRIG mode. Set MULT to 4X, SPD to 64 and DPTH to 36.
 With INTL at 0 the dot follows the wave. Turn INTL up and the waveform itself scrolls
-left. The line falls to zero wherever INTL cuts the modulation. Play a note at INTL 6
-for about two cuts per cycle, then at 12 for about four.
+left. The line falls to zero wherever INTL cuts the modulation. Play a note at INTL 4
+for about two cuts per cycle, then at 8 for about four.
 
 The graph previews one cycle using the current speed and INTL timer, including locks,
 retriggers and host modulation. A stopped wave or HOLD shows one second of pulses at
@@ -389,8 +399,9 @@ Exports and replies to pattern requests always use version 6 (OS 1.3x).
   dump is taken again.
 - **What a kit holds**: each track's machine, its seven data pages, level, key tracking, outputs and input, all of
   KIT ASSIGN (the joystick's rows with MIRR, VEL, KEY), PORTAMENTO and the LEGATO trigs, TRIG POS, MULTI MODE with
-  the split, and MULTI ENV. What Mono Super has no parameter for (the kit's name, the MIDI tracks' page, TIMING)
-  stays as it came and goes back out with the kit: saving writes only what a parameter says otherwise.
+  the split, and MULTI ENV. The kit keeps all six tracks' MULTI ENV settings, including
+  PORT. Fields without controls, such as the kit's name, the MIDI tracks' page and TIMING,
+  stay as they came and go back out with the kit.
 - Every machine of the unit loads as itself (since 0.15.0; before, GND GND, SID 6581 and the four DigiPRO ones
   loaded as a GND SIN at level 0). A kit naming a machine number the unit does not have loads that track empty.
 - The channels, ROUTING, POLY, the mutes and everything of the patterns are not the kit's, on the unit or here.
@@ -514,6 +525,13 @@ project saved with the switch on opens with **bipolar chorus only** and its
 original gain law. Switching off and on upgrades it to the full ranges while
 preserving its bipolar FB position. Projects from before 0.27.0 open in Normal.
 
+**LFO slides from SysEx.** Several lock values can select the same entry in an
+LFO list. A slide between two entries can sound different depending on the exact
+values. Super keeps those numbers when you copy a step, a page or a track and when
+you switch ranges. Changing the entry or erasing the lock discards its old number.
+If a pattern needs the exact numbers, the project adds an optional record inside
+its pattern data. Use 0.32.0 or later to recall those slides exactly.
+
 Kit and pattern SysEx carry the hardware knob numbers and the first 16
 arpeggiator steps. They omit the other mode, the switch and tracking percentages. A ½× or ¼×
 pattern exports as 1×. Save a Super project or preset to recall the complete
@@ -601,40 +619,52 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 
 ## How it behaves
 
-- **Input timing (0.18.4).** Audio, MIDI, automation and the sequencer share
-  the 44.1 kHz engine clock. The plug-in saves each block's control settings
-  while the input converter gathers the audio. After initialization, the
-  first regular control update covers samples 16–31, then updates come every
-  48 samples. A note or edit arriving by the last sample of an update block
-  affects that block. Older projects can sound different on sharp attacks
-  and filter sweeps.
-- **Host delay compensation.** The CLAP report covers both converters when
-  needed, a 16-sample input block and the two-block transfer from tracks 1–3
-  to the stereo outputs. The report is 48, 140 and 280 host samples at 44.1,
-  48 and 96 kHz respectively. It stays fixed when machines or routing change.
-  Filter phase and effect tails belong to the sound. With equal processing,
-  tracks 4–6 reach the stereo buses 32 engine samples earlier than tracks 1–3.
-  In 6xMONO the difference is 16. The transfer from track 3 to track 4 via
-  NEIBOR still takes two blocks.
+- **Control timing.** Audio, MIDI, automation and the sequencer share a 44.1 kHz
+  clock. Each DSP works in blocks of 16 samples. Super initializes at sample 0,
+  then takes the first regular control update at the end of samples 16–31 and
+  another every 32 samples. An event received by the last sample of an update
+  block affects that block on tracks 1, 2, 5 and 6. Tracks 3 and 4 receive the
+  same update one block later. Start-up and a change of POLY voice layout
+  initialize the new voices immediately.
+- **LFO slides.** The sequencer advances the slide on its own clock. Each LFO
+  takes the most recent target at the next knob slew, every eight control
+  updates (256 samples, about 5.8 ms). Direct edits still take effect at the
+  next control update. INTL checks its gate every 64 samples.
+- **SID and WAVE with PRCH.** Track 1 follows track 6's pitch. Track 4 follows
+  track 3's. The two transfers alternate. Each pitch is two blocks old when
+  it arrives and stays for a second block. Audio on NEIBOR follows its own path.
+- **Audio input.** The table shows where each track reads the input in engine
+  samples. A positive offset reads a later sample. RINGMOD's EXT is measured
+  from that same track's INP A+B.
+
+  | Track | 1 | 2 | 3 | 4 | 5 | 6 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | INP relative to track 1 | 0 | 0 | +16 | +5 | +5 | +5 |
+  | RINGMOD EXT relative to INP | +8 | +14 | +3 | −1 | +4 | +9 |
+
+- **Host delay compensation.** The fixed CLAP report includes the 35 samples
+  needed to collect the input, 32 for the stereo transfer and, where needed,
+  the two sample rate converters. It is **67 samples at 44.1 kHz, 161 at
+  48 kHz and 321 at 96 kHz**. Neither routing nor machine changes affect it.
+  The buses and track 3's NEIBOR signal cross from the first group to the
+  second in two blocks. In 6xMONO the first group's audio takes one block to
+  cross. Filter phase and effect tails belong to the sound.
 - The state holds every track's parameters and patterns, and the kit memory. States from earlier versions
   load with their original settings. Before 0.12.0 the state had no kits in memory. Before 0.13.0 no pattern
   named a kit.
 
 ## Differences from the hardware
 
-- **A new machine starts at once.** The unit starts it, and takes the new knob values, at the track's next
-  note-on: its DSP looks at the machine only when a note trigs. Here the trig goes out by itself at the next
-  frame (48 samples), so an effect needs no note.
+- **A new machine starts at once.** The unit waits for the track's next note-on.
+  Super sends a trig at the next control update, with the same one-block offset
+  for tracks 3 and 4 as for notes. An effect needs no note.
 - **An effect starts with an open envelope.** Super's host parameter defaults for FX are DEC and REL 127.
   The editor's ordinary assignment uses the unit's 64 for both. RESET SYN leaves both values as they were.
 - **A machine change can depend on what played earlier.** Since 0.31.0 Super carries the previous
   machine's working values and the right filter's history across a change. Some switches can still
   sound different from the unit. See [Accuracy](#accuracy).
-- **A loaded kit's values move at once**, through the knobs' slew (about 50 ms). The unit holds each track's back
+- **A loaded kit's values move at once**, through the knobs' slew (about 46 ms to nine tenths). The unit holds each track's back
   until that track's next note, so there a sounding note ends with the old kit's values.
-- **MULTI ENV is one for the six tracks.** In the unit's kit every track has its own four values, and the DSPs use
-  track 1's (for tracks 1-3) and track 4's (for 4-6). A kit is loaded with track 1's, and a MULTI ENV moved here is
-  saved to all six. A kit whose track 4 has other values plays tracks 4-6 with track 1's here.
 - **A kit with MULTI MODE at SEQ START or SEQ TRNSP** plays as ALL TRK (those two are not built); it goes back out
   as it came unless MULTI MODE is moved. **A TRIG POS aimed at a MIDI track** loads as OFF.
 - **SysEx** covers kits, patterns and user DigiPRO waveforms. Super does not read or write songs or global
@@ -656,8 +686,6 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   mark where the DSP of tracks 1-3 or 4-6 reads MULTI ENV's command.
 - **With more than 32 keys in an arpeggiator** the unit writes into the next track's list; here the 33rd is not
   taken.
-- **A slide on an LFO page** reaches the LFO up to 8 frames (9 ms) early: the unit hands an LFO page's knobs to its
-  LFOs only at each knob slew, the plug-in at each frame.
 - **Swing follows the host's clock to the sample**, as the unit's own clock does; the unit on an external MIDI
   clock rounds it to clocks.
 - **The song's transposes** (a song row's, which the unit adds) are not built: there are no songs yet.
@@ -667,7 +695,7 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   that track 1's list of held keys also writes, so after a key played alone on track 1 (note 32 or higher) the
   note-off of a G9 held on the AUTO TRACK channel goes nowhere, until that note is played again. (With a note
   below 32 there the OS does something else, which is not ported: the note-off then arrives as usual.)
-- **With a LEGATO trig off, two keys pressed in the same 48 samples can lose the first one's trig.** The unit
+- **With a LEGATO trig off, two keys pressed in the same 32 samples can lose the first one's trig.** The unit
   writes a trig it does not give as "none", which takes back one still waiting for the next frame; so does the
   plug-in. A host that sends a chord's notes at one instant meets this more often than hands on a keyboard do.
 - **POLY's switch empties every track's list of held keys.** The unit clears only their counts, which leaves a
@@ -681,15 +709,86 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - Not built yet: songs, the MIDI sequencer, and SysEx for songs and the global settings.
 - **The user's DigiPRO waveforms** have no DIGIPRO MGR (see above), and no real user waveform or C6 file was at hand
   to try.
-- **A SID or WAVE on track 1** follows track 6's pitch and on track 4 track 3's (PRCH), which the main CPU fetches
-  from the other DSP. That is modelled a block late; the OS's own timing of it was read, not traced.
-- **A machine assigned while the track runs starts at once** here, and an FX track passes sound from the start; on
-  the unit (and in Mono Extra) a machine starts at its track's next note. GND GND on a track that has had no
-  other machine is the kernel's power-on state; after another machine the filter and the delay's echoes ring out under it.
+- **Timing varies slightly on the unit.** Hardware interrupts can delay a pitch
+  update or split a chain of notes across control updates. RINGMOD can start EXT
+  one sample earlier on tracks 2 and 3. Super uses fixed timing for repeatable
+  playback. See [Accuracy](#accuracy).
+- **GND GND** starts in the kernel's power-on state on a new track. After
+  another machine the filter and the delay's echoes ring out under it.
 - The step timing is the host's transport, not the unit's clock.
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.32.0
+
+The audio comparisons use Normal mode and OS 1.32B. The two emulated DSPs
+receive Super's block words and the same audio at the measured input positions.
+The tests skip the power-on ramp and use Super's assignment timing and open FX
+envelope on both sides. They leave the DSPs' working memory intact. Separate
+checks run the main processor, including tests with both DSPs connected to it.
+Extended Ranges has no hardware reference.
+
+| Comparison | Coverage | Result |
+|---|---|---|
+| Six tracks through the CLAP code, random controls, notes, routing, LFOs, SRR and tempo, including POLY | 264,000 blocks, 25,344,000 output words | All matched |
+| Three older runs previously listed here as unresolved | 90,000 blocks, 8,640,000 output words | All matched |
+| Rapid SRR changes with large tempo drops, both DSPs | 72,000 blocks, 12,816,000 output and state words, 6,912,000 delay writes and 77,328,000 working words | All matched |
+| Long DTIM and falling tempo through CLAP, with SRR at zero | 60,000 blocks, 5,760,000 output words | All matched |
+| SRR dropping to zero after a negative fractional position, all 22 machines | 16 runs, 4,096 blocks | All matched |
+| Repeated forced SRR drops on all three tracks of each DSP, phase reset every 64 blocks | 16 runs, 65,536 blocks | 9 runs matched, 7 reached program memory |
+| LFO slide targets through the main processor's control loop | 75,000 updates with 120,763 targets | All matched |
+| Slide setup and interpolation through the main processor's clock routine | 10,000 steps, 10,768 slides, 279,541 clock steps | All matched |
+| MULTI ENV settings including PORT on kit load and export | 4,800 kits, 57,600 track loads | All matched |
+| Six RINGMODs with EXT at the positions above | 108,000 input taps, 1,728,000 output words | All matched |
+| Random machine changes, SRR at zero | 479 changes, 4,608,000 output words | All matched |
+| Random changes with a simultaneous note, averaging 1,377 blocks between changes | 951 changes, 122,880,000 output words | All matched |
+| All 462 directed changes on each track, both with and without a note, holding for 12, 24, 270 or 1,377 blocks | 8 runs, 44,336 changes, 312,814,080 output words | 7 runs matched, 1 differed |
+| Rapid random changes, including SRR, EXT and tempo changes | 72 runs, 221,996 changes, 142,848,000 output words | 36 runs matched, 36 differed |
+
+**Timing on the whole emulated instrument.** The stereo buses and track 3's
+audio arrived two blocks later on the other DSP. The three mono signals
+arrived one block later. All 1,124 blocks checked across NORMAL, AB=MIX and
+6xMONO followed those transfer times. The control loop ran once per two DSP
+blocks. All 95 LFO steps measured across three loads used 16 elapsed blocks.
+
+All 42 common transpose changes reached tracks 3 and 4 one block after the
+others. The second MULTI ENV command also followed the first by one block
+in all 384 note-on and release tests. The six notes themselves followed
+the regular schedule in 298 of those tests. The processor can send part
+of a chord before it finishes handling the other notes.
+
+The PRCH trace followed pitch from the source DSP through the main processor
+to the other DSP. The fixed schedule reproduced 37,797 of 38,226 pitch words
+across 23 runs, compared with 9,156 for the old one-block delay. Interrupts
+can hold a value longer or skip a transfer. For the input, 8,106 blocks
+across 42 kits gave the INP positions above. EXT latches its position on
+assignment. The most frequent offsets are used here. Tracks 2 and 3 also
+showed +13 and +2 respectively.
+
+**SRR and extreme delays.** Each group of three tracks shares a working
+area. After a sudden change, SRR or the delay can read a sample, a filter
+product or a fractional word left by an earlier stage or another track.
+Super now keeps those intermediate values. The stress tests include delay
+rates below half speed and a sequence of SRR values 87, 26, 28 and 0
+that can take the read position past the end of the normal list.
+
+**Program memory.** After a switch, a sample left by the old machine can
+become an index into a new oscillator's coefficient table. Super follows
+these reads into native curves, sample data, live effects, bus buffers and
+oscillator and filter state. It returns zero for unmapped locations. On the
+unit an index can reach executable instructions. An extreme SRR position
+can do the same. Super contains no firmware program, so these cases can
+sound different and a difference can persist through later switches.
+
+The ordered test that differed was the 1,377-block run without simultaneous
+notes. It first differed on FLANGER → SAW on track 4. All 58 out-of-range
+reads recorded across the ordered and rapid random change tests landed
+in instructions. In a separate diagnostic, making the emulated DSP read
+zero there made every one of those runs match. The table reports the
+original results. The seven forced SRR failures also traced to instructions.
+
+### Earlier checks
 
 | What | Checked against | Amount | Result |
 |---|---|---|---|
@@ -712,8 +811,6 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 | A pattern's dump out, from patterns set in the plug-in (some with more than 62 locked parameters), and a pattern never touched | the OS's receiver, its memory against the same pattern written over a pattern its own clear made, and its own lock slot routine finding every locked parameter's values | 12 runs, 1,800 patterns | 0 differ |
 | All 484 ordered machine pairs, including 22 same-machine selections, with and without a note at the switch, at default and randomized SYN settings | both kernels of OS 1.32B | 8 runs, 31,104 blocks, 5,536,512 words | 0 differ |
 | The same pairs in continuous playback with randomized SYN settings and 12 or 48 blocks per machine | both kernels | 8 runs, 77,760 blocks, 13,841,280 words | 0 differ |
-| CLAP MACHINE automation in Normal, all 462 changes on each track, with and without a note | both kernels with Super's assignment timing and FX envelope | 8 runs, 44,336 changes | Exact at 12, 24 and 1,377 blocks per machine (262,628,352 output words). Both runs at 270 blocks differed. |
-| Random machine changes through CLAP, with the same timing and envelope | the same | 6 runs, 480 changes, 4,608,000 output words | 5 runs matched. See below. |
 | Each track alone, and the main CPU's parts (LFOs, slew, POLY's allocator, locks, the clock routine, pattern changes, page copy, recording, a step's notes, KIT ASSIGN's VEL and KEY) | the firmware and the main OS in emulators, as listed in Mono Track's README | as there | 0 differ |
 | VO-6: the whole track from random block words, with trigs, every consonant, CLEN and V-SW moving, dense and sparse | the firmware in the emulator | 800,000 blocks, 25.6 M samples | 0 differ¹ |
 | VO-6's tables as the formulas build them: the four formant gain curves and the level follower's logarithm | the firmware's tables | 6,528 entries | 0 differ |
@@ -722,12 +819,12 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 | SID, WAVE, BBOX, DDRW, DENS and GND GND, each as a single track of the plug-in's own code, with random knobs, LFOs, notes, bends, tempo (0.15.0) | the firmware through the host model | 95,000 blocks each (GND GND 30,000) | 0 differ |
 | The six tracks with those machines among them, SID and WAVE following the track before; GND GND among them | both kernels | 196,000 and 84,000 blocks | 0 differ |
 | A user's DigiPRO waveform's dump, taken and sent again (0.24.0): random words and names, one dump in six damaged | the OS's receiver 0x245366 and sender 0x246a94 in a 68020 emulator | 1,600 dumps | 0 differ |
-| DDRW and DENS on user waveforms (the cores are Mono Extra's, byte for byte, checked there with any words in half of the places) | the firmware in the emulator | 150,000 blocks, in Mono Extra | 0 differ |
+| DDRW and DENS on user waveforms (checked in Mono Extra with random words in half of the places) | the firmware in the emulator | 150,000 blocks, in Mono Extra | 0 differ |
 | Long DTIM and a tempo drop on all six tracks in Normal (0.30.2 and 0.31.0), with SRR at zero and the DSP working buffers untouched | both kernels | 10 runs per version, 60,000 blocks, 5,760,000 output words | 0 differ |
-| Regression hashes (`tests/test_core.c`) | hashes from the firmware | every machine, all 484 ordered pairs with and without a note, four delay glides and two whole tracks during tempo drops | pass |
+| Regression hashes (`tests/test_core.c`) | hashes from the firmware | every machine, all 484 ordered pairs with and without a note, delay glides, tempo drops and shared SRR working memory | pass |
 
-¹ With the scratch words SRR reads after a knob drop set to 0 in the firmware too. In a group of three tracks those
-words are partly another track's, so after an SRR knob drop the unit's one block of SRR output can differ.
+¹ These earlier comparisons cleared the scratch words SRR could read after
+a knob drop. The 0.32.0 comparisons above keep them intact.
 
 ² **Long delays during tempo drops.** On OS 1.32B a nearly full delay line can wrap so that the read head
 is only a few samples ahead of the write head. As the line slows, the DSP can read part of the block it is
@@ -738,12 +835,6 @@ even with DSND at 64 and silent input.** At DTIM 87 going from 222 to 100 BPM wi
 output still peaked at −2.3 dBFS in the sixth second in both the core and the emulator. Keep monitoring
 levels low when testing abrupt tempo drops with long delays.
 
-At still lower rates a write can reach working memory from the filter, SRR or the ENS/DENS chorus.
-Super uses this track's data and the shared right filter buffer. Some temporary values from other
-stages remain outside the model, so extreme tempo drops can still differ.
-In a separate set of 23 randomized six-track runs¹, 20 matched. Three differences also occurred on
-0.30.1 and began at the same blocks with the delay disabled. Their cause remains open.
-
 **Machine changes on running tracks.** The unit reuses memory between machines. An oscillator can inherit
 a step from a previous effect, and a delay line can still hold samples from an earlier machine. Super now
 keeps those values until a machine overwrites them. While a mono machine plays, the right channel's two
@@ -751,24 +842,14 @@ smoothing filters and DC blockers keep running on the buffer shared by three tra
 the track goes stereo again. The PHASER → SIN and SIN → THRU replays that failed on 0.30.2 now match
 all 712,000 words.
 
-The change tests kept SRR at zero and left the DSP working buffers intact. The first pair tests ran
-three tracks together for 12 blocks before and 12 after each selection. The continuous tests kept
-the track histories between pairs. The CLAP tests used Super's immediate
-machine change and open FX envelope on both sides of the comparison. The unit normally waits for a
-note. The audio checks used Normal mode. Extended Ranges has no hardware reference.
+The pair tests kept SRR at zero and left the DSP working buffers intact.
+They ran three tracks together for 12 blocks before and 12 after each selection.
+The continuous tests kept the track histories between pairs.
 
-**Remaining differences.** An old sample can become an index into a new machine's coefficient table.
-An index outside the table can point at another curve, unrelated RAM or even an instruction. Super
-uses the native curves, sample data and live effect buffers of all three tracks on that DSP. It
-reads zero for unmapped locations. It contains no firmware program. The randomized run that differed
-first diverged on WAVE → PULS, with 13,830 differing output words. Both runs with 270 blocks per
-machine first differed on RINGMOD → SAW. In each case the index reached program memory. A difference
-can persist through later switches. As a separate diagnostic, redirecting just those reads to zero
-in the emulator made all three runs match. The table above reports the original comparisons.
+### Verification limits
 
-**Not verified:**
-
-- **Not opened in a host.** Mono Track SUPER, the same code, was tried by hand in Bitwig; this bundle was not.
+- **Bitwig.** The 0.32.0 bundle was tested with CLAP harnesses and offscreen
+  AppKit. A live Bitwig session remains to be checked.
 - **A dump from a real unit.** The dumps the kit and pattern code was checked with were made by the unit's own
   senders running in the emulator, from memory written at random; no file from a Monomachine was at hand.
 - **What a pattern's bytes mean** rests on the checks made when each part was built (the lock and step routines,
@@ -777,19 +858,7 @@ in the emulator made all three runs match. The table above reports the original 
   select and clock routine), and tested in the plug-in only.
 - **Whether Bitwig passes SysEx to the plug-in.** The editor can also read and write files.
   The tests use temporary files and stand-ins for the macOS open and save panels.
-- **The unit's MULTI ENV window.** Whether it writes one track's four values or all six tracks' is not traced;
-  saving here writes all six.
 - It has not been compared with a real Monomachine.
-- **The link between the two DSPs.** It is read from the firmware, not run: the lab's kernel harness has one DSP. As
-  read, tracks 1-3 reach the outputs two blocks (32 samples) after tracks 4-6, and one block after in 6xMONO. How the
-  unit times the two DSPs' parameters against each other is not known, so the real offset may be a block off. One
-  thing was read wrong until 0.14.1: beside its three buses the first DSP also sends its aux buffer, track 3's output,
-  which the second takes as track 4's NEIBOR input; earlier versions left track 4's NEIBOR silent. The fix is
-  Mono Extra 0.2.1's, checked there on the whole emulated unit (both DSPs, by key scripts): every pair of tracks hears or
-  not as on the unit, from the same sample relative to the others. Here it was checked by the two-kernel run above
-  with that buffer passed between the kernels, and by the tests.
-- **MULTI ENV's timing against the notes.** Its command reaches the DSPs in the frame after the note, as the
-  notes' own trigs do; which of the two the unit sends first within a frame was not traced.
 - **POLY across the two DSPs** was run with the six voices on the tracks from the start. Turning POLY on or off
   while it sounds is a machine change on five tracks (above).
 - **Which channels move the stick** is read from the OS (the bend's and the controllers' handlers), not run; AUTO
@@ -805,8 +874,6 @@ in the emulator made all three runs match. The table above reports the original 
   older states); the clock routine itself was checked on one track.
 - **A muted track's sequencer.** That its steps and locks are skipped is read from the OS (two early returns)
   and tested in the plug-in, not run against the OS. The song's own mutes are not built.
-- **RINGMOD's EXT** takes the plug-in's input one sample late; the firmware's offset comes from buffer positions the
-  emulator does not fill as the unit does.
 - What Mono Track's README lists as not verified for a single track holds here too.
 
 0.14.2 fixes a fault found with Mono Extra under the sanitizers: in POLY an arpeggiator's note above the last key
@@ -903,7 +970,8 @@ It also checked fine adjustments, typed dB values, reset, host modulation, track
 strips, mixing with ARP open and closing mid-drag. The firmware comparison matched for 240,000 blocks
 with fixed machines and two 12,000-block runs, one in POLY. The sliders have not been tried in Bitwig.
 
-0.21.1 applies host modulation of TRK LV, including the LV sliders, in the next 48-sample frame.
+0.21.1 applies host modulation of TRK LV, including the LV sliders, in the next control frame
+(48 samples in that version, 32 since 0.32.0).
 Earlier it went through the unit's knob smoothing and took about 30 ms. The stored level still
 moves at the unit's knob speed. Every other modulatable parameter already worked this way.
 clap_test checks that a -127 offset silences the track and that 0 restores it; 0.21.0 fails it.
@@ -954,6 +1022,13 @@ all 21 machines with SYN controls. GND GND has none. The audio comparison
 with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
+
+0.32.0 follows the timing measured with both DSPs and the main processor running
+together. It changes LFO slides and INTL, pitch transfer, audio inputs, RINGMOD EXT
+and the [reported latency](#how-it-behaves). It keeps the two MULTI ENV settings
+of imported kits, exact LFO list locks and more of the working memory used by SRR,
+delay and machine changes. The 1,596 automation IDs are unchanged. See
+[Accuracy](#accuracy) for the remaining timing and program-memory differences.
 
 0.31.0 preserves shared machine memory and continues the right filter during mono playback.
 Projects with machine changes can sound different. Controls, automation IDs and the project
@@ -1108,7 +1183,8 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   message the unit's own sender makes of the same memory, and a cleared pattern's against the unit's dump of a
   pattern it cleared. It also checks the conversion of 256 generated older patterns against the OS's result.
   Four bus hashes cover every pair of machines in isolation and in continuous playback, with and
-  without a note at the switch. A separate test checks how one track reads another's effect memory.
+  without a note at the switch. Further checks cover shared memory after SRR drops and tempo
+  changes, inherited coefficients, the two pitch transfers, input offsets and LFO slide timing.
 - `tests/super_test.c` loads Mono Super from the bundle: its parameters, which track a note's channel and a
   parameter reach, the outputs, NEIBOR, the input, MACHINE and what an assign resets, MULTI TRIG's two modes,
   MULTI ENV, TRIG POS and its chain, a key let go under another, the LEGATO trigs, PORTAMENTO in both settings,
@@ -1129,6 +1205,10 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   refused, the patterns' kits and images in the
   state, 0.12.0's state with none). It also measures impulse timing through both DSPs and 6xMONO, and checks
   notes and automation across control boundaries and resets at 44.1, 48 and 96 kHz with different host buffers.
+  It also checks RINGMOD's EXT input on all six tracks, a split MULTI ENV kit and the sound
+  of slides between imported LFO list values.
+- The editor tests cover the separate MULTI ENV readout, changing one shared field and
+  copying locks without losing their original list values.
 - The "kit" part of `tests/gui_test.m` clicks KIT and selects the menu commands. It fills in the kit number
   field for Save Kit As, Load Kit and Clear Kit, checks slots 1 and 128, and undoes a clear. It exercises
   SysEx import, single kit and pattern export, and user waveform export and erase. It checks cancellation,

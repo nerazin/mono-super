@@ -19,6 +19,8 @@ enum {
                                                           * at its end (0) or now (1); 78 was PATTERN, A01-H16, before 0.21.0 */
 };
 enum { UI_STEPS = 64, UI_PAGE = 16, UI_LOCKS = 56, UI_VOICES = 6, UI_PATTERNS = 128, UI_CHORD = 5 };
+/* Within an LFO list entry the unit keeps the exact position of the lock. */
+typedef struct { uint8_t raw[3][5]; } MtListStep;
 void mt_ui_lfo_spans(const clap_plugin_t *p, const MtLfoRoute routes[3], MtLfoSpan out[UI_LOCKS]);
 double mt_ui_mod_value(int id, double base, double mod);  /* SYN through LFO3 */
 /* A step's trigs, the unit's masks (pattern + 8t + 0x30·bit): its trig byte has AMP 1, FILT 2, LFO 4, NOTE OFF 8 and
@@ -53,7 +55,7 @@ typedef struct {
    _Atomic uint32_t lfo_route[3];             /* provenance and destination together, see control_frame */
    _Atomic uint64_t lfo_motion[3];            /* destination, contributors, pre-LFO and final words from one control frame */
    _Atomic uint64_t lfo_intl[3][UI_VOICES];  /* each voice's gate, timer step and countdown in one reading */
-   _Atomic int32_t lfo_inc[3];                /* the step it moves by, 384 samples apart */
+   _Atomic int32_t lfo_inc[3];                /* the step it moves by every MT_LFO_SAMPLES samples */
    _Atomic int8_t lfo_wave[3], lfo_depth[3];  /* the wave played (0-10) and DPTH, LFO modulation included */
    _Atomic int8_t lfo_rnd[3][8];              /* RND's eight steps, as last played, in 2^-7 of full scale */
    _Atomic int8_t lfo_mode[3];                /* TRIG as played: FREE TRIG HOLD ONE HALF */
@@ -73,6 +75,7 @@ typedef struct {
    int clip_full, clip_bits, clip_pitch;
    uint8_t clip_chord[UI_CHORD];
    int8_t clip_lock[UI_LOCKS];
+   MtListStep clip_list, page_list[UI_PAGE], pat_list[UI_STEPS];
    int page_full;                   /* and the copied page */
    uint16_t page_mask[UI_MASKS];
    uint8_t page_pitch[UI_PAGE], page_chord[UI_PAGE][UI_CHORD];
@@ -134,6 +137,9 @@ bool mt_ui_precise_hidden(void);          /* a setting, every instance's: no tex
 void mt_ui_hide_precise(bool hide);       /* and every instance's host reads its texts again */
 void mt_ui_set_length(const clap_plugin_t *p, int length);   /* fills pages it reaches, as the unit does */
 bool mt_ui_page_empty(const clap_plugin_t *p, int page);   /* no trig and no lock on it, past the length too */
+void mt_ui_copy_lists(const clap_plugin_t *p, const MtPattern *q, int first, int count, MtListStep *dst);
+void mt_ui_paste_lists(const clap_plugin_t *p, const MtPattern *q, int first, int count, const MtListStep *src);
+int mt_ui_set_lock(const clap_plugin_t *p, MtPattern *q, int step, int id, int value);
 void mt_ui_copy_page(const clap_plugin_t *p, int page);
 void mt_ui_paste_page(const clap_plugin_t *p, int page, bool locks_only);   /* locks_only: the trigs stay */
 int mt_ui_bipolar(const clap_plugin_t *p, int id);
@@ -181,6 +187,7 @@ int mt_ui_sysex_pattern(const clap_plugin_t *p, uint8_t *out);   /* the pattern 
 int mt_ui_own_hi(const clap_plugin_t *p, int k);       /* its largest value; they all start at 0 and go by whole steps */
 int mt_ui_own_def(const clap_plugin_t *p, int k);
 int mt_ui_own(const clap_plugin_t *p, int k);
+uint64_t mt_ui_env(const clap_plugin_t *p);   /* the two sounding ADSRs, one byte per knob, track 1 in the low half */
 void mt_ui_own_begin(const clap_plugin_t *p, int k);   /* as mt_ui_begin, mt_ui_set and mt_ui_end: the host is told, as of a knob */
 void mt_ui_own_set(const clap_plugin_t *p, int k, int v);
 void mt_ui_own_end(const clap_plugin_t *p, int k);

@@ -252,13 +252,15 @@ typedef struct {
    int32_t square, shaped;       /* the integrator and the shaping low-pass */
    int32_t shape_coef;
    int32_t initial_pole;
+   unsigned pole_tap;            /* if nonzero, read this impulse after inserting the new edges */
    int dc_index;
    int32_t dc, dc_in;            /* the DC blocker */
    int32_t carrier[2];           /* the last carrier samples, left and right */
    /* modulator */
    int32_t ap[2][2][MQ_SECTIONS][4];   /* [pass][channel][section]: x[n-2], x[n-1], y[n-2], y[n-1] */
    int32_t delay8[2][8], delay7[2][7]; /* the previous block's last samples */
-   int32_t y6d[3], yad[3];             /* Y:$6d..$6f and Y:$ad..$af after the block */
+   int32_t y6d[3], ya4[12];            /* Y:$6d..$6f and Y:$a4..$af after the block */
+   int32_t yfb[3], yff;   /* sine increment ramp, period and frequency, fractional words */
    int32_t y40;   /* work word that can reach the next VO-6 init */
    int wide;
 } MonoRingmod;
@@ -271,10 +273,14 @@ static void mq_reset(MonoRingmod *q) {
    q->phase = mq_w(0x14a000);
 }
 
-static void mq_allpass(int32_t s[MQ_SECTIONS][4], int32_t x[MQ_FRAMES]) {
+static void mq_allpass(int32_t s[MQ_SECTIONS][4], int32_t x[MQ_FRAMES], int32_t *tail) {
    for (int j = 0; j < MQ_SECTIONS; ++j) {
       const int32_t ca = mq_ap[j][0], cb = mq_ap[j][1];
       int32_t *m = s[j];
+      if (tail && j == MQ_SECTIONS - 1) {
+         tail[0] = m[0]; tail[1] = m[1];
+         tail[2] = x[0]; tail[3] = x[1];
+      }
       for (int i = 0; i < MQ_FRAMES; ++i) {
          const int32_t y = mq_sat(mq_w(m[0]) + mq_mpy(m[1], ca) - mq_mpy(m[3], ca) + mq_mpy(x[i], cb) - mq_mpy(m[2], cb));
          m[0] = m[1]; m[1] = x[i];
@@ -287,7 +293,7 @@ static void mq_allpass(int32_t s[MQ_SECTIONS][4], int32_t x[MQ_FRAMES]) {
 /* One 16-frame block. ctl: the block words of WAVE EXT MIX INP; pitch: the
  * pitch index (0..MQ_PITCH_MAX); ext: the external carrier input. */
 static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pitch,
-                     const int32_t in[2][MQ_FRAMES], const int32_t ext[2][MQ_FRAMES], int32_t out[2][MQ_FRAMES]) {
+                     const int32_t in[2][MQ_FRAMES], const int32_t ext[2][MQ_FRAMES], int32_t out[2][MQ_FRAMES], int32_t *work) {
    int32_t sine[MQ_FRAMES], sq[MQ_FRAMES + 1], shape[MQ_FRAMES], wave[MQ_FRAMES], car[2][MQ_FRAMES];
    int32_t dry[2][MQ_FRAMES], ap[2][MQ_FRAMES], p1[2][MQ_FRAMES];
    const mq_acc freq = mq_sat48(mq_freq(pitch));
@@ -301,6 +307,15 @@ static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pit
    /* sine: this block from the last block's position and step; the next position from the square's phase */
    const mq_acc e9 = mq_shl(q->edge, 9), old_inc = q->inc;
    q->inc = mq_raw(mq_dmul(0x17c6f9, freq));
+   if (work) {
+      work[0xfb] = mq_sat((q->inc - old_inc) >> 4);
+      work[0xfc] = mq_hi(old_inc);
+      work[0xfd] = mq_hi(period);
+      q->yfb[0] = (int32_t)mq_lo((q->inc - old_inc) >> 4);
+      q->yfb[1] = (int32_t)mq_lo(old_inc);
+      q->yfb[2] = (int32_t)mq_lo(period);
+      q->yff = (int32_t)mq_lo(freq);
+   }
    mq_acc nb = mq_shl(mq_mpy(mq_hi(e9), mq_hi(mq_shl(old_inc, 10))), 4);
    if (q->sign == 0) nb += mq_w(0x1000);
    nb -= mq_w(0x800);
@@ -396,7 +411,8 @@ static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pit
    q->shaped = mq_sat(a);
 
    /* DC blocker, its corner following the pitch, then x 16 */
-   const int32_t kd = q->dc_index < 0 ? q->initial_pole : mq_block_dc[q->dc_index];
+   const int32_t kd = q->dc_index >= 0 ? mq_block_dc[q->dc_index] :
+      q->pole_tap ? q->ring[q->pole_tap - 1] : q->initial_pole;
    {
       mq_acc ix = mq_mpy(pitch, 0x80000) + mq_w(-128);
       q->dc_index = ix < 0 ? 0 : ix > mq_w(0x63f) ? 0x63f : mq_hi(ix);
@@ -426,8 +442,8 @@ static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pit
    const int32_t gin = mq_sat(mq_mpy(ctl[MQ_INPUT], ctl[MQ_INPUT]));
    for (int ch = 0; ch < 2; ++ch)
       for (int i = 0; i < MQ_FRAMES; ++i) ap[ch][i] = dry[ch][i] = mq_sat(mq_mpy(in[ch][i], gin) * 4);
-   mq_allpass(q->ap[0][1], ap[1]);   /* the right channel is the firmware's first */
-   mq_allpass(q->ap[0][0], ap[0]);
+   mq_allpass(q->ap[0][1], ap[1], NULL);   /* the right channel is the firmware's first */
+   mq_allpass(q->ap[0][0], ap[0], NULL);
    const int32_t mix = ctl[MQ_MIX], half_mix = mq_sat(mq_w(mix) >> 1);
    mq_acc gm = mq_w(0x7f0000) - mq_w(mix);
    const int32_t plain = mq_sat(gm < 0 ? 0 : gm);
@@ -436,6 +452,10 @@ static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pit
       for (int i = 0; i < MQ_FRAMES; ++i) {
          const int32_t d8 = i < 8 ? q->delay8[ch][i] : dry[ch][i - 8];
          const int32_t avg = mq_sat(mq_mpy(last, half_mix) + mq_mpy(car[ch][i], half_mix));
+         if (work) {
+            work[0x10 + 4*i + ch] = avg;
+            work[0x12 + 4*i + ch] = mq_sat(mq_mpy(mix, car[ch][i]));
+         }
          p1[ch][i] = mq_sat(mq_mpy(d8, avg) + mq_mpy(plain, d8));
          last = car[ch][i];
       }
@@ -447,10 +467,14 @@ static void mq_block(MonoRingmod *q, const int32_t ctl[MQ_CONTROLS], int32_t pit
          const int32_t m = mq_sat(mq_mpy(mix, car[!ch][i]));
          ap[ch][i] = mq_sat(mq_mpy(ap[ch][i], m) + mq_mpy(plain, ap[ch][i]));
       }
-   mq_allpass(q->ap[1][1], ap[1]);
-   mq_allpass(q->ap[1][0], ap[0]);
+   /* The right allpass ends at $a7. The last left section leaves
+    * its two previous outputs at $a8..$a9 ahead of its new samples. */
+   memcpy(q->ya4 + 4, q->ap[1][0][MQ_SECTIONS - 1] + 2, 2 * sizeof *q->ya4);
+   mq_allpass(q->ap[1][1], ap[1], NULL);
+   mq_allpass(q->ap[1][0], ap[0], work ? work + 0xa8 : NULL);
    q->y6d[0] = p1[1][4]; q->y6d[1] = p1[0][5]; q->y6d[2] = p1[1][5];   /* the delay branch, interleaved */
-   memcpy(q->yad, &ap[0][3], sizeof q->yad);
+   memcpy(q->ya4, ap[1] + 12, 4 * sizeof *q->ya4);
+   memcpy(q->ya4 + 6, ap[0], 6 * sizeof *q->ya4);
 
    /* out: half the other channel's allpass branch and half this channel's delay branch, 7 samples later */
    for (int ch = 0; ch < 2; ++ch) {

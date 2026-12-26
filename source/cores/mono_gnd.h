@@ -238,7 +238,7 @@ static void mg_sin(MonoGnd *s, mg_acc freq, int32_t out[2][MG_FRAMES]) {
 static const int32_t mg_pink_c[7] = {-0x008371, 0x05e4f1, -0x0b2de8, 0x05d05a, 0x10b5c7, -0x408d71, 0x4fd6ae};
 
 /* NOIS (P:$144da2). syn: ST, RED, STON. */
-static void mg_nois(MonoGnd *s, const int32_t syn[8], int32_t out[2][MG_FRAMES]) {
+static void mg_nois(MonoGnd *s, const int32_t syn[8], int32_t out[2][MG_FRAMES], int32_t *work) {
    enum { N = 2 * MG_FRAMES };
    int32_t x[6 + N], y[6 + N], red[N], mix[N];
    /* the white noise, left and right interleaved: (b, q) -> (b + q, b + 2q), both kept */
@@ -271,6 +271,11 @@ static void mg_nois(MonoGnd *s, const int32_t syn[8], int32_t out[2][MG_FRAMES])
       }
       s->red[c] = mg_sat(a);
    }
+   if (work) {
+      memcpy(work, x, sizeof x);
+      memcpy(work + 0x26, y, sizeof y);
+      memcpy(work + 0x4c, red, sizeof red);
+   }
    /* RED: white x 1/4 to pink below 0.5, pink to red from there */
    const int32_t r = syn[1];
    int32_t gw = 0, gp, gr = 0;
@@ -295,9 +300,9 @@ static void mg_nois(MonoGnd *s, const int32_t syn[8], int32_t out[2][MG_FRAMES])
 
 /* One 16-frame block of the machine, left and right. syn: its eight SYN
  * block words; pitch: the pitch index (0..MG_PITCH_MAX). */
-static void mg_block(MonoGnd *s, const int32_t syn[8], int32_t pitch, int32_t out[2][MG_FRAMES]) {
+static void mg_block(MonoGnd *s, const int32_t syn[8], int32_t pitch, int32_t out[2][MG_FRAMES], int32_t *work) {
    if (s->machine == MG_SIN) mg_sin(s, mg_freq(pitch), out);
-   else mg_nois(s, syn, out);
+   else mg_nois(s, syn, out, work);
 }
 
 /* ---- the kernel: the AMP section ---------------------------------------------- */

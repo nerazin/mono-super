@@ -289,11 +289,15 @@ static void mc_dc(McChannel *s, const McBlock *k, int32_t *io) {
  * processes the previous track's X:$b2..$d1, then both smoothing poles
  * run. The two DC blockers see five old words followed by eleven new ones.
  * X:$b0 and $b1 are the clipper's two leading pipeline writes. */
-static void mc_mono_right(McChannel *s, const McBlock *k, int32_t *tail) {
+static void mc_mono_right(McChannel *s, const McBlock *k, int32_t *tail, int32_t *right) {
    int32_t *samples = tail + 6;
    const int32_t last = mc_sat(2 * mc_shl(mc_mpy(k->clip_gain, tail[39]), 8));
-   for (int i = 0; i < 32; ++i)
-      samples[i] = mc_clip(mc_sat(mc_shl(mc_mpy(k->clip_gain, samples[i]), 8)));
+   for (int i = 0; i < 32; ++i) {
+      const int32_t v = mc_sat(mc_shl(mc_mpy(k->clip_gain, samples[i]), 8));
+      if (right) right[i] = v;
+      samples[i] = mc_clip(v);
+   }
+   if (right) right[32] = mc_sat(mc_shl(mc_mpy(k->clip_gain, tail[38]), 8));
    tail[4] = last;
    tail[5] = mc_clip(k->clip_gain);
    tail[38] = mc_smooth(s, k, samples, samples);
@@ -302,7 +306,7 @@ static void mc_mono_right(McChannel *s, const McBlock *k, int32_t *tail) {
 }
 
 static void mc_channel(McChannel *s, const McBlock *k, int32_t *io, int32_t clip_in[12],
-                       int32_t *tail, int right) {
+                       int32_t *tail, int32_t *y91, int32_t *right) {
    /* EQ: all-pass mixed with the input (see mc_tables and mc_eq) */
    int32_t x[18], ap[18], e[19];
    x[0] = s->eq_in[0]; x[1] = s->eq_in[1];
@@ -325,6 +329,10 @@ static void mc_channel(McChannel *s, const McBlock *k, int32_t *io, int32_t clip
       up[2 * i + 1] = mc_sat(mc_mpy(-0x0ad743, e[i]) + mc_mpy(0x4a4df0, e[i + 1])
                            + mc_mpy(0x4a4df0, e[i + 2]) + mc_mpy(-0x0ad743, e[i + 3]));
    }
+   /* Low words just beyond SRR's position list. The filter leaves
+    * its EQ samples at Y:$94 and the last two resonator fractions
+    * at Y:$92. The clipper writes one more product at Y:$91. */
+   if (y91) memcpy(y91 + 3, e + 3, 16 * sizeof *e);
    memcpy(s->up, e + 16, sizeof s->up);
 
    /* low-pass: coupled-form resonator, driven through its second state. The
@@ -337,6 +345,7 @@ static void mc_channel(McChannel *s, const McBlock *k, int32_t *io, int32_t clip
       const int j = n >> 1;
       const int32_t a24 = mc_sat(a), b24 = mc_sat(b);
       lp[2 + n] = a24;
+      if (y91 && n >= 30) y91[n - 29] = (int32_t)mc_lo(mc_sat48(a));
       const mc_acc in = mc_shl((b >> 4) + mc_mpy(up[n], k->lp.gain[j]), 4);
       b = mc_s56(in + mc_mpy(k->lp.a[j], b24) - mc_mpy(k->lp.b[j], a24));
       a = mc_s56(a + mc_mpy(a24, k->lp.a[j]) + mc_mpy(b24, k->lp.b[j]));
@@ -357,26 +366,26 @@ static void mc_channel(McChannel *s, const McBlock *k, int32_t *io, int32_t clip
       a = mc_sat48(a) + mc_mpy(a24, k->hp.a[j]) + mc_mpy(b24, k->hp.b[j]);
       const int32_t into_clip = mc_sat(mc_shl(mc_mpy(k->clip_gain, hp), 8));
       if (clip_in && n < 12) clip_in[n] = into_clip;   /* the AMP stage reads these as low words */
+      if (right) right[n] = into_clip;
       clip[n] = mc_clip(into_clip);
    }
    s->hp_a = mc_sat48(a); s->hp_b = mc_sat48(b);
+   if (y91) y91[0] = mc_sat(mc_shl(mc_mpy(k->clip_gain, lp[32]), 8));
 
    int32_t d[38];
    memcpy(d, s->down, sizeof s->down);
    const int32_t end = mc_smooth(s, k, clip, d + 5);
 
-   /* Very slow delay writes can read the ends of the EQ buffers, and
-    * on a stereo track the right decimator and DC blockers as well. */
-   if (tail && !right) {   /* X:$a1..$a7 */
-      memcpy(tail, ap + 14, 4 * sizeof *tail);
-      memcpy(tail + 4, x + 15, 3 * sizeof *tail);
-   }
-   if (tail && right) {   /* X:$ac..$df */
+   /* SRR and slow delay writes can read the words left by the two
+    * channels at X:$6c..$a7 and X:$ac..$e7. The position lists will
+    * replace some of these later in the block. */
+   if (tail) {
       tail[0] = mc_sat(s->dc[1]);
       memcpy(tail + 17, d + 16, 21 * sizeof *tail);
       tail[38] = end;
       tail[39] = lp[33];
-      memcpy(tail + 40, ap + 1, 12 * sizeof *tail);
+      memcpy(tail + 40, ap + 1, 17 * sizeof *tail);
+      memcpy(tail + 57, x + 15, 3 * sizeof *tail);
    }
 
    /* 2x down: 6-tap half-band, then two DC blockers */
@@ -387,7 +396,7 @@ static void mc_channel(McChannel *s, const McBlock *k, int32_t *io, int32_t clip
       io[i] = v;
    }
    mc_dc(s, k, io);
-   if (tail && right) memcpy(tail + 1, io, 16 * sizeof *tail);
+   if (tail) memcpy(tail + 1, io, 16 * sizeof *tail);
 }
 
 /* ---- public entry ------------------------------------------------------- */
@@ -409,9 +418,9 @@ static void mc_eq(int32_t eqf, int32_t eqg, int32_t eq[4]) {
 
 /* The wider cut range can exhaust the quantized divider at the low end.
  * Compute the same all-pass ratio with a full-width denominator. */
-static int32_t mc_xwidth[1720], mc_xcut[64], mc_xdry[64], mc_xap[64];
+static int32_t mc_xwidth[MC_FREQS], mc_xcut[64], mc_xdry[64], mc_xap[64];
 static void mc_extended_tables(void) {
-   for (int k = 0; k < 1720; ++k) mc_xwidth[k] = mc_fix(tan(0.25538075778*mc_omega(k)));
+   for (int k = 0; k < MC_FREQS; ++k) mc_xwidth[k] = mc_fix(tan(0.25538075778*mc_omega(k)));
    for (int k = 0; k < 64; ++k) {
       const double cut = pow(10.0, (k-63)/21.0);
       mc_xcut[k] = mc_fix(cut);
@@ -475,8 +484,8 @@ static void mono_core_block(MonoCore *m, const int32_t ctl[MC_CONTROLS], int32_t
    m->dc_c = mc_sat(a);
    m->dc_t = t;
 
-   mc_channel(&m->ch[0], &k, left, NULL, NULL, 0);
-   mc_channel(&m->ch[1], &k, right, NULL, NULL, 1);
+   mc_channel(&m->ch[0], &k, left, NULL, NULL, NULL, NULL);
+   mc_channel(&m->ch[1], &k, right, NULL, NULL, NULL, NULL);
 }
 
 #endif

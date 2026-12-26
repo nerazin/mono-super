@@ -3,12 +3,14 @@
  *
  * A port of the main OS of OS 1.32B: its frame routine (0x247dba), LFO step
  * (0x267aba), evaluate (0x24010c), waves (0x240496..), apply (0x23fe46) and
- * slew (0x267dee). A frame is three DSP blocks (48 samples); the arithmetic is
+ * slew (0x267dee). A frame normally takes two DSP blocks. Arithmetic is
  * the CPU's, 32-bit and wrapping.
  *
  * C99. SPDX-License-Identifier: GPL-3.0-only */
 #ifndef MONO_TRACK_HOST_H
 #define MONO_TRACK_HOST_H
+
+#include "mono_clock.h"
 
 enum { L_PAGE, L_DEST, L_TRIG, L_WAVE, L_MULT, L_SPD, L_INTL, L_DPTH };
 enum { MT_FREE, MT_TRIG, MT_HOLD, MT_ONE, MT_HALF };
@@ -33,6 +35,8 @@ typedef struct {
    int32_t knob[MT_KNOBS];  /* what each knob sends (value << 16): SYN 0-7, AMP 8-15, FILT 16-23, EFX 24-31 */
    int32_t level;           /* LEVEL << 16 */
    int32_t level_mod;       /* the host's modulation of LEVEL (word units), added after the slew as the knobs' is */
+   uint32_t lfo_wait;       /* MIDI clock targets awaiting the next slew */
+   uint8_t lfo_target[3][8];
    int32_t raw[3][8];       /* the LFO pages' values, 0..127 */
    int32_t bend;            /* what KIT ASSIGN adds to word 30 */
    MtAssign assign[12];     /* KIT ASSIGN's rows in the order applied (0x010003ba): JOY R, L, U, D, VEL, KEY, then the second row of each */
@@ -109,7 +113,7 @@ static void mt_lfo_evaluate(MtHost *h, int l, int restart, int32_t inc) {
    s->dest = mt_dest(sh[L_DEST]) & 7;
 }
 
-/* Once per eight frames. elapsed: DSP blocks since the last step (24). */
+/* Once per eight frames. elapsed: DSP blocks since the last step. */
 static void mt_lfo_step(MtHost *h, int32_t elapsed, int32_t tick) {
    const int trig = h->lfo_trig;
    h->lfo_trig = 0;
@@ -172,6 +176,20 @@ static void mt_lfo_apply(MtHost *h, int trig) {
       if (v > 0) { if (*p > 0x7effff) *p = 0x7effff; }
       else if (*p < 0) *p = 0;
       if (s->target) s->after = *p;
+   }
+}
+
+/* The clock writes a target byte (0x23ada6). The slew copies it to
+ * the LFO page in one go (0x1000868). A lock or knob edit writes both
+ * immediately and cancels any older target for this one field. */
+static void mt_host_lfo_target(MtHost *h, int l, int k, int v, int slide) {
+   const uint32_t bit = 1u << (8*l + k);
+   if (slide) {
+      h->lfo_target[l][k] = (uint8_t)v;
+      h->lfo_wait |= bit;
+   } else {
+      h->raw[l][k] = v;
+      h->lfo_wait &= ~bit;
    }
 }
 
@@ -259,6 +277,7 @@ static void mt_host_reset(MtHost *h) {
    for (int k = 0; k < MT_KNOBS; ++k) h->word[k < 8 ? W_SYN + k : k - 8] = h->knob[k];
    h->word[W_PMOD] = 64 << 16;
    h->word[W_LEVEL] = h->level;
+   h->lfo_wait = 0;
    h->frame = 0;
    h->lfo_trig = 0;
 }
@@ -266,7 +285,7 @@ static void mt_host_reset(MtHost *h) {
 /* PORTAMENTO ONLY LEGATO. A note played alone sets a flag (0x1001868). While it is set the frame routine clears the
  * PORT word, here at a track's start before the frame's locks (0x2480a6) and again after the LFOs (0x2481f0). The next
  * slew, one frame in eight, clears it once more and ends the flag (0x10008b0). So that note does not glide, and PORT
- * then comes back from 0, a quarter of the way to the knob at each slew: about 50 ms to nine tenths of it. */
+ * then comes back from 0, a quarter of the way to the knob at each slew. About 46 ms to nine tenths of it. */
 static void mt_host_begin(MtHost *h) {
    if (h->no_port) h->word[W_PORT] = 0;
 }
@@ -279,10 +298,10 @@ static int mt_port_kept(const MtHost *h) {
    return 0;
 }
 
-/* One frame: the block for the next three DSP blocks. The caller has set the
+/* One frame supplies the next set of block words. The caller has set the
  * one-shot and info words in h->word (W_NOTE, W_FTRIG, W_PITCH, W_TICK, W_RECIP,
  * W_ROUTE, W_MTUNE) and called mt_host_begin before the frame's locks. */
-static void mt_host_frame(MtHost *h, const int32_t *mod) {
+static void mt_host_frame_elapsed(MtHost *h, const int32_t *mod, int elapsed) {
    const uint32_t f = h->frame++;
    const int32_t tick = h->word[W_TICK];
    mt_host_rebuild(h, mod);
@@ -307,6 +326,12 @@ static void mt_host_frame(MtHost *h, const int32_t *mod) {
          int32_t *w = &h->word[k < 8 ? W_SYN + k : k - 8];
          *w = mt_i32((int64_t)*w * 3 + h->knob[k]) >> 2;
       }
+      if (h->lfo_wait) {
+         for (int l = 0; l < 3; ++l)
+            for (int k = 0; k < 8; ++k)
+               if (h->lfo_wait & (1u << (8*l+k))) h->raw[l][k] = h->lfo_target[l][k];
+         h->lfo_wait = 0;
+      }
       h->word[W_PMOD] = mt_i32((int64_t)h->word[W_PMOD] * 3 + (64 << 16)) >> 2;
       h->word[W_LEVEL] = mt_i32((int64_t)h->word[W_LEVEL] * 3 + h->level) >> 2;
       mt_host_rebuild(h, mod);
@@ -316,7 +341,11 @@ static void mt_host_frame(MtHost *h, const int32_t *mod) {
          if (!mt_port_kept(h)) h->word[W_PORT] = 0;
       }
    }
-   if ((f & 7) == 0) mt_lfo_step(h, 24, tick);
+   if ((f & 7) == 0) mt_lfo_step(h, elapsed, tick);
+}
+
+static void mt_host_frame(MtHost *h, const int32_t *mod) {
+   mt_host_frame_elapsed(h, mod, MT_LFO_BLOCKS);
 }
 
 /* ---- the pattern's length and speed (SCALE SETUP) -------------------------------
@@ -450,6 +479,7 @@ static int mt_step_msgs(unsigned bits, int pitch, const uint8_t chord[MT_CHORD],
 typedef struct {
    int32_t inc, value, count;   /* 0x2bc7f6 + 0x300 x track + 12 x parameter */
    int next;                    /* destination step, for a range change in flight */
+   uint8_t raw, clocked;        /* an LFO lock or slide: byte behind the displayed entry, and its source */
 } MtSlide;
 /* lock: the parameter's lock on each step of the pattern playing, -1 none; step: the step now, in the slide track;
  * clocks: MIDI clocks a step; amount, swing: the pattern's swing amount and the track's swing mask, since a swung step
@@ -491,7 +521,7 @@ static void mt_host_lock(MtHost *h, int id, int32_t word) {
    if (page < 4) {
       h->knob[id] = word;
       h->word[page ? (page - 1) * 8 + k : W_SYN + k] = word;
-   } else h->raw[page - 4][k] = word >> 16;
+   } else mt_host_lfo_target(h, page - 4, k, word >> 16, 0);
 }
 /* After a frame's locks: each LFO with a locked parameter is evaluated again (0x248318). */
 static void mt_host_locked_lfos(MtHost *h, const int32_t *mod, unsigned lfos) {

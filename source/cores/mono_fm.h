@@ -253,9 +253,10 @@ static inline int32_t mf_lookup(mf_acc p, int shift) {
    return mf_sat((-mf_mpysu(a, fr) + mf_w(a) + mf_w(a) + mf_mpysu(b, fr)) >> shift);
 }
 
-static void mf_osc(MfOsc *o, mf_acc inc, int32_t x[MF_N]) {
+static void mf_osc(MfOsc *o, mf_acc inc, int32_t x[MF_N], int32_t *work) {
    mf_acc ph[MF_N];
    mf_phases(o, inc, NULL, ph);
+   if (work) for (int i = 0; i < MF_N; ++i) work[0x40 + i] = mf_hi(ph[i]);
    for (int i = 0; i < MF_N; ++i) x[i] = mf_lookup(ph[i], 1);
 }
 
@@ -330,7 +331,7 @@ static inline int32_t mf_contour_rate(int32_t w, int wide, int level) {
 }
 
 /* Two stages of allpass pairs, then the two branches averaged: 32 samples to 16. */
-static void mf_decimate(MfDecim *d, const int32_t c[MF_N], int32_t out[MF_FRAMES]) {
+static void mf_decimate(MfDecim *d, const int32_t c[MF_N], int32_t out[MF_FRAMES], int32_t *work) {
    int32_t v[MF_N + 2];
    v[0] = d->v0; v[1] = d->v1;
    int32_t ya = d->ya, xe = d->xe, xo = d->xo;
@@ -349,6 +350,10 @@ static void mf_decimate(MfDecim *d, const int32_t c[MF_N], int32_t out[MF_FRAMES
       const int32_t yds = mf_sat(yd);
       yc = mf_sat(mf_w(v[2 * k]) + mf_mpy(0x6f0f12, v[2 + 2 * k]) - mf_mpy(yc, 0x6f0f12));
       yd = mf_w(v[1 + 2 * k]) + mf_mpy(0x4e63df, v[3 + 2 * k]) - mf_mpy(yds, 0x4e63df);
+      if (work) {
+         work[0x20 + 2*k] = yc;
+         work[0x21 + 2*k] = mf_sat(yd);
+      }
       out[k] = mf_sat((mf_mpy(0x400000, yc) + mf_mpy(0x400000, mf_sat(yd))) >> 1);
    }
    d->yc = yc; d->yd = mf_sat(yd); d->v0 = v[MF_N]; d->v1 = v[MF_N + 1];
@@ -365,6 +370,7 @@ typedef struct {
    int32_t diff[3], lp[3], fb[3];   /* each operator's difference, low-pass and level-feedback states */
    int32_t mod;      /* the modulator's low-pass */
    int32_t env[3];   /* STAT: 1ENV's; PAR: 1ENV 2ENV 3ENV; DYN: 2ENV's, 1VEN's and 1FEN's amounts */
+   int32_t yd4[12 + MF_N];  /* last operator samples across the skipped right EQ and, on PAR, delay fractions */
    MfDecim dec;
    int wide;
 } MonoFm;
@@ -422,7 +428,7 @@ static int32_t mf_dark[128];
 static void mf_stat(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_N]) {
    int32_t o2[MF_N], o1[MF_N];
    const int32_t tone = (f->wide ? mf_dark : mf_tone)[(syn[6] >> 16) & 127];
-   mf_osc(&f->op[0], mf_list_inc(base,syn[4],f->wide), o2);
+   mf_osc(&f->op[0], mf_list_inc(base,syn[4],f->wide), o2, NULL);
    mf_diff(&f->diff[0], o2);
    mf_lowpass(&f->lp[0], tone, o2);
    mf_feedback(&f->fb[0], mf_above(syn[5]), o2);
@@ -432,6 +438,7 @@ static void mf_stat(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF
    mf_fb_osc(&f->fbo, f->wide ? mf_limit_inc(8*mf_dmul(ratio,base)) : mf_raw(mf_shl(mf_dmul(ratio, base), 3)), mf_fb_amount(syn[3], f->wide), o1);
    mf_diff(&f->diff[1], o1);
    mf_lowpass(&f->lp[1], tone, o1);
+   memcpy(f->yd4, o1 + 20, 12 * sizeof *o1);
    const int32_t g2 = mf_square4(syn[5]);
    f->env[0] = mf_fall(f->env[0], syn[2], f->wide);
    const int32_t g1 = mf_sat(mf_mpy(mf_square4(syn[2]), f->env[0]));
@@ -439,15 +446,17 @@ static void mf_stat(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF
    mf_lowpass(&f->mod, tone, mod);
 }
 
-static void mf_par(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_N]) {
+static void mf_par(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_N], int32_t *work) {
    int32_t o[3][MF_N];
    const int32_t tone = (f->wide ? mf_dark : mf_tone)[(syn[6] >> 16) & 127];
    for (int k = 0; k < 3; ++k) {
-      mf_osc(&f->op[k], mf_list_inc(base,syn[2*k],f->wide), o[k]);
+      mf_osc(&f->op[k], mf_list_inc(base,syn[2*k],f->wide), o[k], k == 1 ? work : NULL);
       mf_diff(&f->diff[k], o[k]);
       mf_lowpass(&f->lp[k], tone, o[k]);
       mf_feedback(&f->fb[k], mf_above(syn[2 * k + 1]), o[k]);
    }
+   memcpy(f->yd4, o[1] + 20, 12 * sizeof **o);
+   memcpy(f->yd4 + 12, o[2], sizeof o[2]);
    int32_t g[3];
    for (int k = 0; k < 3; ++k) {
       f->env[k] = mf_fall(f->env[k], syn[2 * k + 1], f->wide);
@@ -465,7 +474,7 @@ static void mf_dyn(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_
    f->env[2] = mf_sat(pe);
    const int32_t r1 = syn[0] > 0x7effff ? MF_ONE : syn[0];
    const mf_acc step = mf_shl(mf_dmul(r1, mf_raw(base + (pe >> 12))), 1);
-   mf_osc(&f->op[0], f->wide ? mf_limit_inc(2*step) : step, o1);
+   mf_osc(&f->op[0], f->wide ? mf_limit_inc(2*step) : step, o1, NULL);
    mf_diff(&f->diff[0], o1);
    mf_lowpass(&f->lp[0], 0x400000, o1);
    /* its level envelope (1VEN) around 1VOL */
@@ -478,6 +487,7 @@ static void mf_dyn(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_
    mf_fb_osc(&f->fbo, f->wide ? mf_limit_inc(8*mf_dmul(r2,base)) : mf_raw(mf_shl(mf_dmul(r2, base), 2)), mf_fb_amount(syn[6], f->wide), o2);
    mf_diff(&f->diff[1], o2);
    mf_lowpass(&f->lp[1], 0x400000, o2);
+   memcpy(f->yd4, o2 + 20, 12 * sizeof *o2);
    const int32_t g1 = mf_sat(mf_shl(mf_mpy(syn[2], syn[2]) + mf_w(f->env[1]), 2));
    f->env[0] = mf_fall(f->env[0], syn[5], f->wide);
    const int32_t g2 = mf_sat(mf_mpy(mf_square4(syn[5]), f->env[0]));
@@ -487,17 +497,18 @@ static void mf_dyn(MonoFm *f, const int32_t syn[8], mf_acc base, int32_t mod[MF_
 
 /* One 16-frame block of the machine. syn: its eight SYN block words; pitch:
  * the pitch index (0..MF_PITCH_MAX); trig: the block carries a note's trig. */
-static void mf_block(MonoFm *f, const int32_t syn[8], int32_t pitch, int trig, int32_t out[MF_FRAMES]) {
+static void mf_block(MonoFm *f, const int32_t syn[8], int32_t pitch, int trig, int32_t out[MF_FRAMES], int32_t *work) {
    if (trig) mf_trig(f, syn);
    const mf_acc base = mf_sat48(mf_dmul(0x0be37c, mf_freq(pitch)));
    int32_t mod[MF_N], car[MF_N];
    mf_acc ph[MF_N];
    if (f->machine == MF_STAT) mf_stat(f, syn, base, mod);
-   else if (f->machine == MF_PAR) mf_par(f, syn, base, mod);
+   else if (f->machine == MF_PAR) mf_par(f, syn, base, mod, work);
    else mf_dyn(f, syn, base, mod);
    mf_phases(&f->car, base, mod, ph);
    for (int i = 0; i < MF_N; ++i) car[i] = mf_lookup(ph[i], 3);
-   mf_decimate(&f->dec, car, out);
+   if (work) memcpy(work + 0xe0, car, sizeof car);
+   mf_decimate(&f->dec, car, out, work);
 }
 
 /* ---- the kernel: the AMP section ---------------------------------------------- */

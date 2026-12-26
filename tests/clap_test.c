@@ -621,14 +621,14 @@ int main(int argc, char **argv) {
          CHECK(pc->text_to_value(c, LFO + 5, "2 bars", &v) && v == 85, "2 bars of 3/4: %g", v);
          /* other parameters do not read notes as cycles */
          CHECK(pc->text_to_value(c, FILT + 2, "1/4", &v) && v == 0.25, "HPQ typed 1/4: %g", v);
-         CHECK(pc->text_to_value(c, LFO + 6, "1/4", &v) && v == 6, "INTL typed 1/4: %g", v);   /* INTL's cycle is a note value, 1.4976 / INTL whole notes */
+         CHECK(pc->text_to_value(c, LFO + 6, "1/4", &v) && v == 4, "INTL typed 1/4: %g", v);   /* INTL's cycle is a note value, 0.9988 / INTL whole notes */
          /* the host is told when the text changes by itself, and only then */
          CHECK(at_tempo(c, 120, 4, 4) == 1, "the bar changed");
          CHECK(at_tempo(c, 120, 4, 4) == 0, "nothing changed");
          /* INTL: its cycle at the tempo; the main OS's timer takes a step more at each turn, which the text has too */
-         CHECK(pc->value_to_text(c, LFO + 6, 127, t, sizeof t) && !strcmp(t, "127 (27.9 ms)"), "INTL 127 at 120 BPM: %s", t);
+         CHECK(pc->value_to_text(c, LFO + 6, 127, t, sizeof t) && !strcmp(t, "127 (18.6 ms)"), "INTL 127 at 120 BPM: %s", t);
          CHECK(pc->value_to_text(c, LFO + 6, 0, t, sizeof t) && !strcmp(t, "0 (off)"), "INTL 0: %s", t);
-         CHECK(pc->text_to_value(c, LFO + 6, "27.9 ms", &v) && v == 127 && pc->text_to_value(c, LFO + 6, "off", &v) && v == 0, "INTL typed 27.9 ms: %g", v);
+         CHECK(pc->text_to_value(c, LFO + 6, "18.6 ms", &v) && v == 127 && pc->text_to_value(c, LFO + 6, "off", &v) && v == 0, "INTL typed 18.6 ms: %g", v);
          for (int on = 1; on >= 0; --on) {   /* so the host is told when the tempo moves, a few times a second at most */
             set_params(c, (Set[]){{LFO + 6, on ? 6 : 0}}, 1);
             for (int i = 0; i < 200; ++i) at_tempo(c, 120, 4, 4);   /* what was due before */

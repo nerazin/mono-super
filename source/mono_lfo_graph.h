@@ -2,6 +2,8 @@
 #ifndef MONO_LFO_GRAPH_H
 #define MONO_LFO_GRAPH_H
 
+#include "mono_clock.h"
+
 /* With INTL on, the left edge is the current phase. Project one cycle
  * forward from the actual countdown. Both the oscillator and the cuts
  * travel left. A held or stopped wave shows its level over one second. */
@@ -17,7 +19,7 @@ static LfoGate lfoGate(uint64_t timer, int32_t pos, int32_t inc, int mode, int32
    if (!timer) return (LfoGate){0};
    const uint32_t step = (timer >> 32) & 0x7fffffff;
    const double reload = 0x78f00000, count = (int32_t)timer;
-   const double hz = inc * (44100.0 / (384 * 8388608.0));
+   const double hz = inc * (44100.0 / (MT_LFO_SAMPLES * 8388608.0));
    const bool stopped = inc <= 0 || mode == 2 || (mode == 3 && pos >= 0x800000) || (mode == 4 && pos >= 0x400000);
    LfoGate g = {.phase = pos / 8388608.0, .span = stopped ? 0 : 1, .held = held, .mode = mode, .closed = timer >> 63};
    /* The fixed-point steps can straddle 4 Hz. Use hysteresis so the
@@ -26,9 +28,9 @@ static LfoGate lfoGate(uint64_t timer, int32_t pos, int32_t inc, int mode, int32
    if (mode == 2 || g.pinned) g.phase = 0;
    if (!step) { g.first = g.part = 2; return g; }
 
-   /* A half period takes reload/step 96-sample ticks plus the tick
+   /* A half period takes reload/step gate ticks plus the tick
     * that flips the gate. Zoom in if more than five pulses would fit. */
-   const double seconds = (reload / step + 1) * (96.0 / 44100);
+   const double seconds = (reload / step + 1) * (MT_GATE_SAMPLES / 44100.0);
    g.part = seconds * (stopped ? 1 : hz);
    if (g.part < 0.1) { g.span *= 10 * g.part; g.part = 0.1; }
    if (seconds < 1.0 / 24) {

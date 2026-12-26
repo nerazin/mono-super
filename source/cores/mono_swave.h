@@ -342,10 +342,12 @@ typedef struct {
    int list[4];           /* PULS, ENS: which interval comes next, high or low */
    int amp[4];            /* which impulse height comes next (SAW: one for all) */
    ms_acc freq[5];        /* SAW, ENS: each oscillator's frequency, last block */
-   int32_t periods[5], previous[5];   /* SAW and ENS leave these in the right filter work area */
+   int32_t sub_second, periods[5], previous[5];   /* SAW and ENS leave these in the right filter work area */
+   int32_t ya4[4];        /* ENS oscillator 3 and 4 pulse lengths, fractional words */
    int32_t integ, leak;   /* the integrator, and its leak (SAW, ENS: last block's) */
    int32_t dc, dc_in;     /* the DC blocker */
    int32_t initial_pole;
+   unsigned pole_tap;            /* if nonzero, read this impulse after inserting the new edges */
    int dc_index;          /* SAW, PULS: last block's index into ms_dc */
    int32_t pulse_width, sub_level;
    ms_acc interval[6];  /* PULS high and low periods */
@@ -454,6 +456,13 @@ static int ms_dc_index(int32_t pitch, int32_t scale) {
    return ix < 0 ? 0 : ix > ms_w(0x63f) ? 0x63f : ms_hi(ix);
 }
 
+/* The inherited index can point back into this same oscillator.
+ * In that case the first DC read sees the newly written impulses. */
+static int32_t ms_dc_pole(const MonoSwave *s) {
+   if (s->dc_index >= 0) return ms_dc[s->dc_index];
+   return s->pole_tap ? s->ring[s->pole_tap - 1] : s->initial_pole;
+}
+
 /* The DC blocker at coefficient kd, then x 2^shift. */
 static void ms_dc_block(MonoSwave *s, int32_t kd, int shift, int32_t x[MS_FRAMES]) {
    const int32_t g = ms_sat((ms_w(MS_ONE) - ms_w(kd) + ms_w(MS_ONE)) >> 1);
@@ -486,6 +495,7 @@ static void ms_subs(MonoSwave *s, ms_acc freq, const int32_t level[2], int32_t x
          b = (ms_acc)((uint64_t)b & ~((uint64_t)0xffe000 << 24)) + ms_w(MS_ADDR);
       }
       s->sub_phase[k] = ms_raw(b);
+      s->sub_second = ms_hi(ph[1]);
       for (int i = 0; i < MS_FRAMES; i += 2) {
          int j = ms_hi(ph[i]) - MS_ADDR;
          const uint32_t fr = ms_lo(ph[i]);
@@ -536,7 +546,7 @@ static void ms_saw(MonoSwave *s, const int32_t syn[8], int32_t pitch, ms_acc fre
    const int32_t leak = s->leak;
    s->leak = ms_leak_of(p, 20);
    ms_integrate(s, 0x7eb852, leak, x);
-   const int32_t kd = s->dc_index < 0 ? s->initial_pole : ms_dc[s->dc_index];
+   const int32_t kd = ms_dc_pole(s);
    s->dc_index = ms_dc_index(p, 0xb3333);
    ms_dc_block(s, kd, 3, x);
    const int32_t level[2] = {ms_sat(ms_mpy(syn[5], 0x80000)), ms_sat(ms_mpy(syn[6], 0x80000))};
@@ -591,7 +601,7 @@ static void ms_puls(MonoSwave *s, const int32_t syn[8], int32_t pitch, ms_acc fr
       ms_impulses(s, &e, h2[k], &s->amp[k]);
    }
    ms_integrate(s, 0x333333, 0x54, x);
-   const int32_t kd = s->dc_index < 0 ? s->initial_pole : ms_dc[s->dc_index];
+   const int32_t kd = ms_dc_pole(s);
    s->dc_index = ms_dc_index(pitch, 0x80000);
    ms_dc_block(s, kd, 2, x);
    const int32_t level[2] = {ms_sat(ms_mpy(syn[2], 0x200000)), ms_sat(ms_mpy(syn[3], 0x200000))};
@@ -623,6 +633,7 @@ static void ms_ens(MonoSwave *s, const int32_t syn[8], int32_t pitch, int32_t x[
       hl[k][1] = ms_sat48(hl[k][1]);
       if (ms_hi(f[k]) != old[k]) s->edge[k] = ms_rescale(old[k], period[k], s->edge[k]);
    }
+   for (int i = 0; i < 4; ++i) s->ya4[i] = (int32_t)ms_lo(hl[2 + i/2][i%2]);
    s->periods[0] = ms_hi(hl[3][0]);
    s->periods[1] = ms_hi(hl[3][1]);
    for (int k = 0; k < 4; ++k) {

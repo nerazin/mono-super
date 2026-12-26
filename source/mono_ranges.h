@@ -26,7 +26,7 @@ static inline int32_t xr_intl(int32_t w) {
    if (w<=0) return 0;
    /* A complete on/off cycle at positions 1..7 takes roughly
     * 8, 6, 4, 3, 2, 1 or 1/2 whole notes, then the stock rates resume. */
-   static const int slow[] = {192,192,256,384,512,768,1536,3072};
+   static const int slow[] = {128,128,171,256,341,512,1024,2048};
    if (w < 8*65536) return 64*slow[xr_index(w)];
    return w;
 }

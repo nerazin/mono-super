@@ -36,8 +36,8 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_31_0
-#define MTBulkView MonoSuperBulkView_0_31_0
+#define MTEditorView MonoSuperEditorView_0_32_0
+#define MTBulkView MonoSuperBulkView_0_32_0
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_SIZE, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
@@ -460,6 +460,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    BOOL _ownMoved;      /* it moved: its gesture is open */
    double _ownValue;    /* the drag's, between whole steps */
    NSPoint _ownLast;
+   uint64_t _envSeen;   /* the two envelopes in MULTI TRIG */
    int _winSeen;        /* what an open window's headings were drawn by (JOY: its two MIRR) */
    BOOL _listPress;     /* the press that opened the list is still down: let go on a line, it picks it, as a menu */
    BOOL _listSynOnly;   /* pointer over a machine's RESET SYN button */
@@ -936,12 +937,29 @@ static int polyPitch(uint64_t notes, int t) { return (int)((notes >> (8 * t)) & 
       }
       break;
    }
-   case W_MULTI:
-      [self head:"MULTI ENV" at:NSMakeRect(x + 12, y + 36, 219, 12)];
+   case W_MULTI: {
+      const uint64_t env = mt_ui_env(_p);
+      const uint32_t first = (uint32_t)env, second = (uint32_t)(env >> 32);
+      const BOOL split = first != second;
+      [self head:split ? "MULTI ENV  ·  1–3" : "MULTI ENV" at:NSMakeRect(x + 12, y + 36, 219, 12)];
+      if (split) {
+         /* The knobs show track 1. Moving one also sets that field on
+          * track 4. Show the other envelope while any fields differ. */
+         fillRound(NSMakeRect(x + 12, y + 154, 216, 18), 4, C(LINE, 0.6));
+         drawText("4–6", NSMakeRect(x + 17, y + 157, 26, 13), 10, NSFontWeightSemibold, C(TEXT, 1), NSTextAlignmentCenter);
+         for (int i = 0; i < 4; ++i) {
+            const unsigned v = (second >> (8*i)) & 127;
+            const BOOL different = v != ((first >> (8*i)) & 127);
+            char text[8];
+            snprintf(text, sizeof text, "%c %u", "ADSR"[i], v);
+            drawText(text, NSMakeRect(x + 45 + 45*i, y + 157, 45, 13), 10, NSFontWeightMedium, C(different ? VALUE : MUTED, 1), NSTextAlignmentCenter);
+         }
+      }
       [self head:"SPLIT" at:NSMakeRect(x + 232, y + 36, 54, 12)];
       [C(LINE, 1) setFill];
       NSRectFill(NSMakeRect(x + 229, y + 40, 1, 120));
       break;
+   }
    case W_TRIG:
       [self head:"TRIG POS" at:NSMakeRect(x + 40, y + 37, 64, 12)];
       [self head:"PORTAMENTO" at:NSMakeRect(x + 112, y + 37, 100, 12)];
@@ -2116,8 +2134,8 @@ static BOOL rhythmValue(NSString *input, double *value) {
       MtPattern *q = [self pat];
       for (int t = 0; t < UI_STEPS; ++t)
          if (_fieldSteps >> t & 1) {
-            atomic_store_explicit(&q->lock[t][_fieldId], x, memory_order_relaxed);
-            if (cycle && mult != [self multOf:_fieldId step:t]) atomic_store_explicit(&q->lock[t][_fieldId - 1], (int8_t)mult, memory_order_relaxed);
+            mt_ui_set_lock(_p, q, t, _fieldId, x);
+            if (cycle && mult != [self multOf:_fieldId step:t]) mt_ui_set_lock(_p, q, t, _fieldId - 1, mult);
          }
       [self changed:"Lock" param:_fieldId];
    } else if (ok && [self turns:_fieldId]) {
@@ -2242,6 +2260,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
 - (void)copyStep:(int)step {
    const MtPattern *q = [self pat];
    _ui->clip_full = 1;
+   mt_ui_copy_lists(_p, q, step, 1, &_ui->clip_list);
    _ui->clip_bits = (int)[self bits:step];
    _ui->clip_pitch = atomic_load_explicit(&q->pitch[step], memory_order_relaxed);
    for (int c = 0; c < UI_CHORD; ++c) _ui->clip_chord[c] = atomic_load_explicit(&q->chord[step][c], memory_order_relaxed);
@@ -2250,6 +2269,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
 /* Replaces the step: its trigs, pitch, chord and every lock, as the unit's NOTE COPY. */
 - (void)pasteStep:(int)step {
    MtPattern *q = [self pat];
+   mt_ui_paste_lists(_p, q, step, 1, &_ui->clip_list);
    for (int id = 0; id < UI_LOCKS; ++id) atomic_store_explicit(&q->lock[step][id], _ui->clip_lock[id], memory_order_relaxed);
    [self setBits:(unsigned)_ui->clip_bits step:step];
    atomic_store_explicit(&q->pitch[step], (uint8_t)_ui->clip_pitch, memory_order_relaxed);
@@ -2629,7 +2649,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
  * follow the dot, rising to 1 from 4 to 12 cycles a second. At 60 frames a second a faster
  * dot lands anywhere on the wave from one frame to the next and only flickers, so the dot
  * fades out and the whole wave turns pink instead. */
-- (double)lfoHz:(int)l { return atomic_load_explicit(&_ui->lfo_inc[l], memory_order_relaxed) / 8388608.0 * 44100 / 384; }
+- (double)lfoHz:(int)l { return atomic_load_explicit(&_ui->lfo_inc[l], memory_order_relaxed) / 8388608.0 * 44100 / MT_LFO_SAMPLES; }
 /* Once a frame: each graph's speed eases toward its LFO's (a fade of about a quarter of a
  * second), the dot's last move is noted, and RND's steps are read while they can be followed. */
 - (void)followLfos {
@@ -2865,6 +2885,10 @@ static uint64_t mixText(uint64_t h, const char *t) {
          if (_rhythmScroll >= 0) [self endScroll];
          if (_rhythmDrag) { _rhythmDrag = NO; mt_ui_change_end(_p); }
       }
+   }
+   if (_setup == W_MULTI) {
+      const uint64_t env = mt_ui_env(_p);
+      if (env != _envSeen) { _envSeen = env; [self setNeedsDisplayInRect:[self setupRect:W_MULTI]]; }
    }
    if (_setup == W_JOY) {   /* its headings say what MIRR does */
       const int joy = SU_JOY + SU_JOY_PER * _track, mirr = mt_ui_own(_p, joy + SU_JOY_MIRR) + 2 * mt_ui_own(_p, joy + SU_JOY_MIRR + 1);
@@ -3145,6 +3169,14 @@ static uint64_t mixText(uint64_t h, const char *t) {
    for (int t = 0; t < UI_STEPS; ++t)
       if (_ui->pin_steps >> t & 1) moved |= _pinPage != _ui->pin_lock[t][0] || _pinDest != _ui->pin_lock[t][1];
    if (_pinPage >= 0 && moved) {
+      /* Leave imported positions alone during a pin preview or cancel.
+       * Commit only the changed fields when the pin is dropped. */
+      for (int t = 0; t < UI_STEPS; ++t) if (_ui->pin_steps >> t & 1)
+         for (int k = 0; k < 2; ++k) {
+            const int v = k ? _pinDest : _pinPage;
+            if (v != _ui->pin_lock[t][k])
+               mt_ui_set_lock(_p, &_ui->pat[_ui->pin_pat], t, P_LFO + 8*_pin + k, v);
+         }
       char name[64];
       snprintf(name, sizeof name, "%sLFO%d to %s", _ui->pin_steps ? "Lock " : "", _pin + 1, _pinPage ? _info[8 * (_pinPage - 1) + _pinDest].name : "PTCH");
       if (!_ui->pin_steps) mt_ui_tried(_p);
@@ -3250,7 +3282,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 - (void)lock:(int)ident steps:(uint64_t)steps value:(int)x {
    MtPattern *q = [self pat];
    for (int t = 0; t < UI_STEPS; ++t)
-      if (steps >> t & 1) atomic_store_explicit(&q->lock[t][ident], (int8_t)x, memory_order_relaxed);
+      if (steps >> t & 1) mt_ui_set_lock(_p, q, t, ident, x);
    [self changed:x < 0 ? "Unlock" : "Lock" param:ident];
 }
 - (void)writeLock:(int)ident value:(double)v {
@@ -3371,7 +3403,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    MtPattern *q = [self pat];
    for (int t = 0; t < UI_PAGE; ++t)
       if (h >> t & 1)
-         for (int id = 0; id < UI_LOCKS; ++id) atomic_store_explicit(&q->lock[[self stepOf:t]][id], -1, memory_order_relaxed);
+         for (int id = 0; id < UI_LOCKS; ++id) mt_ui_set_lock(_p, q, [self stepOf:t], id, -1);
    mt_ui_pattern_changed(_p, "Clear Locks");
 }
 - (void)setKeys:(BOOL)on {

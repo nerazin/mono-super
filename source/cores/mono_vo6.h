@@ -72,6 +72,7 @@ typedef struct {
    int32_t rr_state, rr_level, rr_count;   /* RR's tremolo */
    ms_acc lev_b, lev_a;           /* the level follower */
    int wide;
+   int32_t yff;   /* levelling gain before the voice envelope */
 } MonoVo6;
 
 /* The machine's init routine, from cleared memory. syn: the SYN words of the moment. */
@@ -202,7 +203,7 @@ static void mv_formant(MonoVo6 *v, int chain, int k, int32_t freq, const int32_t
 
 /* One block. syn: the SYN words; freq: the kernel's frequency word; amp: the
  * track's AMP envelope level; trig: bit 7 of the trig word. out: mono. */
-static void mv_block(MonoVo6 *v, const int32_t syn[8], ms_acc freq, int32_t amp, int trig, int32_t out[MV_FRAMES]) {
+static void mv_block(MonoVo6 *v, const int32_t syn[8], ms_acc freq, int32_t amp, int trig, int32_t out[MV_FRAMES], int32_t *work) {
    if (trig) mv_trig(v, syn, amp);
    const int32_t fq = ms_sat(freq);
    int32_t o[8] = {0}, F[4];
@@ -470,6 +471,7 @@ static void mv_block(MonoVo6 *v, const int32_t syn[8], ms_acc freq, int32_t amp,
       const int shift = ms_hi(x >> 11) & 0x3f, frac = ms_hi(x) & 0x7ff;
       even = ms_sat(ms_shl(ms_w(ms_exp[0x7ff - frac]) >> shift, 12));
    }
+   v->yff = even;
    const int32_t held = v->v_state == 1 ? 0x7ffff8 : ms_sat(ms_shl(ms_w(amp), 8));
    v->v_level = ms_sat(ms_mpy(v->t_level, ms_sat(ms_mpy(v->v_level, held))));
    {
@@ -487,6 +489,12 @@ static void mv_block(MonoVo6 *v, const int32_t syn[8], ms_acc freq, int32_t amp,
    }
    static const int32_t shape[5] = {0x3fffd6, 0x941206 - 0x1000000, 0x2e6f69, 0x8b8d50 - 0x1000000, 0x372839};
    mv_biquad(shape, v->of_x, v->of_y, a, out);
+   if (work) {
+      memcpy(work + 0x20, a, sizeof a);
+      memcpy(work + 0x30, out, MV_FRAMES * sizeof *work);
+      memcpy(work + 0x40, F, sizeof F);
+      memcpy(work + 0x44, o, sizeof o);
+   }
 }
 
 #endif

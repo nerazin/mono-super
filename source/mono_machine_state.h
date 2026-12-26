@@ -69,6 +69,8 @@ static void mt_store_swave(const MonoSwave *s, int32_t *x, int32_t *y) {
       x[0x29] = s->integ;
       y[0x29] = x[0x2e] = 0;
       y[0x2e] = s->leak;
+      x[0x37] = (int32_t)(0.995 * 8388608 + 0.5);
+      y[0x37] = (int32_t)(0.01 * 8388608 + 0.5);
       return;
    }
    const int saw = s->machine == MS_SAW;
@@ -95,6 +97,8 @@ static void mt_store_swave(const MonoSwave *s, int32_t *x, int32_t *y) {
          y[0x1a+i] = 0x80 + s->amp[i];
          y[0x1d+i] = 0x80 + s->list[i];
       }
+      x[0x23] = s->dc;
+      x[0x25] = s->integ;
       y[0x19] = 0x58 + s->slot;
       y[0x24] = s->dc_in;
       x[0x33] = s->dc_index;
@@ -136,9 +140,16 @@ static void mt_store_ringmod(const MonoRingmod *q, int32_t *x, int32_t *y) {
    x[0x11] = 0x80 + q->half;
    x[0x13] = q->dc_index;
    y[0x0c] = q->square; y[0x0d] = q->shaped;
-   y[0x0f] = dp_sx(mc_lo(q->phase));
+   mt_y_pair(y + 0x0e, q->phase);
    y[0x13] = q->shape_coef;
-   y[0x57] = q->dc_in;
+   /* The first delay sits after the first allpass states. Its eight
+    * dry frames can also be read by a different track's SRR. */
+   for (int i = 0; i < 8; ++i)
+      for (int c = 0; c < 2; ++c) x[0x44 + 2*i+c] = q->delay8[c][i];
+   x[0x54] = q->carrier[1]; y[0x54] = q->carrier[0];
+   mt_pair(x+0x55, y+0x55, q->edge);
+   x[0x56] = 0x58 + 16 * q->slot; y[0x56] = 0x80 + q->sign;
+   x[0x57] = q->dc; y[0x57] = q->dc_in;
    memset(y + 0x24, 0, 0x10 * sizeof *y);
    for (int pass = 0; pass < 2; ++pass)
       for (int k = 0; k < 4; ++k)
@@ -155,10 +166,9 @@ static void mt_store_ringmod(const MonoRingmod *q, int32_t *x, int32_t *y) {
    memset(x + 0x32, 0, 2 * sizeof *x);
 }
 
-/* The reverb, two modulated delays and ensemble use the same external
- * storage on a track. The first 16k words belong to this track alone. */
-static void mt_store_machine(MonoTrack *t) {
-   int32_t *x = t->history.x, *y = t->history.y;
+/* A change of machine and an outlying read from another track
+ * both need the most recent values of the same words. */
+static void mt_machine_words(const MonoTrack *t, int32_t *x, int32_t *y) {
    const int m = t->machine;
    if (t->none || t->init) return;
    const int base = 0x114000 + t->delay.slot * 0x4000;
@@ -206,11 +216,6 @@ static void mt_store_machine(MonoTrack *t) {
    case MT_CHORUS: {
       const MonoChorus *h = &t->chorus;
       x[0x11] = h->lfo_sin; x[0x12] = h->lfo_cos;
-      /* Extended Ranges has longer rings. Fold the last 2,048 samples
-       * of each one back into the hardware layout at a change. */
-      for (int c = 0; c < 2; ++c)
-         for (int j = h->pos; j < h->pos + 2048; ++j)
-            t->reverb.ram[c*2048 + (j & 2047)] = h->ring[c][(j - 2048) & MH_MASK];
       y[0x10] = base + (h->pos & 2047);
       y[0x1b] = MS_ADDR;
       mt_pair(x+0x1d, y+0x1d, h->delay);
@@ -224,7 +229,6 @@ static void mt_store_machine(MonoTrack *t) {
    case MT_FLANGER: {
       const MonoFlanger *f = &t->flanger;
       x[0x11] = f->lfo_sin; x[0x12] = f->lfo_cos;
-      memcpy(t->reverb.ram, f->ring, sizeof f->ring);
       y[0x10] = base + f->pos;
       mt_pair(x+0x1d, y+0x1d, f->delay);
       y[0x13] = 0; y[0x20] = f->gate;
@@ -252,43 +256,103 @@ static void mt_store_machine(MonoTrack *t) {
       y[0x25] = v->hold_time;
       y[0x1e] = v->env; y[0x1f] = v->peak; y[0x20] = v->hold; y[0x21] = v->gain;
       for (int i = 0; i < MR_LINES; ++i) mt_pair(y+0x26+i, y+0x2c+i, v->damp[i]);
-      for (int i = 0; i < MR_DIFFUSERS; ++i) x[0x3f+i] = v->diff_last[i];
-      y[0x34] = base + 0x1000 + v->rd[1];
-      y[0x35] = base + 0x2000 + v->rd[2];
+      for (int i = 0; i < MR_DIFFUSERS; ++i) {
+         x[0x3f+i] = v->diff_last[i];
+         y[0x3f+i] = base + mr_diff_at[i] + v->diff_pos[i];
+      }
+      for (int i = 0; i < MR_LINES; ++i) {
+         y[0x33+i] = base + mr_line_at[i] + v->rd[i];
+         y[0x39+i] = base + mr_line_at[i] + v->wr[i];
+      }
       break;
    }
    default: break;
    }
    if (m == MT_ENS || m == MT_DENS) {
-      memcpy(t->reverb.ram, t->sw.delay, sizeof t->sw.delay);
       x[0x30] = t->sw.lfo[0]; y[0x34] = t->sw.count;
    }
 }
 
-/* A change may leave a sample in a slot normally used as a table
- * index. Never use an inherited word as an unchecked C subscript. */
-static int32_t mt_initial_pole(MonoTrack *t, int32_t index) {
-   /* A few of the adjoining curves can be selected on the first
-    * block. They are the same generated tables the filter uses. */
-   const unsigned at = (0x1435c6u + (uint32_t)index) & 0xffffffu;
-   if (at >= 0x114000 && at < 0x138000) {
-      /* Wait for the track's turn. A track earlier in this same
-       * block may be about to write the sample we need. */
-      t->history.ram_at = at;
-      return 0;
+/* Read without publishing an assignment or moving the delay lines. */
+static int32_t mt_machine_word(const MonoTrack *t, int i, int low) {
+   int32_t x[0x58], y[0x58];
+   memcpy(x, t->history.x, sizeof x);
+   memcpy(y, t->history.y, sizeof y);
+   mt_machine_words(t, x, y);
+   return low ? y[i] : x[i];
+}
+
+/* The reverb, two modulated delays and ensemble use the same external
+ * storage on a track. The first 16k words belong to this track alone. */
+static void mt_store_machine(MonoTrack *t) {
+   if (t->none || t->init) return;
+   mt_machine_words(t, t->history.x, t->history.y);
+   if (t->machine == MT_CHORUS) {
+      const MonoChorus *h = &t->chorus;
+      /* Extended Ranges has longer rings. Fold the last 2,048 samples
+       * of each one back into the hardware layout at a change. */
+      for (int c = 0; c < 2; ++c)
+         for (int j = h->pos; j < h->pos + 2048; ++j)
+            t->reverb.ram[c*2048 + (j & 2047)] = h->ring[c][(j - 2048) & MH_MASK];
+   } else if (t->machine == MT_FLANGER) {
+      memcpy(t->reverb.ram, t->flanger.ring, sizeof t->flanger.ring);
+   } else if (t->machine == MT_ENS || t->machine == MT_DENS) {
+      memcpy(t->reverb.ram, t->sw.delay, sizeof t->sw.delay);
    }
+}
+
+/* Three other curves lie between the tables the native machines use.
+ * They are reachable via a stale DC index. The first is a count, the
+ * second is rounded to six decimal places before conversion to Q1.23.
+ * The last doubles every eight positions, with three one-LSB corrections. */
+static int32_t mt_adj_count[128], mt_adj_rate[128], mt_adj_step[129];
+static void mt_adjacent_tables(void) {
+   for (int i = 0; i < 128; ++i) {
+      mt_adj_count[i] = (int32_t)pow(160800.0, i / 128.0);
+      const int64_t micro = (int64_t)floor(498442.0 * exp(-0.061863315 * i) + 0.5);
+      mt_adj_rate[i] = (int32_t)((micro * 8388608 + 500000) / 1000000);
+      mt_adj_step[i] = i ? (int32_t)lround(exp2(7.0 + i / 8.0)) : 0;
+   }
+   ++mt_adj_step[60];
+   --mt_adj_step[90];
+   --mt_adj_step[117];
+   mt_adj_step[128] = MC_ONE;
+}
+
+/* Read an existing generated curve or sample bank. */
+static int32_t mt_data_word(const MonoTrack *t, unsigned at) {
+   if (at - 0x394u < 32) return dp_fir[8][at - 0x394];
+   if (at - 0x3f4u < 32) return dp_fir[9][at - 0x3f4];
    if (at - 0x143546u < MC_FREQS) return mc_pole[at - 0x143546];
-   if (at - 0x142818u < MC_RAD_LOW + 1600) return mc_rad_table[at - 0x142818];
-   if (at - 0x142158u < MC_FREQS) return mc_sin[at - 0x142158];
+   if (at - 0x140000u < 2048) return ms_exp[at - 0x140000];
+   if (at - 0x140800u < 4096) return (int8_t)sid_mix[at - 0x140800] * 65536;
+   if (at - 0x141800u < 128) return mf_attack[at - 0x141800];
+   if (at - 0x141880u < 128) return mf_decay[at - 0x141880];
+   if (at - 0x141900u < 128) return mt_adj_count[at - 0x141900];
+   if (at - 0x141980u < 128) return mt_adj_rate[at - 0x141980];
+   if (at - 0x141a00u < 128) return mt_fdecay[at - 0x141a00];
+   if (at - 0x141a80u < 24) return mf_ratio[at - 0x141a80];
    if (at - 0x141a98u < MC_FREQS) return mc_cos[at - 0x141a98];
+   if (at - 0x142158u < MC_FREQS) return mc_sin[at - 0x142158];
+   if (at - 0x142818u < MC_RAD_LOW + 1600) return mc_rad_table[at - 0x142818];
    if (at - 0x143c06u < 256) return mc_drive[at - 0x143c06];
-   if (at - 0x143f95u < MC_EQ_FREQS) return mc_eq_width[at - 0x143f95];
+   if (at - 0x143d06u < 256) return ms_leak[at - 0x143d06];
+   if (at - 0x143e06u < 1600) return mc_xwidth[at - 0x143e06 + 128];
    if (at - 0x144446u < 128) return mc_eq_cut[at - 0x144446];
    if (at - 0x1444c6u < 128) return mc_eq_dry[at - 0x1444c6];
    if (at - 0x144546u < 128) return mc_eq_ap[at - 0x144546];
    if (at - 0x1445c6u < 256) return dp_sx(mx_log[at - 0x1445c6]);
+   if (at - 0x1446c6u < 128) return mx_fast[at - 0x1446c6];
+   if (at - 0x144746u < 128) return mx_slow[at - 0x144746];
    if (at - 0x1447c6u < 256) return mc_comp[at - 0x1447c6];
-   if (at - 0x144ac7u < 128) return mr_coef[at - 0x144ac7];
+   if (at - 0x1448c6u < 128) return sr_gain[at - 0x1448c6];
+   if (at - 0x144946u < 128) return sr_step[at - 0x144946];
+   if (at - 0x1449c6u < 128) return mf_port[at - 0x1449c6];
+   if (at - 0x144a46u < 129) return mt_adj_step[at - 0x144a46];
+   if (at - 0x144ac7u < 258) return md_coef[at - 0x144ac7];
+   if (at - 0x144bc9u < 128) return md_span((int)(at - 0x144bc9));
+   if (at - 0x144c49u < 128) return md_recip[at - 0x144c49];
+   if (at - 0x14561cu < MR_DIFFUSERS) return mr_dgain[at - 0x14561c];
    if (at - 0x14562cu < 64 * MR_LINES) {
       const unsigned i = at - 0x14562cu;
       return mr_dec[i / MR_LINES][i % MR_LINES];
@@ -297,17 +361,42 @@ static int32_t mt_initial_pole(MonoTrack *t, int32_t index) {
       const unsigned i = at - 0x1457b2u;
       return mr_damp[i / MR_LINES][i % MR_LINES];
    }
+   if (at - 0x147632u < 25) return dp_drum[at - 0x147632];
    if (at - 0x1001d1u < 4 * MV_GAINS) {
       const unsigned i = at - 0x1001d1u;
       return mv_gain[i / MV_GAINS][i % MV_GAINS];
    }
+   if (at - 0x101a7bu < 256) {
+      const unsigned i = at - 0x101a7b;
+      return ms_interval[i / 128][i % 128];
+   }
+   if (at - 0x101b7bu < 512) {
+      const unsigned i = at - 0x101b7b;
+      return ms_detune[i / 128][i % 128];
+   }
    if (at - DP_ROM < DP_ROM_WORDS) return dp_rom_at(at);
    if (at - DP_BANK < 64 * 2048) return dp_bank_at(t->waves, at);
-   if (at - 0x140000u < 2048) return ms_exp[at - 0x140000];
    if (at - 0x14a000u < 8192) return ms_sine[at - 0x14a000];
    /* A stale index can even select an instruction or unrelated RAM.
     * There is no firmware image here. Treat unmapped reads as zero. */
    return 0;
+}
+
+/* A change may leave a sample in a slot normally used as a table
+ * index. Never use an inherited word as an unchecked C subscript. */
+static int32_t mt_initial_pole(MonoTrack *t, int32_t index) {
+   /* Reuse the native tables in the order the DSP can reach them.
+    * Each subtraction is unsigned so an address below a range fails
+    * the same bounds check as one beyond the upper end. */
+   const unsigned at = (0x1435c6u + (uint32_t)index) & 0xffffffu;
+   if ((at >= 0x114000 && at < 0x138000) || (at && at < SR_MEM) ||
+       (at >= 0x140 && at < 0x35c) || (at >= 0x500 && at < 0x800)) {
+      /* Wait for the track's turn. A track earlier in this same
+       * block may be about to write the sample we need. */
+      t->history.ram_at = at;
+      return 0;
+   }
+   return mt_data_word(t, at);
 }
 
 static void mt_load_machine(MonoTrack *t) {
@@ -412,6 +501,7 @@ static void mt_load_fx(MonoTrack *t) {
       q->phase = ms_long(1, y[0x0f]);
       q->square = y[0x0c]; q->shaped = y[0x0d];
       q->dc_index = -1; q->initial_pole = t->history.pole;
+      q->pole_tap = t->history.pole_tap;
       q->shape_coef = y[0x13];
       q->dc_in = y[0x57];
       break;

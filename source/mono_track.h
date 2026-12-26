@@ -41,7 +41,7 @@
 #include "cores/mono_vo6.h"
 #include "cores/mono_dpro.h"   /* Mono Extra: SID and the DigiPRO machines (with cores/mono_sid.h) */
 
-#define MT_FRAMES 16
+#include "mono_clock.h"
 
 enum { MT_SIN, MT_NOIS, MT_SAW, MT_PULS, MT_ENS, MT_STAT, MT_PAR, MT_DYN,
        MT_THRU, MT_REVERB, MT_CHORUS, MT_DYNAMIX, MT_RINGMOD, MT_PHASER, MT_FLANGER, MT_VO6,
@@ -58,7 +58,7 @@ enum {
    W_EQF = 16, W_EQG, W_SRR, W_DTIM, W_DSND, W_DFB, W_DBAS, W_DWID,
    W_MATK = 24, W_MDEC, W_MSUS, W_MREL,   /* MULTI ENV, read on a kernel's first track (mono_six.h) */
    W_MPORT = 28,                          /* its PORT: the speed of the transpose's glide */
-   W_PMOD = 30, W_LEVEL = 31, W_FTRIG = 32, W_MCMD = 33, W_TRN = 34, W_RECIP = 35, W_ROUTE = 37, W_MTUNE = 38,
+   W_PMOD = 30, W_LEVEL = 31, W_FTRIG = 32, W_MCMD = 33, W_TRN = 34, W_RECIP = 35, W_ROUTE = 37, W_MTUNE = 38, W_PRCH = 39,
    W_NOTE = 40, W_PITCH = 41, W_TICK = 42, W_SYN = 44, MT_WORDS = 52
 };
 #define MT_LP_KEY (1 << 9)    /* word 37: the low-pass follows the pitch */
@@ -76,12 +76,14 @@ static const uint8_t mt_stereo[MT_MACHINES] = {0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 
 /* The next track's VO-6 init sees Y0 from the bus mix. PHASER's
  * allpass stores include seven low words from the last delay pass. */
 typedef struct {
-   int32_t vowel, y40, wet[7], dry[8];
+   int32_t vowel, y40, wet[7], dry[16];
+   int32_t yf1[15];              /* fractional words above the delay read positions */
 } MtCarry;
 
 typedef struct {
    int machine;
    MtCarry carry;
+   int32_t multi_pre;
    MonoFm fm;
    MonoSwave sw;
    MonoGnd gnd;
@@ -99,7 +101,8 @@ typedef struct {
    MonoDens dens;               /* its chorus is ENS's, in sw */
    struct {
       int32_t x[0x58], y[0x58];   /* overlapping machine states on this track */
-      int32_t pole;
+      int32_t pole, previous_pulse_index;
+      unsigned pole_tap;          /* one-based impulse slot when the new oscillator reads its own ring */
       unsigned ram_at;            /* first DC coefficient needs a live sample from this DSP */
    } history;
    int32_t pitch;               /* the pitch index of the last block, X:(r6-$27): the next track's SID or WAVE can follow it */
@@ -110,22 +113,23 @@ typedef struct {
    int32_t ext[2][MT_FRAMES];
    MfPitch glide, trn;   /* the note's glide, and the transpose's (words 34 and 28) */
    int32_t fenv, fstage;        /* filter envelope: X:$5db, Y:$5db */
+   int32_t fheld, hp_target, lp_target, eqf;   /* filter hold count and positions before limiting */
    MonoCore filter;
    MfAmp amp;
    MonoSrrChorus srr;
    MonoDelay delay;
    int32_t level;               /* LEVEL's gain at the end of the last block (Y:$5ff) */
    int32_t mono[MT_FRAMES];     /* the last block's (L + R) / 2, the kernel's 6xMONO buffer */
-   int32_t yad[3];              /* Y:$ad..$af as another track's RINGMOD or FLANGER left them (zeros on a track alone) */
+   int32_t ya4[12];             /* Y:$a4..$af left by the last RINGMOD, FLANGER or SID on this DSP */
    int32_t fade;                /* Y:$4ff, the kernel's MULTI ENV: full on a track alone */
    const uint8_t *const *waves; /* the user's DigiPRO waveforms for DDRW and DENS (dp_bank_at), or NULL; kept across mt_reset */
    int wide;
    int16_t tracking[2];
 } MonoTrack;
 
-#include "mono_machine_state.h"
-
 static int32_t mt_fdecay[129];  /* the filter envelope's fall per block (Y:$141a00) */
+
+#include "mono_machine_state.h"
 
 static void mt_range_tables(void) {
    for (int i = 0; i < 128; ++i) {
@@ -178,6 +182,7 @@ static void mt_tables(void) {
    }
    mt_fdecay[127] = 0;
    mt_fdecay[128] = 0x4000;
+   mt_adjacent_tables();
    mc_extended_tables();
    mt_range_tables();
 }
@@ -231,7 +236,7 @@ static void mt_assign(MonoTrack *t, int machine, int32_t word) {
    /* At power-on the DSP's machine number is already GND GND. */
    if ((t->none ? MT_GND : t->machine) == machine) return;
    mt_store_machine(t);
-   t->history.ram_at = 0;
+   t->history.ram_at = t->history.pole_tap = 0;
    if (machine == MT_SAW || machine == MT_PULS || machine == MT_RINGMOD) {
       const int j = machine == MT_SAW ? 0x2e : machine == MT_PULS ? 0x33 : 0x13;
       t->history.pole = mt_initial_pole(t, t->history.x[j]);
@@ -270,25 +275,31 @@ static void mt_machine_init(MonoTrack *t, const int32_t *syn) {
 }
 
 /* An FX machine's audio routine: its SYN knobs as its core takes them. */
-static void mt_fx(MonoTrack *t, const int32_t *syn, int32_t pitch, int32_t x[2][MT_FRAMES]) {
+static void mt_fx(MonoTrack *t, const int32_t *syn, int32_t pitch, int32_t x[2][MT_FRAMES], int32_t *work, const MflMemory *memory) {
    const int32_t (*in)[MT_FRAMES] = (const int32_t (*)[MT_FRAMES])t->in;
    const int32_t six[7] = {syn[0], syn[1], syn[2], syn[3], syn[4], syn[5], syn[7]};   /* the 7th knob unused */
    mt_machine_init(t, syn);
    t->ringmod.wide = t->reverb.wide = t->dynamix.wide = t->chorus.wide = t->wide;
    t->phaser.wide = t->flanger.wide = t->wide;
    switch (t->machine) {
-   case MT_REVERB: mr_block(&t->reverb, six, in, x); break;
-   case MT_CHORUS: mh_block(&t->chorus, syn, in, x); break;
-   case MT_DYNAMIX: mx_block(&t->dynamix, syn, in, x); break;
+   case MT_REVERB: mr_block(&t->reverb, six, in, x, work); break;
+   case MT_CHORUS:
+      t->carry.yf1[14] = (int32_t)mc_lo(t->chorus.delay);
+      mh_block(&t->chorus, syn, in, x, work);
+      break;
+   case MT_DYNAMIX: mx_block(&t->dynamix, syn, in, x, work); break;
    case MT_PHASER:
-      mp_block(&t->phaser, six, in, x);
+      mp_block(&t->phaser, six, in, x, work);
       for (int c = 0; c < 2; ++c)
          memcpy(t->history.y + 0x1e + 8*c, t->carry.wet, sizeof t->carry.wet);
       break;
-   case MT_FLANGER: mfl_block(&t->flanger, six, in, x); break;
+   case MT_FLANGER:
+      t->carry.yf1[14] = (int32_t)mc_lo(t->flanger.delay);
+      mfl_block(&t->flanger, six, in, x, work, memory);
+      break;
    case MT_RINGMOD: {
       const int32_t ctl[MQ_CONTROLS] = {syn[0], syn[1], syn[3], syn[7]};
-      mq_block(&t->ringmod, ctl, pitch, in, (const int32_t (*)[MT_FRAMES])t->ext, x);
+      mq_block(&t->ringmod, ctl, pitch, in, (const int32_t (*)[MT_FRAMES])t->ext, x, work);
       break;
    }
    default: {   /* THRU (P:$14764c): the input x INP^2 x 4 */
@@ -330,7 +341,7 @@ static void mt_filter_env(MonoTrack *t, const int32_t *w) {
    if (w[W_FTRIG] == 1) { t->fstage = 0; t->fenv = 0; }
    if (t->fstage == 0) {
       const mc_acc b = mc_w(t->fenv) + mc_w(t->wide && w[W_FATK]<65536 ? 8388608 : mf_attack[(w[W_FATK] >> 16) & 127]);
-      if (b > mc_w(MC_ONE) + 0xffffff) t->fstage = 1;
+      if (b > mc_w(MC_ONE) + 0xffffff) t->fstage = t->fheld = 1;
       t->fenv = mc_sat(b);
       return;
    }
@@ -366,16 +377,17 @@ static void mt_positions(const int32_t *w, int32_t env, int32_t pitch, int32_t *
    mt_positions_scaled(w, env, pitch, NULL, hp, lp);
 }
 
-/* What an FX machine's block leaves in Y:$6d..$6f and Y:$ad..$af, for AMP's low
+/* What the machine leaves in Y:$6d..$6f and Y:$a4..$af, for SRR and AMP's low
  * words; NULL where it leaves them alone. */
-static void mt_fx_low(const MonoTrack *t, const int32_t **l, const int32_t **r) {
+static void mt_machine_low(const MonoTrack *t, const int32_t **l, const int32_t **r) {
    *l = *r = NULL;
    switch (t->machine) {
    case MT_REVERB: *l = t->reverb.y6d; break;
    case MT_CHORUS: *l = t->chorus.y6d; break;
    case MT_DYNAMIX: *l = t->dynamix.y6d; break;
-   case MT_RINGMOD: *l = t->ringmod.y6d; *r = t->ringmod.yad; break;
-   case MT_FLANGER: *r = t->flanger.yad; break;
+   case MT_RINGMOD: *l = t->ringmod.y6d; *r = t->ringmod.ya4; break;
+   case MT_FLANGER: *r = t->flanger.ya4; break;
+   case MT_SID: *l = t->sid.y6d; *r = t->sid.ya4; break;
    default: break;
    }
 }
@@ -384,9 +396,9 @@ static void mt_fx_low(const MonoTrack *t, const int32_t **l, const int32_t **r) 
  * low[c]: what Y:$6d.. / Y:$ad.. hold when AMP reads them as the low half of
  * the filter's 48-bit output, which moves AMP's product by up to an LSB. The
  * first three are the last block's delay pass and zeros, or what the machine
- * left there (l6d, lad). */
+ * left there (l6d, la4). */
 static void mt_filter(MonoTrack *t, const int32_t *w, int32_t hp_target, int32_t lp_target,
-                      int32_t io[2][MT_FRAMES], int32_t low[2][MT_FRAMES], const int32_t *l6d, const int32_t *lad) {
+                      int32_t io[2][MT_FRAMES], int32_t low[2][MT_FRAMES], const int32_t *l6d, const int32_t *la4, int32_t *work) {
    MonoCore *m = &t->filter;
    McBlock k;
    /* Keep the resonator running in bypass so the next move has current state. */
@@ -422,20 +434,45 @@ static void mt_filter(MonoTrack *t, const int32_t *w, int32_t hp_target, int32_t
    m->dc_t = tp;
 
    const int32_t *y = l6d ? l6d : t->delay.y62 + 11;     /* Y:$6d..$6f: the machine's, or the last block's delay pass (Y:$62..) */
-   /* A rate of 1/4 or more cannot fall far enough in one block for
-    * the delay write to reach X:$a1, even at the last interpolation. */
-   const int slow = !t->wide && t->delay.rate < md_w(1) / 4;
    int32_t u[12];
-   mc_channel(&m->ch[0], &k, io[0], u, slow ? t->delay.eq : NULL, 0);
+   /* A negative SRR carry can reach the EQ and clipper. The right
+    * EQ also survives into the following mono tracks on this DSP. */
+   const int32_t *r = la4 ? la4 : t->ya4;
+   int32_t *y91 = t->srr.phase_hi < 0 && !t->wide ? t->srr.y91 : NULL;
+   int32_t *right = y91 ? y91 + 0x20 : NULL;
+   if (y91) {
+      memcpy(y91 + (0xa4 - 0x91), r, sizeof t->ya4);
+      memcpy(y91 + (0xf1 - 0x91), t->carry.yf1, sizeof t->carry.yf1);
+      if (!t->none) {
+         const int m = t->machine;
+         if (m == MT_SID) y91[0xf0 - 0x91] = sid_coef[0];
+         if (m == MT_WAVE || m == MT_BBOX) y91[0xf0 - 0x91] = dp_coef[0];
+         if (m == MT_ENS) memcpy(y91 + (0xa4 - 0x91), t->sw.ya4, sizeof t->sw.ya4);
+         if (m >= MT_STAT && m <= MT_DYN)
+            memcpy(y91 + (0xd4 - 0x91), t->fm.yd4, (m == MT_PAR ? 29 : 12) * sizeof *y91);
+         if (m == MT_FLANGER) memcpy(y91 + (0xe4 - 0x91), t->flanger.ye4, sizeof t->flanger.ye4);
+         if (m == MT_PHASER) memcpy(y91 + (0xe4 - 0x91), t->phaser.ye4, sizeof t->phaser.ye4);
+      }
+      for (int i = 0; i < MT_FRAMES; ++i) {
+         t->srr.raw[2*i] = io[0][i];
+         t->srr.raw[2*i + 1] = io[1][i];
+      }
+      y91[0xb0 - 0x91] = k.clip_gain;
+      /* On a mono track the skipped right filter leaves its two
+       * interpolator samples in the resonator's low words. */
+      y91[0xd2 - 0x91] = m->ch[1].up[1];
+      y91[0xd3 - 0x91] = m->ch[1].up[2];
+   }
+   mc_channel(&m->ch[0], &k, io[0], u, work + 0x6c, y91, NULL);
    low[0][0] = y[0]; low[0][1] = y[1]; low[0][2] = y[2]; low[0][3] = comp;
    memcpy(&low[0][4], u, sizeof u);
    if (t->none || mt_stereo[t->machine]) {   /* the mono flag is an assign's too */
-      mc_channel(&m->ch[1], &k, io[1], u, t->delay.right, 1);
-      for (int k = 0; k < 3; ++k) low[1][k] = lad ? lad[k] : t->yad[k];
+      mc_channel(&m->ch[1], &k, io[1], u, work + 0xac, t->srr.y91 + 0x40, right);
+      for (int k = 0; k < 3; ++k) low[1][k] = r[k + 9];
       low[1][3] = k.clip_gain;
       memcpy(&low[1][4], u, sizeof u);
    } else {
-      mc_mono_right(&m->ch[1], &k, t->delay.right);
+      mc_mono_right(&m->ch[1], &k, work + 0xac, right);
       memcpy(io[1], io[0], sizeof io[0]);
       memcpy(low[1], low[0], sizeof low[0]);
       /* The kernel skips the right channel's stages (P:$5aa, $5e9, $6c3, $78f, $834) but still saves "its" state, from
@@ -455,7 +492,8 @@ static void mt_filter(MonoTrack *t, const int32_t *w, int32_t hp_target, int32_t
 
 /* w: the 52 block words. out: the track after LEVEL, the words the kernel
  * stores at Y:$0.. (each limited to 24 bits). */
-static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) {
+static void mt_block_work(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES], int32_t *work, const MflMemory *memory,
+                          const SrMemory *shared) {
    const int trig = w[W_NOTE] & 0x80, m = t->machine;
    const int32_t *syn = w + W_SYN;
    /* X:$1, the pitch's +-2 semitones: the 8th SYN knob (TUNE), or 64 when the
@@ -471,7 +509,7 @@ static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) 
    int32_t x[2][MT_FRAMES];
    if (!t->none && m == MT_PAR) t->carry.y40 = dp_sx(mc_lo(t->fm.op[1].phase));
    if (t->none) memset(x, 0, sizeof x);
-   else if (MT_FX(m)) mt_fx(t, syn, pitch, x);
+   else if (MT_FX(m)) mt_fx(t, syn, pitch, x, work, memory);
    else if (m == MT_VO6) {
       if (t->init) {
          mv_init(&t->vo6, syn);
@@ -480,64 +518,88 @@ static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) 
          t->vo6.wide = t->wide;
          t->init = 0;
       }
-      mv_block(&t->vo6, syn, ms_freq(pitch), t->amp.level, trig, x[0]);
+      mv_block(&t->vo6, syn, ms_freq(pitch), t->amp.level, trig, x[0], work);
    }
    else if (m == MT_GND) memset(x, 0, sizeof x);
    else if (m >= MT_SID) switch (m) {   /* the trig routine first (P:$ff), then the audio routine */
-   case MT_SID: if (trig) sid_trig(&t->sid, syn); sid_block(&t->sid, syn, ms_freq(pitch), t->neighbour, w[39], x[0]); break;
-   case MT_WAVE: if (trig) dw_trig(&t->wave, syn); dw_block(&t->wave, syn, ms_freq(pitch), t->neighbour, w[39], x[0]); break;
-   case MT_BBOX: if (trig) db_trig(&t->bbox, syn, w[W_PITCH]); db_block(&t->bbox, syn, w[W_PMOD], x[0]); break;   /* its own pitch: the note at the trig, and word 30 */
-   case MT_DDRW: if (t->init) { dd_init(&t->ddrw, syn); t->init = 0; } t->ddrw.user = t->waves; dd_block(&t->ddrw, syn, ms_freq(pitch), w[W_TICK], x[0]); break;
-   default: t->dens.user = t->waves; de_block(&t->dens, syn, ms_freq(pitch), t->delay.send_tail, x[0]); break;
+   case MT_SID: if (trig) sid_trig(&t->sid, syn); sid_block(&t->sid, syn, ms_freq(pitch), t->neighbour, w[W_PRCH], x[0], work); break;
+   case MT_WAVE: if (trig) dw_trig(&t->wave, syn); dw_block(&t->wave, syn, ms_freq(pitch), t->neighbour, w[W_PRCH], x[0], work); break;
+   case MT_BBOX: if (trig) db_trig(&t->bbox, syn, w[W_PITCH]); db_block(&t->bbox, syn, w[W_PMOD], x[0], work); break;   /* its own pitch: the note at the trig, and word 30 */
+   case MT_DDRW: if (t->init) { dd_init(&t->ddrw, syn); t->init = 0; } t->ddrw.user = t->waves; dd_block(&t->ddrw, syn, ms_freq(pitch), w[W_TICK], x[0], work); break;
+   default: t->dens.user = t->waves; de_block(&t->dens, syn, ms_freq(pitch), work + 0x45, x[0], work); break;
    }
-   else if (m >= MT_STAT) mf_block(&t->fm, syn, pitch, trig, x[0]);
+   else if (m >= MT_STAT) mf_block(&t->fm, syn, pitch, trig, x[0], work);
    else if (m >= MT_SAW) {
+      if (m == MT_PULS)
+         t->history.previous_pulse_index = t->sw.dc_index < 0 ? t->history.x[0x33] : t->sw.dc_index;
       t->sw.initial_pole = t->history.pole;
+      t->sw.pole_tap = t->history.pole_tap;
       ms_block(&t->sw, syn, pitch, trig, x[0]);
    }
-   else mg_block(&t->gnd, syn, pitch, x);
+   else mg_block(&t->gnd, syn, pitch, x, work);
    if (!mt_stereo[m] && m >= MT_SAW) memcpy(x[1], x[0], sizeof x[0]);
 
    /* The mono clipper sees whatever the synth wrote on top of the
     * previous delay pass. All offsets are from X:$ac. */
    if (!t->none) {
-      int32_t *r = t->delay.right;
+      int32_t *r = work + 0xac;
+      /* Y:$f1..$ff can survive a change of track. The delay later
+       * replaces $fc and SRR always supplies its own gain at $fe. */
+      int32_t *tail = t->carry.yf1;
       switch (m) {
       case MT_SAW: case MT_PULS: t->carry.y40 = dp_sx(mc_lo(t->sw.sub_inc[1])); break;
       case MT_REVERB: t->carry.y40 = t->reverb.y40; break;
       case MT_CHORUS: t->carry.y40 = t->chorus.y40; break;
       case MT_DYNAMIX: t->carry.y40 = t->dynamix.y40; break;
-      case MT_RINGMOD: t->carry.y40 = t->ringmod.y40; break;
+      case MT_RINGMOD:
+         t->carry.y40 = t->ringmod.y40;
+         memcpy(tail + 10, t->ringmod.yfb, sizeof t->ringmod.yfb);
+         tail[14] = t->ringmod.yff;
+         break;
       case MT_FLANGER: t->carry.y40 = t->flanger.y40; break;
-      case MT_SID: t->carry.y40 = t->sid.y40; break;
+      case MT_SID:
+         t->carry.y40 = t->sid.y40;
+         memcpy(tail, sid_coef + 1, 9 * sizeof *tail);
+         break;
+      case MT_PAR: memcpy(tail, t->fm.yd4 + 29, sizeof t->carry.yf1); break;
+      case MT_VO6: tail[14] = t->vo6.yff; break;
+      case MT_WAVE: case MT_BBOX: memcpy(tail, dp_coef + 1, 9 * sizeof *tail); break;
+      case MT_DDRW: memcpy(tail + 7, t->ddrw.yf8, sizeof t->ddrw.yf8); break;
+      case MT_DENS: memcpy(tail + 7, t->dens.yf8, sizeof t->dens.yf8); break;
       default: break;
       }
       if (m == MT_SAW || m == MT_ENS) {
          const size_t size = (m == MT_SAW ? 5 : 4) * sizeof *r;
          memcpy(r + (0xc0 - 0xac), t->sw.periods, size);
          memcpy(r + (0xc8 - 0xac), t->sw.previous, size);
-      } else if (m == MT_SID) memcpy(r, t->sid.phases, sizeof t->sid.phases);
-      else if (m == MT_DDRW) memcpy(r, t->ddrw.samples, sizeof t->ddrw.samples);
-      else if (m == MT_DENS) memcpy(r, t->dens.samples, sizeof t->dens.samples);
+         if (m == MT_SAW) work[0x40] = ms_hi(t->sw.sub_inc[1]);
+      } else if (m == MT_PULS) work[0x40] = ms_hi(t->sw.sub_inc[1]);
    }
 
-   /* Only very slow delay writes reach the start of the dry right
-    * buffer. DDRW and DENS write just the left channel. Their last
-    * half-band state precedes the previous track's dry samples. */
-   if (m == MT_DDRW || m == MT_DENS) {
-      t->delay.right[0xd7 - 0xac] = m == MT_DDRW ? t->ddrw.y[0x36] : t->dens.y[0x40];
-   } else memcpy(t->carry.dry, x[1], sizeof t->carry.dry);
-   if (!mt_stereo[m]) memcpy(t->delay.right + (0xd8 - 0xac), t->carry.dry, sizeof t->carry.dry);
+   /* The right dry buffer starts with the accumulator left by the
+    * machine, or by MULTI ENV on the first track in each kernel. */
+   if (t->delay.slot == 0) work[0xd7] = t->multi_pre;
+   else switch (m) {
+   case MT_SAW: case MT_PULS: work[0xd7] = t->sw.sub_second; break;
+   case MT_SID: case MT_WAVE: case MT_BBOX: work[0xd7] = work[0xf3]; break;
+   case MT_DDRW: work[0xd7] = t->ddrw.y[0x36]; break;
+   case MT_DENS: work[0xd7] = t->dens.y[0x40]; break;
+   default: work[0xd7] = x[1][15]; break;
+   }
+   if (m != MT_DDRW && m != MT_DENS) memcpy(t->carry.dry, x[1], sizeof t->carry.dry);
+   if (!mt_stereo[m]) memcpy(work + 0xd8, t->carry.dry, sizeof t->carry.dry);
+
+   if (shared) work[0xff] = shared->aux;
 
    /* filter envelope, key tracking, EQ, filter, DIST */
    mt_filter_env(t, w);
    int32_t hp, lp, low[2][MT_FRAMES];
-   const int32_t *l6d = NULL, *lad = NULL;
-   if (MT_FX(m) && !t->none) mt_fx_low(t, &l6d, &lad);
-   if (m == MT_SID && !t->none) l6d = t->sid.y6d;   /* SID's samples lie over Y:$6d.. */
+   const int32_t *l6d = NULL, *la4 = NULL;
+   if (!t->none) mt_machine_low(t, &l6d, &la4);
    if (t->wide) mt_positions_scaled(w, t->fenv, pitch, t->tracking, &hp, &lp);
    else mt_positions(w, t->fenv, pitch, &hp, &lp);
-   mt_filter(t, w, hp, lp, x, low, l6d, lad);
+   t->hp_target = hp; t->lp_target = lp; t->eqf = w[W_EQF];
+   mt_filter(t, w, hp, lp, x, low, l6d, la4, work);
 
    /* AMP */
    int32_t g[2][MT_FRAMES], y[2][MT_FRAMES];
@@ -547,7 +609,7 @@ static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) 
 
    /* SRR, then ENS's chorus (its hook, P:$97c) */
    if (t->wide) sr_extended(&t->srr, w[W_SRR], y);
-   else sr_srr(&t->srr, w[W_SRR], y);
+   else sr_process(&t->srr, work, w[W_SRR], y, shared);
    if ((m == MT_ENS || m == MT_DENS) && !t->none) {
       int32_t pan[2];
       if (t->wide) {
@@ -557,13 +619,14 @@ static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) 
       } else ms_pan(w[W_PAN], pan);
       /* ENS and DENS put the first chorus tap over the SRR positions
        * at X:$80. A slow delay write can still read part of that tap. */
-      ms_chorus(&t->sw, syn, pan, y, t->srr.mem + 0x80);
+      ms_chorus(&t->sw, syn, pan, y, work + 0x80);
    }
 
    /* delay */
    const int32_t dl[MD_CONTROLS] = {w[W_DTIM], w[W_DFB], w[W_DBAS], w[W_DWID], w[W_DSND]};
    int32_t wet[2][MT_FRAMES];
-   md_block(&t->delay, dl, (uint32_t)w[W_TICK], (const int32_t (*)[MT_FRAMES])y, wet, t->srr.mem + 0x80);
+   md_block(&t->delay, dl, (uint32_t)w[W_TICK], (const int32_t (*)[MT_FRAMES])y, wet, work);
+   t->carry.yf1[0xfc - 0xf1] = (int32_t)md_lo(t->delay.time);
    t->carry.vowel = wet[1][0];
    for (int j = 0; j < 7; ++j) t->carry.wet[j] = wet[!(j & 1)][8 + j/2];
 
@@ -592,5 +655,9 @@ static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) 
 }
 
 #include "mono_track_host.h"
+
+static void mt_block(MonoTrack *t, const int32_t *w, int32_t out[2][MT_FRAMES]) {
+   mt_block_work(t, w, out, t->srr.mem, NULL, NULL);
+}
 
 #endif

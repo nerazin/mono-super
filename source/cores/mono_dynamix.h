@@ -113,7 +113,7 @@ static mx_acc mx_log2(mx_acc a) {
 
 /* One 16-frame block. ctl: the block words of ATK REL THRS MIX RAT GAIN RMS INP. */
 static void mx_block(MonoDynamix *x, const int32_t ctl[MX_CONTROLS],
-                     const int32_t in[2][MX_FRAMES], int32_t out[2][MX_FRAMES]) {
+                     const int32_t in[2][MX_FRAMES], int32_t out[2][MX_FRAMES], int32_t *work) {
    int32_t dry[2][MX_FRAMES], peak[MX_FRAMES], target[MX_FRAMES], gain[MX_FRAMES];
    mx_acc level[MX_FRAMES];
 
@@ -155,6 +155,7 @@ static void mx_block(MonoDynamix *x, const int32_t ctl[MX_CONTROLS],
       gain[i] = mx_sat(g);
    }
    x->gain = mx_sat(g);
+   if (work) memcpy(work + 0x62, gain, sizeof gain);
 
    /* make-up gain (1 + 255 GAIN^2, up to +48 dB) and mix */
    const int32_t keep = mx_sat(mx_w(MX_ONE) - mx_w(ctl[MX_MIX]));

@@ -51,7 +51,7 @@ static void st_frame(MtHost *h, long f) {
       if (n == 0) { h->word[W_NOTE] = 0x81; h->word[W_FTRIG] = 1; h->word[W_PITCH] = (int32_t)((12 + st_rnd(97)) << 11) / 12; h->lfo_trig = 1; }
       else if (n == 1) h->word[W_NOTE] = 2;
    }
-   mt_host_frame(h, NULL);
+   mt_host_frame_elapsed(h, NULL, 24);   /* this reference stream holds each set of words for three blocks */
 }
 
 /* An FX track's input for block b: noise at a level that changes every 200
