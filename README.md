@@ -79,6 +79,9 @@ input effects and machine changes can sound different. The plug-in also reports 
   played over a held one trigs the AMP envelope, the filter envelope and the LFOs. A note played alone trigs all
   three. They act on notes from outside and on the sequencer's alike (a sequencer's note over a key held from
   outside is such a note).
+  In **POLY**, each voice keeps the PORTAMENTO mode and three LEGATO switches
+  of the track it occupies. The source supplies the sound, including AMP PORT
+  and LEVEL. Stealing a voice releases its old note before the new attack.
 - **TRIG POS** (per track: OFF, 1 to 6): the track's notes, from outside and from its sequencer, also play the
   track named, and on along the chain if that track has a TRIG POS too. A track that names itself names none.
 - **MULTI TRIG CH** (OFF, 1 to 16; 7 unless set, as the unit): notes on it play several tracks at once, by
@@ -113,6 +116,11 @@ input effects and machine changes can sound different. The plug-in also reports 
 - **SWING** (50% to 80%; the pattern's, as TRANSPOSE's settings are): the steps in a track's swing track run
   later by that much of the way to the next step: at 80%, 0.6 of a step. Fresh patterns start with swing on
   every second step through step 32. Pages 3 and 4 take their swing from pages 1 and 2 when you extend the pattern.
+  In Normal with ALL TRACKS, each hit schedules the next one. If you queue a
+  faster pattern before the last hit, the new first step's swing still uses the
+  old step duration. At 1× going to 2×, a first step swung to 75% can fall on
+  step 2. You hear step 2 twice if its own timer is already due. Queuing after
+  the last hit leaves the first timer as scheduled.
 - **Slide** (the unit's slide track): a parameter locked on a step of a track's slide track moves from there to
   the value it is next locked to, a step each MIDI clock, and arrives when that step does. What moves is the knob's
   target, which the sound follows as it follows a knob. Use **SLIDE SWING** under LANES to edit both tracks
@@ -129,8 +137,10 @@ input effects and machine changes can sound different. The plug-in also reports 
   - **n ARP LEN** sets the length of the rhythm and offset track, 1 to 16 steps in Normal and up to 64 in
     [Extended Ranges](#extended-ranges-experimental). Edit the rests and semitone offsets in **ARP**.
     They are stored with the pattern.
-  - A pattern change silences a cycle that is playing: the new pattern's arpeggiator is taken at the next note,
-    and the old one rests until then. So does the unit.
+  - At a queued change the outgoing arpeggiator gets its last clock.
+    OFF takes effect immediately. With KEY, SID or ADD the new cycle starts
+    on the first new note, including one on step 1. Receiving a dump for
+    another slot leaves the current cycle and the queue alone.
   - The sequencer's notes go into the arpeggiator as keys do. Its notes are transposed as any (TRANSPOSE).
   - Its clock is the host's while that plays, and runs on at the host's tempo while it is stopped, as the unit's
     does.
@@ -149,10 +159,17 @@ input effects and machine changes can sound different. The plug-in also reports 
   the track, any other value mutes it). A muted track's sequencer plays no step and sets no lock, and MULTI TRIG
   passes it by. Muting ends the notes its sequencer holds; if it holds none, the AMP envelope is released, a key
   held from outside too. Notes on the track's own channel still play it. TRIG POS does not pass the sequencer's
-  notes on to a muted track.
-- **POLY**: the track shown plays with six voices, which take the six tracks' places on the two DSPs (the first
-  note the sixth). The other tracks and their sequencers stand still, and notes on their channels play nothing.
-  Changing the selected track in POLY or switching POLY on or off releases every held note.
+  notes on to a muted track. The playhead keeps moving, existing locks stay
+  active and slides already in motion continue. Unmuting waits for the next hit.
+- **POLY** gives the selected track six voices, starting with voice 6. Turning
+  it on releases the previous notes. With ALL TRACKS, all six playheads
+  keep time while only the selected sequencer plays new steps and locks.
+  - Changing the selected track keeps held pitches on the voices that played
+    them. A voice takes its new sound on its next note. The transpose stays
+    until a transpose edit, pattern change or mode switch.
+  - Turning POLY off ends sequencer notes. Held input notes continue on their
+    physical tracks until you release them. The original MIDI channel can
+    still release a key after a change of source.
 - **AUTO TRACK CH** (OFF, 1 to 16): the unit's auto track channel. Notes on it play the track shown (the bright cell
   of the band); a note's release goes to the track that got the note. It is 1 unless set, where the unit has 9, because
   a host sends channel 1 unless told otherwise. With it at 1, track 1 is played by channel only while it is the one
@@ -359,6 +376,17 @@ byte for byte. A pattern dumped from the unit becomes the six tracks' pattern of
 import, including the chord lists, arpeggiator settings and scale keys on the synth and MIDI tracks.
 Exports and replies to pattern requests always use version 6 (OS 1.3x).
 
+**In Bitwig, use the file commands in KIT.** In Bitwig Studio 6.2 Beta 3,
+notes and CCs reached the instrument from a CLAP note effect on the same
+track. None of the 15 SysEx messages reached it. See [Accuracy](#accuracy)
+for the routing tested.
+
+**Imported chords** can have more notes than the editor lets you enter.
+Super keeps the original chord list and masks through unrelated edits,
+including entries the unit skips. Changing the chord notes rebuilds the
+list in step and track order. A hardware dump holds up to 192 extra notes
+across the six tracks. Save the project to keep edits beyond that limit.
+
 - **In the editor**, KIT's menu (and the size sign's, top left):
   - **Import SysEx…** reads a `.syx` file. Every kit dump in it goes to its place in the memory, every pattern
     dump into the six tracks' pattern of its number, every DigiPRO waveform's dump into its place of the 64 (since
@@ -532,6 +560,12 @@ you switch ranges. Changing the entry or erasing the lock discards its old numbe
 If a pattern needs the exact numbers, the project adds an optional record inside
 its pattern data. Use 0.32.0 or later to recall those slides exactly.
 
+**Long chords from SysEx.** The panel still lets you add five notes to the
+step's own pitch. Super can play and copy up to 127 extra notes from a dump.
+It recovers them from the original image when the first five still match.
+Copies and edits that need more data add an optional record. Use 0.32.1
+or later to recall them. The state version and automation IDs are unchanged.
+
 Kit and pattern SysEx carry the hardware knob numbers and the first 16
 arpeggiator steps. They omit the other mode, the switch and tracking percentages. A ½× or ¼×
 pattern exports as 1×. Save a Super project or preset to recall the complete
@@ -684,8 +718,9 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - **No arpeggiator for the MIDI tracks** (there are none yet). In POLY the arpeggiators work since 0.14.4.
 - **An arpeggiator's first note on track 1 or 4 opens MULTI ENV**, as on the unit: the OS writes its "first note"
   mark where the DSP of tracks 1-3 or 4-6 reads MULTI ENV's command.
-- **With more than 32 keys in an arpeggiator** the unit writes into the next track's list; here the 33rd is not
-  taken.
+- **Long chords.** The step sends up to 128 notes including its root. On a
+  held chord the arpeggiator inserts the first 31 and counts the remaining
+  keys, as measured on the OS. Super bounds later insertions to that track.
 - **Swing follows the host's clock to the sample**, as the unit's own clock does; the unit on an external MIDI
   clock rounds it to clocks.
 - **The song's transposes** (a song row's, which the unit adds) are not built: there are no songs yet.
@@ -698,8 +733,13 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - **With a LEGATO trig off, two keys pressed in the same 32 samples can lose the first one's trig.** The unit
   writes a trig it does not give as "none", which takes back one still waiting for the next frame; so does the
   plug-in. A host that sends a chord's notes at one instant meets this more often than hands on a keyboard do.
-- **POLY's switch empties every track's list of held keys.** The unit clears only their counts, which leaves a
-  key held through the switch dead for one press.
+- **Releasing keys in POLY.** The OS can ignore a key on the first press
+  after entering POLY or miss a release on the old channel after a source
+  change. Super clears stale keys on entry and accepts those releases. It
+  also ends a previous source's sequencer notes on stop, mute or POLY off.
+  A repeated pitch carried out of POLY keeps its original transpose through
+  release. In ordinary mono playback, pressing the same key twice across a
+  pending transpose can still leave it sounding, as on the unit.
 - **From 0.4.0 a key let go no longer retrigs the key under it** (it did, as in Mono Track, up to 0.3.0). A
   project saved before sounds different where it relied on that.
 - **MULTI TRIG's SEQ START and SEQ TRNSP, and MULTI MAP, are not built.** On the unit their notes start, restart
@@ -707,8 +747,8 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   host's transport and have no transport of their own to start. The DSP's part of them is in: the second pitch
   glide, to the transpose those modes send, at MULTI ENV's PORT speed. Nothing sends that transpose yet.
 - Not built yet: songs, the MIDI sequencer, and SysEx for songs and the global settings.
-- **The user's DigiPRO waveforms** have no DIGIPRO MGR (see above), and no real user waveform or C6 file was at hand
-  to try.
+- **User DigiPRO waveforms** can be imported, exported or erased as a group.
+  Super has no DIGIPRO MGR for renaming or moving individual waves.
 - **Timing varies slightly on the unit.** Hardware interrupts can delay a pitch
   update or split a chain of notes across control updates. RINGMOD can start EXT
   one sample earlier on tracks 2 and 3. Super uses fixed timing for repeatable
@@ -719,6 +759,42 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.32.1
+
+The reference was the main processor and DSP code of OS 1.32B running in
+emulators. The file tests also used existing factory and user banks and
+backups. No physical Monomachine was connected.
+
+| Check | Result |
+|---|---|
+| 60 distinct local SysEx files, including one previous Super export | All 2,353 kits, 2,347 patterns and 1,922 user waves matched the OS receiver and sender. Both rejected the same two damaged pattern messages. The 528 version 5 patterns were compared after the OS upgrade to version 6. |
+| C6 and user waveforms | The converter from Elektron C6 1.51 produced 40 more dumps from generated mono and stereo WAV inputs. All 1,962 names and wave images survived file and CLAP import, save, reload and export. Both DDRW selectors and DENS played every slot tested. All 25,952,256 output words matched the two DSPs. |
+| Pattern changes with running arpeggiators | 1,491 runs matched 143,800 MIDI clocks, 4,998 pattern changes, 603,275 arpeggiator calls and 181,712 voice events. A separate 386 CLAP reloads covered chords up to 128 notes. |
+| POLY and KIT TRIG | 12,752 note and mode events and 147,456 track frames of PORT and LEVEL matched. With 140 POLY entries, 700 source changes and 140 exits, both MULTI ENV trajectories and all 4,608,000 DSP output words matched. |
+| Linked playback, swing and mute | Over 128,677 clocks on an exact timer grid, all 162,274 timer hits, 264,530 lock writes and 201,343 messages matched in their respective streams. This included 40,688 muted step visits and 30,079 slide checks during mute. |
+| Host event timing | 144 CLAP renders at 44.1, 48 and 96 kHz covered all 16 Normal speed pairs. All 6,912 step hits, 13,722 lock writes and 12,960 messages fell within one sample of the expected host grid, including the two-sample lead. |
+| Standard six-track comparison, including POLY | All 25,344,000 output words matched. |
+
+**Bitwig Studio 6.2 Beta 3 on macOS.** A temporary CLAP note effect sent
+five cycles of a note, release, CC, pattern load, kit dump and kit request
+on one track. A silent test build using Super's processing code received
+all five notes, releases and CCs. Bitwig accepted all 15 SysEx events from
+the sender and delivered none to the receiver. Direct CLAP delivery loaded
+the pattern and kit and returned the requested kit. This tests that device
+chain only. The external MIDI input path remains unverified.
+
+**What changed in old files.** Super 0.32.0 rewrote 74 patterns in the file
+test. Of these, 73 had chord data such as unused entries, unmatched mask
+bits and extra notes. One had unused lock-count data with no occupied slots.
+The new comparison includes single and bulk file export, direct CLAP SysEx
+and project recall.
+
+**Empty lock rows.** A SysEx file can reserve a slot with all 64 values
+empty. The OS treats that page as occupied when a slide crosses into the
+pattern. None of the 4,331 occupied rows in the files tested were empty.
+With these rows added in generated patterns, all 58,907 slide checks
+matched, including 14,712 during mute.
 
 ### 0.32.0
 
@@ -848,32 +924,27 @@ The continuous tests kept the track histories between pairs.
 
 ### Verification limits
 
-- **Bitwig.** The 0.32.0 bundle was tested with CLAP harnesses and offscreen
-  AppKit. A live Bitwig session remains to be checked.
-- **A dump from a real unit.** The dumps the kit and pattern code was checked with were made by the unit's own
-  senders running in the emulator, from memory written at random; no file from a Monomachine was at hand.
+- **Hardware and files.** The original device and transfer history of each
+  archived file are unknown. No live hardware transfer or analog measurement
+  was made. The C6 test ran its conversion code in isolation with generated
+  inputs. It did not use C6's user interface or a MIDI cable.
+- **Bitwig.** The in-host check used a pair of diagnostic plug-ins. The
+  release bundle was tested through CLAP and offscreen AppKit. File dialog
+  tests use temporary files and stand-ins for the macOS panels.
 - **What a pattern's bytes mean** rests on the checks made when each part was built (the lock and step routines,
   the clock routine, the note handler with TRANSPOSE and the arpeggiators): the pattern check writes the OS's
   memory the way those wrote it. That a pattern's kit is loaded when it begins is read from the OS (its pattern
   select and clock routine), and tested in the plug-in only.
-- **Whether Bitwig passes SysEx to the plug-in.** The editor can also read and write files.
-  The tests use temporary files and stand-ins for the macOS open and save panels.
-- It has not been compared with a real Monomachine.
-- **POLY across the two DSPs** was run with the six voices on the tracks from the start. Turning POLY on or off
-  while it sounds is a machine change on five tracks (above).
+- **Clock and POLY.** The arpeggiator and six-track replays compare CPU
+  events. The DSP replays use Super's control words and input positions.
+  Separate tests cover the release safeguards described above. The OS tests
+  use the unit's internal clock and linked patterns in Normal. The host
+  provides Super's clock. At six tempos all 30,240 step numbers matched,
+  with up to 0.19533 ms between the emulated timer and ideal host time.
+  External MIDI sync, song mutes and arbitrary transport jumps are outside
+  these comparisons.
 - **Which channels move the stick** is read from the OS (the bend's and the controllers' handlers), not run; AUTO
   TRACK's channel moving the track shown is the plug-in's, as for notes.
-- **A pattern change with the arpeggiators on.** The settings are taken as the unit's pattern select has them
-  taken (at the next note into the list, the cycle silent meanwhile); run against the OS with one pattern only.
-- **The arpeggiators' clock against the sequencer's steps** within a MIDI clock is as the unit's clock routine
-  orders them (steps first); not run against it.
-- **KIT > TRIG in POLY.** As the OS is written, a voice takes PORTAMENTO and the LEGATO trigs of the track whose
-  place it plays on, not the poly track's. Built so; whether the unit copies the settings at POLY's switch was not
-  traced.
-- **One pattern for all six** is tested in the plug-in only (the parameters, a track's own moved, the lengths,
-  older states); the clock routine itself was checked on one track.
-- **A muted track's sequencer.** That its steps and locks are skipped is read from the OS (two early returns)
-  and tested in the plug-in, not run against the OS. The song's own mutes are not built.
 - What Mono Track's README lists as not verified for a single track holds here too.
 
 0.14.2 fixes a fault found with Mono Extra under the sanitizers: in POLY an arpeggiator's note above the last key
@@ -1022,6 +1093,13 @@ all 21 machines with SYN controls. GND GND has none. The audio comparison
 with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
+
+0.32.1 keeps imported chord lists, corrects the ARP clock at a pattern
+change and keeps all six linked playheads together through POLY. It also
+preserves held voices on source changes and POLY off. Kits with different
+LEGATO and PORTAMENTO modes on each track, muted steps and swung changes
+of speed can sound different. See [Accuracy](#accuracy) for the file and
+Bitwig checks and the remaining limits.
 
 0.32.0 follows the timing measured with both DSPs and the main processor running
 together. It changes LFO slides and INTL, pitch transfer, audio inputs, RINGMOD EXT

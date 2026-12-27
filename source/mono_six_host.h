@@ -110,6 +110,7 @@ typedef struct {
    int8_t tr_pat, tr_track[M6_TRACKS], tr_scale[M6_TRACKS], tr_key[M6_TRACKS];
    int tr_song, tr_song_track[M6_TRACKS];   /* 0x2bdf06, 0x2bdf0a */
    int tr[M6_TRACKS], scale[M6_TRACKS];     /* 0x2c0d12, 0x2c0d2a: what moves a track's notes; scale -1 none, -2 FIX, else 12 or 21 less the key */
+   uint8_t carried[M6_TRACKS];             /* pitch + 1 of a key held through POLY off */
    int tr_wait[M6_TRACKS];                  /* 0x2c0d72: a change waits for the track's last key to go */
    /* the arpeggiators */
    int pattern;                             /* the pattern playing (0x2bda2e), 0..127 */
@@ -217,6 +218,7 @@ static int m6_voice_on(MonoSixHost *c, int t, int note) {
 static int m6_voice_off(MonoSixHost *c, int t, int note, int *back) {
    if (!c->in[t][note]) return 0;
    c->in[t][note] = 0;
+   if (c->carried[t] == note + 1 && !c->held[t][note]) c->carried[t] = 0;
    const int n = c->count[t];
    int8_t *bottom = &c->low[t], *prev = c->low + M6_TRACKS + 128 * t, *next = c->high + 1 + 128 * t;
    if (n == 1) {
@@ -325,8 +327,8 @@ static int m6_arp_settings(MonoSixHost *c, int t, const M6ArpSet *v, M6Msg *out,
 /* A note into the list: a key's (0x232bda) or the sequencer's (0x232d68, seq), which differ in whether a note sorted in
  * at the list's place moves the place on. But in ADD the list is first cut to the keys down: in KEY that changes
  * nothing, in SID a key after all were let go begins a new list. The first note sounds at the next clock.
- * shortcut: the OS has room for 32 notes a track and with more keys down than that writes into the next track's list;
- * here the 33rd on is not taken. */
+ * On a long chord the OS stops inserting at 31 entries but still counts
+ * the other keys. Bound a new insertion after a partial release to this list. */
 static int m6_arp_on(MonoSixHost *c, int t, int note, int seq, M6Msg *out, int n) {
    M6Arp *a = &c->arp[t];
    const M6ArpSet *now = &c->arp_set[c->pattern][t];
@@ -501,13 +503,26 @@ static int m6_track(MonoSixHost *c, int t, int key, int vel, int src, M6Msg *out
       (0x2449ba, 0x2448e2), if it is the poly track's: a key on its channel, its sequencer's note, its arpeggiator's. A note
       on another track's channel goes nowhere; one sent on by AUTO TRACK or MULTI TRIG (source 8) is the allocator's whatever
       its track. */
-   if (c->poly) return src == M6_SRC_AUTO || t == c->poly_track ? m6_put(c, out, n, vel != 0, c->poly_track, key, vel, src, key) : n;
+   if (c->poly) {
+      /* A sustained step stays on its voice through an EDIT TRACK change.
+       * Let a stop, mute or POLY off release the former source's step too. */
+      if (src == M6_SRC_AUTO || t == c->poly_track || (!vel && src == M6_SRC_SEQ))
+         return m6_put(c, out, n, vel != 0, c->poly_track, key, vel, src, key);
+      return n;
+   }
    if (vel && outside) n = m6_seq_off(c, t, out, n);
    const int note = m6_moved(c, t, key);   /* TRIG POS passed the note on as it came; from here on it is the track's */
    if (note < 0) return n;
    int *held = &c->held[t][note];
    if (vel) {
-      if (++*held != 1) n = m6_put(c, out, n, 0, t, note, 0, src, key);   /* still held: let go first */
+      if (++*held != 1) {
+         /* A retrigger over a key kept through POLY off is not its final
+          * release. Applying a waiting transpose here loses both note-offs. */
+         const int wait = c->carried[t] == note + 1 && c->tr_wait[t];
+         if (wait) c->tr_wait[t] = 0;
+         n = m6_put(c, out, n, 0, t, note, 0, src, key);
+         if (wait) c->tr_wait[t] = 1;
+      }
       if (outside) ++c->keys[t];
       return m6_put(c, out, n, 1, t, note, vel, src, key);
    }

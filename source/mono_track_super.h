@@ -82,7 +82,7 @@ typedef struct {
 /* What SUPER COPY copies of a track: its steps in a pattern with what the pattern keeps for it, and its machine. */
 typedef struct {
    uint64_t mask[UI_MASKS], swing, slide;
-   uint8_t pitch[MT_STEPS], chord[MT_STEPS][UI_CHORD];
+   uint8_t pitch[MT_STEPS], chord[MT_STEPS][UI_CHORD_MAX];
    int8_t lock[MT_STEPS][MT_LOCKS];
    MtListStep list[MT_STEPS];
    int8_t transpose[3], arp[SU_ARP_PER], rhythm[64];   /* TRACK transpose, SCALE, KEY; the arpeggiator and its rhythm track */
@@ -154,10 +154,13 @@ typedef struct {
    _Atomic uint64_t slide[UI_PATTERNS][SU_TRACKS];   /* and its slide mask */
    _Atomic int8_t rhythm[UI_PATTERNS][SU_TRACKS][64];   /* and its arpeggiator's rhythm and offset track: -1 a rest, else the offset + 64 */
    double arp_clock;                  /* the MIDI clock the arpeggiators last ran (playing), or the part of one gone by (stopped) */
+   unsigned after_arp;                /* timers due twice on a clock wait for its arpeggiators */
+   bool arp_playing, arp_wrap;        /* a queued pattern waits until the outgoing arpeggiators have run */
    int scene_at;                      /* the pattern whose settings the parameters show, -1 none yet */
    double scene_seen[SU_SCENE];       /* and the parameters as last taken */
    bool poly;                         /* the six tracks are the voices of track poly_track */
    int poly_track;
+   uint8_t poly_channel[128];         /* input channel + 1 of each external POLY key, through layout changes */
    int32_t adc[2 * M6_INPUT];       /* interleaved stereo, starting at track 1 */
    double out[3][2][MT_FRAMES];
    Resampler up, down[3];
@@ -190,6 +193,12 @@ typedef struct {
    uint8_t *wave[64], *wave_mem[64];
    char wave_name[64][4];
 } Super;
+
+/* Only the controls and allocator change owners. Keep the CPU and DSP state,
+ * including the delay, on the same six physical tracks throughout playback. */
+static Voice *allocated_voice(Plugin *s, int v) {
+   return s->super && s->poly ? &((Super *)s->super)->track[v]->voice[0] : &s->voice[v];
+}
 
 #ifdef MT_CHECK   /* the lab's firmware comparison sees every block of the six */
 void (*mt_super_hook)(const int32_t words[SU_TRACKS][MT_WORDS], const int32_t *adc, const int32_t bus[3][MK_BUS]);
@@ -274,7 +283,6 @@ static bool su_select_machine(Plugin *s, int m) {
    s->machine = m;
    s->plugin.desc = &descriptors[m];
    atomic_store_explicit(&s->start_note, start_of(m, 7), memory_order_relaxed);
-   for (int i = 0; i < MT_VOICES; ++i) s->voice[i].assign = true;
    return true;
 }
 static bool assign_machine(Plugin *s, int slot, int m, MachineInit init) {
@@ -505,6 +513,25 @@ static void su_list_slots(const uint8_t *b, const uint8_t *row[SU_LIST_ROWS]) {
          slot += has;
       }
 }
+/* A SysEx writer can reserve a slot filled entirely with FF. The OS
+ * still takes the occupied-page branch for a slide crossing into this
+ * pattern. Remember only these reservations, never a normal erased lock.
+ * The original image owns them, so they need no new saved state. */
+static void su_empty_slots(Super *u, int k, const uint8_t *b) {
+   int slot = 0;
+   for (int t = 0; t < SU_TRACKS; ++t) {
+      uint64_t empty = 0;
+      for (int id = 0; b && id < 64 && slot < XP_LOCK_SLOTS; ++id) {
+         if (!(b[XP_SLOTS + 8*t + id/8] >> (id%8) & 1)) continue;
+         const uint8_t *row = b + XP_LOCKS + UI_STEPS*slot++;
+         if (id >= UI_LOCKS) continue;
+         int st = 0;
+         while (st < UI_STEPS && row[st] == 0xff) ++st;
+         if (st == UI_STEPS) empty |= UINT64_C(1) << id;
+      }
+      atomic_store_explicit(&u->track[t]->ui.pat[k].empty_slots, empty, memory_order_relaxed);
+   }
+}
 static uint8_t su_position(const uint8_t *row, int step) {
    return row && row[step] <= 127 ? row[step] : 0;
 }
@@ -517,7 +544,45 @@ static void su_list_bytes(Super *u, int k) {
          atomic_store_explicit(row+st, su_position(slot[j], st), memory_order_relaxed);
    }
 }
+/* The unit stops looking for a chord as soon as the list passes its
+ * (step, track). Older dumps can also have entries without a mask bit,
+ * bits without notes, and more notes than the panel lets you enter. */
+static int su_image_chord(const uint8_t *b, int t, int step, uint8_t *notes) {
+   if (!b || !(mx_mask(b + XP_CHORD + 8*t) >> step & 1)) return 0;
+   int n = 0;
+   for (int i = 0; i < b[XP_CHORDS] && i < XP_CHORD_MAX; ++i) {
+      const int e = b[XP_CHORD_LIST + 2*i] << 8 | b[XP_CHORD_LIST + 2*i+1];
+      const int st = e & 63, track = e >> 6 & 7;
+      if (st > step || (st == step && track > t)) break;
+      if (st == step && track == t && n < UI_CHORD_MAX) notes[n++] = (uint8_t)(e >> 9);
+   }
+   return n;
+}
+/* Leave the complete original chord encoding alone for unrelated edits.
+ * After a chord edit, write the playable notes in the OS's search order. */
+static void su_give_chords(const Super *u, int k, uint8_t *b) {
+   uint8_t list[2*XP_CHORD_MAX], notes[UI_CHORD_MAX], old[UI_CHORD_MAX];
+   uint64_t mask[SU_TRACKS] = {0};
+   bool changed = false;
+   int count = 0;
+   for (int st = 0; st < UI_STEPS; ++st)
+      for (int t = 0; t < SU_TRACKS; ++t) {
+         const int n = mt_ui_chord(&u->track[t]->ui.pat[k], st, notes);
+         if (!changed) changed = n != su_image_chord(b, t, st, old) || memcmp(notes, old, (size_t)n);
+         for (int i = 0; i < n && count < XP_CHORD_MAX; ++i) {
+            mask[t] |= 1ull << st;
+            const int e = st | t << 6 | notes[i] << 9;
+            list[2*count] = (uint8_t)(e >> 8);
+            list[2*count++ + 1] = (uint8_t)e;
+         }
+      }
+   if (!changed) return;
+   for (int t = 0; t < SU_TRACKS; ++t) mx_put_mask(b + XP_CHORD + 8*t, mask[t]);
+   b[XP_CHORDS] = (uint8_t)count;
+   memcpy(b + XP_CHORD_LIST, list, (size_t)count * 2);
+}
 static void su_pat_take(Super *u, int k, const uint8_t *b) {
+   su_empty_slots(u, k, b);
    const int length = b[XP_LENGTH] < 2 ? 2 : b[XP_LENGTH] > UI_STEPS ? UI_STEPS : b[XP_LENGTH];
    int slot = 0;
    for (int t = 0; t < SU_TRACKS; ++t) {
@@ -527,7 +592,9 @@ static void su_pat_take(Super *u, int k, const uint8_t *b) {
       atomic_store_explicit(&q->speed, (int8_t)(b[XP_SPEED] & 3), memory_order_relaxed);
       for (int i = 0; i < UI_STEPS; ++i) {
          atomic_store_explicit(&q->pitch[i], b[XP_PITCH + 64 * t + i] < 128 ? b[XP_PITCH + 64 * t + i] : UI_NO_PITCH, memory_order_relaxed);
-         for (int c = 0; c < UI_CHORD; ++c) atomic_store_explicit(&q->chord[i][c], UI_NO_PITCH, memory_order_relaxed);
+         uint8_t notes[UI_CHORD_MAX];
+         const int n = su_image_chord(b, t, i, notes);
+         mt_ui_set_chord(q, i, notes, n);
       }
       for (int id = 0; id < 64; ++id) {   /* eight pages: the eighth is the MIDI track's, and still takes its slots */
          const bool has = b[XP_SLOTS + 8 * t + id / 8] >> id % 8 & 1;
@@ -552,21 +619,16 @@ static void su_pat_take(Super *u, int k, const uint8_t *b) {
       atomic_store_explicit(&u->controls[su_slot(u)].scene[k][1 + t], (int8_t)(tr < -64 ? -64 : tr > 63 ? 63 : tr), memory_order_relaxed);
       atomic_store_explicit(&u->controls[su_slot(u)].scene[k][1 + SU_TRACKS + t], (int8_t)(b[XP_TR_SCALE + t] & 3), memory_order_relaxed);
       atomic_store_explicit(&u->controls[su_slot(u)].scene[k][1 + 2 * SU_TRACKS + t], (int8_t)(b[XP_TR_KEY + t] > 11 ? 11 : b[XP_TR_KEY + t]), memory_order_relaxed);
-      atomic_store_explicit(&u->track[t]->pattern_loaded, true, memory_order_relaxed);   /* the locks sounding are stale */
-   }
-   for (int i = 0, n = b[XP_CHORDS] > XP_CHORD_MAX ? XP_CHORD_MAX : b[XP_CHORDS]; i < n; ++i) {
-      const int e = b[XP_CHORD_LIST + 2 * i] << 8 | b[XP_CHORD_LIST + 2 * i + 1], step = e & 63, t = e >> 6 & 7;
-      if (t >= SU_TRACKS || !(mx_mask(b + XP_CHORD + 8 * t) >> step & 1)) continue;   /* the step routine reads a chord only on a chord step */
-      MtPattern *q = &u->track[t]->ui.pat[k];
-      for (int c = 0; c < UI_CHORD; ++c)
-         if (atomic_load_explicit(&q->chord[step][c], memory_order_relaxed) == UI_NO_PITCH) { atomic_store_explicit(&q->chord[step][c], (uint8_t)(e >> 9), memory_order_relaxed); break; }
+      if (k == atomic_load_explicit(&u->track[t]->ui.cur, memory_order_relaxed))
+         atomic_store_explicit(&u->track[t]->pattern_loaded, true, memory_order_relaxed);   /* the locks sounding are stale */
    }
    const int tr = (int8_t)b[XP_TR], amount = b[XP_AMOUNT + 3];
    atomic_store_explicit(&u->controls[su_slot(u)].scene[k][0], (int8_t)(tr < -64 ? -64 : tr > 63 ? 63 : tr), memory_order_relaxed);
    atomic_store_explicit(&u->controls[su_slot(u)].scene[k][SU_SCENE_V10 - 1], (int8_t)(b[XP_AMOUNT] || b[XP_AMOUNT + 1] || b[XP_AMOUNT + 2] || amount > 30 ? 30 : amount), memory_order_relaxed);
    atomic_store_explicit(&u->pat_kit[k], b[XP_KIT] < SU_KITS ? b[XP_KIT] : SU_NO_KIT, memory_order_relaxed);
    atomic_store(&u->scale_fresh, true);   /* the tracks' lengths are the ones to keep; the parameters show the pattern's settings */
-   atomic_store(&u->scene_fresh, true);
+   /* Receiving a different slot leaves the running arpeggiators and any queued change alone. */
+   if (k == atomic_load_explicit(&u->track[0]->ui.cur, memory_order_relaxed)) atomic_store(&u->scene_fresh, true);
 }
 /* Every hardware pattern names a kit. Use the playing kit for an unlinked pattern, including in a bulk file. */
 static int su_pat_kit(const Super *u, int k) {
@@ -580,7 +642,7 @@ static int su_pat_kit(const Super *u, int k) {
 static void su_pat_give(const Super *u, int k, uint8_t *b) {
    static uint8_t was[XP_LOCK_SLOTS * 64];   /* main thread only */
    static int8_t at[SU_TRACKS * 64];        /* each parameter's old slot, -1 none */
-   int slot = 0, chords = 0;
+   int slot = 0;
    memcpy(was, b + XP_LOCKS, sizeof was);
    for (int i = 0; i < SU_TRACKS * 64; ++i) {
       const bool has = b[XP_SLOTS + i / 8] >> i % 8 & 1;
@@ -588,22 +650,21 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
       slot += has;
    }
    memset(b + XP_SLOTS, 0, SU_TRACKS * 8);
-   memset(b + XP_LOCKS, 0xff, sizeof was);
+   const bool had_slots = slot != 0;
+   if (had_slots) memset(b + XP_LOCKS, 0xff, sizeof was);
    slot = 0;
    for (int t = 0; t < SU_TRACKS; ++t) {
       const MtPattern *q = &u->track[t]->ui.pat[k];
-      uint64_t chord = 0;
       for (int m = 0; m < UI_MASKS; ++m) mx_put_mask(b + su_mask_at[m] + 8 * t, atomic_load_explicit(&q->mask[m], memory_order_relaxed));
       for (int i = 0; i < UI_STEPS; ++i) {
          b[XP_PITCH + 64 * t + i] = atomic_load_explicit(&q->pitch[i], memory_order_relaxed);
-         if (atomic_load_explicit(&q->chord[i][0], memory_order_relaxed) != UI_NO_PITCH) chord |= 1ull << i;
       }
-      mx_put_mask(b + XP_CHORD + 8 * t, chord);
       mx_put_mask(b + XP_SWING + 8 * t, atomic_load_explicit(&u->swing[k][t], memory_order_relaxed));
       mx_put_mask(b + XP_SLIDE + 8 * t, atomic_load_explicit(&u->slide[k][t], memory_order_relaxed));
+      const uint64_t empty = atomic_load_explicit(&q->empty_slots, memory_order_relaxed);
       for (int id = 0; id < 64; ++id) {
          const int old = at[64 * t + id];
-         bool has = id >= UI_LOCKS && old >= 0;   /* the MIDI page's: as it was */
+         bool has = old >= 0 && (id >= UI_LOCKS || (empty >> id & 1));
          for (int i = 0; i < UI_STEPS && id < UI_LOCKS; ++i) has |= atomic_load_explicit(&q->lock[i][id], memory_order_relaxed) >= 0;
          if (!has || slot >= XP_LOCK_SLOTS) continue;
          b[XP_SLOTS + 8 * t + id / 8] |= (uint8_t)(1 << id % 8);
@@ -628,23 +689,19 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
       b[XP_TR_SCALE + t] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][1 + SU_TRACKS + t], memory_order_relaxed);
       b[XP_TR_KEY + t] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][1 + 2 * SU_TRACKS + t], memory_order_relaxed);
    }
-   for (int i = 0; i < UI_STEPS; ++i)   /* the chords' notes, by step */
-      for (int t = 0; t < SU_TRACKS; ++t)
-         for (int c = 0; c < UI_CHORD && chords < XP_CHORD_MAX; ++c) {
-            const int note = atomic_load_explicit(&u->track[t]->ui.pat[k].chord[i][c], memory_order_relaxed);
-            if (note == UI_NO_PITCH) break;
-            const int e = i | t << 6 | note << 9;
-            b[XP_CHORD_LIST + 2 * chords] = (uint8_t)(e >> 8);
-            b[XP_CHORD_LIST + 2 * chords++ + 1] = (uint8_t)e;
-         }
-   b[XP_CHORDS] = (uint8_t)chords;
+   su_give_chords(u, k, b);
    b[XP_LENGTH] = (uint8_t)pat_length(&u->track[0]->ui.pat[k]);
    b[XP_SPEED] = (uint8_t)pat_speed(&u->track[0]->ui.pat[k]);
    if (b[XP_SPEED] > 3) b[XP_SPEED] = 0;
    b[XP_TR] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][0], memory_order_relaxed);
    memset(b + XP_AMOUNT, 0, 3);
    b[XP_AMOUNT + 3] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][SU_SCENE_V10 - 1], memory_order_relaxed);
-   b[XP_LOCKS - 1] = (uint8_t)slot;   /* how many slots are taken (+0x556): the unit's lock routines count by it (seen on the unit) */
+   /* Some factory dumps have residual bytes even though there are no
+    * slot bits at all. Preserve them until a lock is actually written. */
+   if (slot || had_slots) {
+      b[XP_LOCKS - 1] = (uint8_t)slot;
+      if (!had_slots) memset(b + XP_LOCKS + 64*slot, 0xff, sizeof was - (size_t)64*slot);
+   }
    b[XP_KIT] = (uint8_t)su_pat_kit(u, k);
 }
 /* Pattern k as its image: what it was received as, or a cleared pattern, with the pattern as it is now. */
@@ -734,7 +791,7 @@ static bool su_sysex(Super *u, const uint8_t *msg, int n) {
       su_list_bytes(u, number);
       su_pat_take(u, number, u->pat_raw[number]);
       const int kit = atomic_load_explicit(&u->pat_kit[number], memory_order_relaxed);
-      if (number == u->track[0]->seq.pat && kit != SU_NO_KIT && kit != u->kit_at) su_kit_load(u, kit);
+      if (number == atomic_load_explicit(&u->track[0]->ui.cur, memory_order_relaxed) && kit != SU_NO_KIT && kit != u->kit_at) su_kit_load(u, kit);
 #ifndef MT_CHECK
       if (u->gui) mt_gui_loaded(u->track[u->shown]->gui);
 #endif
@@ -975,7 +1032,7 @@ static int xr_clocks(int k) {
 static int xr_arp_len(int k) { return k < 12 ? k+1 : (int[]){16,24,32,64}[k-12]; }
 static void su_scene_sync(Super *u) {
    MonoSixHost *c = &u->cpu;
-   const int k = u->track[0]->seq.pat;
+   const int k = u->arp_wrap ? u->scene_at : u->track[0]->seq.pat;
    const bool fresh = atomic_exchange(&u->scene_fresh, false);
    unsigned set = 0;   /* the tracks with an arpeggiator setting moved by its parameter */
    if (fresh || k != u->scene_at) {
@@ -997,7 +1054,7 @@ static void su_scene_sync(Super *u) {
       }
    int8_t v[SU_SCENE];
    for (int i = 0; i < SU_SCENE; ++i) v[i] = atomic_load_explicit(&u->controls[su_slot(u)].scene[k][i], memory_order_relaxed);
-   const bool all = c->tr_pat != v[0];
+   const bool all = k != c->pattern || c->tr_pat != v[0];
    c->tr_pat = v[0];
    for (int t = 0; t < SU_TRACKS; ++t) {
       const bool moved = all || c->tr_track[t] != v[1 + t] || c->tr_scale[t] != v[1 + SU_TRACKS + t] || c->tr_key[t] != v[1 + 2 * SU_TRACKS + t];
@@ -1027,48 +1084,87 @@ static void su_scene_sync(Super *u) {
    su_deliver(u, m, n);
 }
 
-/* POLY on, off, or on another track (0x24a342, 0x2479fa): the track shown gives its sound to six voices, which take the
- * six tracks' places on the two DSPs; the other tracks stand still, their sequencers too. Every held note is let go. */
+/* 0x24a342 releases the six tracks when entering POLY. Switching the source
+ * (0x2479fa) or leaving POLY preserves external notes on their physical tracks.
+ * The next note on each track loads its sound (0x24b998, 0x242590). */
 static void su_poly_sync(Super *u) {
    const bool on = su_value(u, SU_POLY) >= 0.5;
    const int track = (int)lrint(su_value(u, SU_EDIT));
    if (on == u->poly && (!on || track == u->poly_track)) return;
+   const bool entering = !u->poly;
+   MonoSixHost *c = &u->cpu;
+   Plugin *old = u->track[u->poly_track], *next = u->track[track];
+   M6Msg m[M6_OUT];
+   for (int t = 0; t < SU_TRACKS; ++t) {
+      if (on != u->poly) su_deliver(u, m, m6_seq_off(c, t, m, 0));
+      su_deliver(u, m, m6_arp_take(c, t, m, 0));
+   }
+   if (entering) {
+      /* Also clear the membership bits. The OS leaves a key held across
+       * this change unable to play again on its first press. */
+      memset(c->held, 0, sizeof c->held);
+      memset(c->sent, 0, sizeof c->sent);
+      memset(c->auto_key, -1, sizeof c->auto_key);
+      memset(c->count, 0, sizeof c->count);
+      memset(c->in, 0, sizeof c->in);
+      memset(c->top, -1, sizeof c->top);
+      memset(c->low, -1, sizeof c->low);
+      memset(c->high, -1, sizeof c->high);
+      memset(u->poly_channel, 0, sizeof u->poly_channel);
+      c->multi_held = 0;
+      old->alloc.count = 0;
+   } else if (on) {
+      memcpy(next->host_down, old->host_down, sizeof next->host_down);
+      next->host_ndown = old->host_ndown;
+      memcpy(next->poly_held, old->poly_held, sizeof next->poly_held);
+   }
+   if (on) {
+      next->alloc = old->alloc;
+      u->poly_track = c->poly_track = track;
+   }
+   if (on != u->poly && u->captured) c->env = c->env_a = 1;
+   u->poly = c->poly = on;
+   memset(c->keys, 0, sizeof c->keys);
    for (int t = 0; t < SU_TRACKS; ++t) {
       Plugin *s = u->track[t];
-      set_value(s, P_POLY, on && t == track);
-      if (!s->poly) {   /* poly_sync lets a POLY track's notes go */
-         s->voice[0].nheld = 0;
-         voice_release(&s->voice[0]);
-         s->voice[0].pending |= PEND_OFF;
+      Voice *v = &s->voice[0];
+      c->carried[t] = !on && c->count[t] ? (uint8_t)(c->top[t] + 1) : 0;
+      s->poly = on && t == track;
+      set_value(s, P_POLY, s->poly);
+      if (entering || !s->poly) {
+         memset(s->host_down, 0, sizeof s->host_down);
+         s->host_ndown = 0;
+         memset(s->poly_held, 0, sizeof s->poly_held);
       }
-      while (s->seq_nheld) --s->seq_nheld;
-      memset(s->host_down, 0, sizeof s->host_down);
-      s->host_ndown = 0;
-      poly_sync(s);
+      if (entering) {
+         v->gate = false;
+         /* Keep the open envelope of an effect, including on host reset. */
+         const bool fx = MT_FX(next->machine);
+         v->quick = !v->settled && t != 0 && !fx;
+         v->pending = v->quick || fx ? 0 : PEND_OFF;
+      } else if (v->settled && !c->count[t] && MT_FX(v->machine) && !MT_FX((on ? next : s)->machine)) {
+         /* An open effect alone must not hold an unplayed synth note. */
+         v->pending = PEND_OFF;
+      }
+      if (v->settled) {
+         _Static_assert(P_LEVEL < 63, "one bit per control");
+         v->keep = (UINT64_C(1) << (P_LEVEL + 1)) - 1;
+         v->reload = true;
+         const MtKnobs *bank = knobs(s);
+         for (int id = 0; id <= P_LEVEL; ++id) s->before[id] = active_or(bank, id);
+      }
+      if (entering || !on) {
+         su_deliver(u, m, m6_arp_changed(c, t, m, 0));
+         /* The mode switch recomputes TRANSPOSE. A change of source alone
+          * keeps it until a transpose edit or pattern change (0x2479fa). */
+         m6_transpose(c, t);
+      }
    }
-   memset(u->cpu.held, 0, sizeof u->cpu.held);
-   memset(u->cpu.keys, 0, sizeof u->cpu.keys);
-   memset(u->cpu.sent, 0, sizeof u->cpu.sent);
-   memset(u->cpu.auto_key, -1, sizeof u->cpu.auto_key);
-   u->cpu.multi_held = 0;
-   /* the tracks' lists empty. The unit's track reset (0x24a29a) clears only their counts: a key held through the switch
-      is then dead for one press. */
-   memset(u->cpu.count, 0, sizeof u->cpu.count);
-   memset(u->cpu.in, 0, sizeof u->cpu.in);
-   memset(u->cpu.top, -1, sizeof u->cpu.top);
-   memset(u->cpu.low, -1, sizeof u->cpu.low);
-   memset(u->cpu.high, -1, sizeof u->cpu.high);
-   u->poly = on;
-   u->poly_track = track;
-   u->cpu.poly = on;
-   u->cpu.poly_track = track;
-   for (int t = 0; t < SU_TRACKS; ++t) m6_transpose(&u->cpu, t);   /* each voice takes the poly track's transpose, or its own again (0x24a596) */
 }
 
 /* The main CPU sends tracks 3 and 4 one DSP block after 1, 2, 5 and 6.
  * Keep init, one-shots and the range that produced the words together.
- * On startup or a new POLY voice layout, prime the slot immediately.
- * Never repeat a trigger or render a voice twice across a layout change. */
+ * Prime the slot at startup and keep it through POLY changes. */
 static void su_stagger(SuPending *late, SuTrackBlock *part, int32_t *w) {
    const SuTrackBlock next = *part;
    if (late->track.voice == part->voice) {
@@ -1096,7 +1192,7 @@ static void su_capture(Super *u) {
    const bool frame_start = !u->captured || (u->captured % MT_CONTROL_BLOCKS == 1 && !atomic_load(&u->changing_ranges));
    if (frame_start) u->frame_ranges = atomic_load(&u->extended);
    if (frame_start) { su_cpu_sync(u); su_poly_sync(u); su_scene_sync(u); su_pattern_sync(u); su_joy_sync_all(u); }
-   if (frame_start && u->track[0]->seq.pat != u->pat_played) {   /* another pattern began: its kit, if it names one (0x233dc0, 0x23913c) */
+   if (frame_start && !u->arp_wrap && u->track[0]->seq.pat != u->pat_played) {   /* another pattern began: its kit, if it names one (0x233dc0, 0x23913c) */
       const int kit = atomic_load_explicit(&u->pat_kit[u->pat_played = u->track[0]->seq.pat], memory_order_relaxed);
       if (kit != SU_NO_KIT) {
          atomic_store(&u->kit_wanted, kit);
@@ -1116,7 +1212,7 @@ static void su_capture(Super *u) {
       part->frame_start = frame_start;
       part->extended = u->frame_ranges;
       Plugin *s = part->owner = u->track[track];
-      Voice *v = part->voice = &s->voice[u->poly ? t : 0];
+      Voice *v = part->voice = &u->track[t]->voice[0];
       if (frame_start) {   /* PORTAMENTO ONLY LEGATO's flag: a note sets it, the frame's slew ends it */
          v->cpu.no_port = u->cpu.no_port[t];
          control_frame(s, v, &part->init, part->extended);
@@ -1264,6 +1360,7 @@ static void su_ui_flush(Super *u, const clap_output_events_t *out) {
 static void su_reset(Super *u) {
    MonoTrack *at[SU_TRACKS];
    for (int t = 0; t < SU_TRACKS; ++t) {
+      set_value(u->track[t], P_POLY, 0);
       reset(u->track[t]);
       at[t] = &u->track[t]->voice[0].track;
    }
@@ -1271,6 +1368,10 @@ static void su_reset(Super *u) {
    u->captured = u->rendered = 0;
    u->pos = 0;
    m6_host_reset(&u->cpu);
+   u->arp_clock = 0;
+   u->arp_playing = u->arp_wrap = false;
+   u->after_arp = 0;
+   atomic_store(&u->scene_fresh, true);   /* the host reset also emptied the CPU's arpeggiator settings */
    memset(u->pos_set, -1, sizeof u->pos_set);
    memset(u->trig_set, -1, sizeof u->trig_set);
    memset(u->mute_set, 0, sizeof u->mute_set);
@@ -1279,7 +1380,7 @@ static void su_reset(Super *u) {
    for (int t = 0; t < SU_TRACKS; ++t) { u->cpu.seq_held[t] = u->track[t]->seq_held; u->cpu.seq_n[t] = &u->track[t]->seq_nheld; }
    u->poly = false;
    u->poly_track = 0;
-   for (int t = 0; t < SU_TRACKS; ++t) set_value(u->track[t], P_POLY, 0);
+   memset(u->poly_channel, 0, sizeof u->poly_channel);
    su_cpu_sync(u);
    su_poly_sync(u);
    memset(u->adc, 0, sizeof u->adc);
@@ -1362,7 +1463,7 @@ static uint64_t su_poly_notes(const Super *u) {
    uint64_t notes = 0;
    for (int i = 0; i < s->alloc.count; ++i) {
       const int v = s->alloc.voice[i];
-      if (u->cpu.count[v]) notes |= (uint64_t)(s->voice[v].note + 1) << (8 * v);
+      if (u->cpu.count[v]) notes |= (uint64_t)(u->track[v]->voice[0].note + 1) << (8 * v);
    }
    return notes;
 }
@@ -1376,7 +1477,7 @@ static void su_deliver(Super *u, const M6Msg *m, int n) {
       const bool outside = (m[i].src & 7) == 0;
       u->msg = &m[i];
       if (m[i].on == M6_CUT) {   /* a mute: the envelope's release, the keys as they are; in POLY the voice in the track's place */
-         Voice *v = u->poly ? &u->track[u->poly_track]->voice[m[i].track] : &s->voice[0];
+         Voice *v = &s->voice[0];
          v->pending = (v->pending & ~(unsigned)PEND_ON) | PEND_OFF;
          v->gate = false;
       } else if (m[i].on == M6_PITCH) s->voice[0].note = m[i].key;   /* an arpeggiator with a trig switch off: the pitch alone */
@@ -1392,7 +1493,36 @@ static void su_deliver(Super *u, const M6Msg *m, int n) {
 }
 static void su_note(Super *u, int channel, int key, int vel, int src) {
    M6Msg m[M6_OUT];
+   if (src != M6_SRC_MIDI || key < 0 || key > 127) {
+      su_deliver(u, m, m6_note(&u->cpu, channel, key, vel, src, m, 0));
+      return;
+   }
+   Plugin *s = u->track[u->poly_track];
+   uint8_t *origin = &u->poly_channel[key];
+   if (!u->poly && *origin == channel + 1) {
+      /* A note kept through POLY off still belongs to the voice chosen at
+       * note-on. End it there, leaving any new mono owner of that pitch alone. */
+      *origin = 0;
+      int freed[MT_VOICES];
+      const int n = mt_alloc_off(&s->alloc, key, freed);
+      for (int i = 0; i < n; ++i) {
+         Plugin *p = u->track[freed[i]];
+         voice_off(p, &p->voice[0], key);
+      }
+      if (!vel && channel != u->cpu.multi_ch) {
+         if (channel == u->cpu.auto_ch) u->cpu.auto_key[key] = -1;
+         return;
+      }
+   }
+   const bool held = s->poly_held[key];
    su_deliver(u, m, m6_note(&u->cpu, channel, key, vel, src, m, 0));
+   if (u->poly) {
+      /* In addition to releases on the current source, accept the release
+       * from the original channel after an EDIT TRACK change. */
+      if (!vel && *origin == channel + 1 && s->poly_held[key]) host_off(s, key);
+      if (!s->poly_held[key]) *origin = 0;
+      else if (vel && !held) *origin = (uint8_t)(channel + 1);
+   }
 }
 static void su_seq_note(void *super, Plugin *s, int key, int vel) {
    Super *u = super;
@@ -1400,27 +1530,33 @@ static void su_seq_note(void *super, Plugin *s, int key, int vel) {
    su_note(u, s->base / SU_STRIDE, key, vel, M6_SRC_SEQ);
 }
 /* The list a voice's notes are in: the track's, in POLY the one of the kernel track the voice plays on. */
-static int su_list(const Plugin *s, const Voice *v) { return s->poly ? (int)(v - s->voice) : s->base / SU_STRIDE; }
+static int su_list(const Plugin *s, const Voice *v) { return s->poly ? v->index : s->base / SU_STRIDE; }
 /* What the track's list makes of a note: the handler has asked it already, but in POLY, where the allocator picks the voice. */
 /* key: the note as it came in, the note the track plays out (TRANSPOSE). */
 static int su_voice_on(void *super, const Plugin *s, const Voice *v, int *key) {
    Super *u = super;
    if (u->msg && u->msg->r != M6_LATER) { *key = u->msg->key; return u->msg->r; }
-   const int note = m6_moved(&u->cpu, su_list(s, v), *key);   /* POLY: each voice transposes, as the allocator's replay does */
+   const int t = su_list(s, v), note = m6_moved(&u->cpu, t, *key);
    if (note < 0) return 0;
    *key = note;
-   return m6_voice_on(&u->cpu, su_list(s, v), note);
+   /* The allocator replays the note on the physical track. Keep that
+    * track's repeat count, even if it next sees the same key in mono. */
+   ++u->cpu.held[t][note];
+   return m6_voice_on(&u->cpu, t, note);
 }
 static int su_voice_off(void *super, const Plugin *s, const Voice *v, int key, int *back) {
    Super *u = super;
    if (u->msg && u->msg->r != M6_LATER) { *back = u->msg->back; return u->msg->r; }
-   const int note = m6_moved(&u->cpu, su_list(s, v), key);
-   return note < 0 ? 0 : m6_voice_off(&u->cpu, su_list(s, v), note, back);
+   const int t = su_list(s, v), note = m6_moved(&u->cpu, t, key);
+   if (note < 0 || !u->cpu.held[t][note] || --u->cpu.held[t][note]) return 0;
+   return m6_voice_off(&u->cpu, t, note, back);
 }
-/* Swing: how late a step of the track's pattern runs, in steps: the pattern's amount if the step is in the track's mask. */
-static double su_swing(void *super, const Plugin *s, int step) {
+static bool su_timed(const Plugin *s) {
+   return s->super && ((const Super *)s->super)->linked && !expanded(s);
+}
+/* Swing: how late a step of pattern k runs, in steps: the pattern's amount if the step is in the track's mask. */
+static double su_swing(void *super, const Plugin *s, int k, int step) {
    const Super *u = super;
-   const int k = s->seq.pat;
    if (!(atomic_load_explicit(&u->swing[k][s->base / SU_STRIDE], memory_order_relaxed) >> step & 1)) return 0;
    const int n = atomic_load_explicit(&u->controls[su_slot(u)].scene[k][SU_SCENE_V10 - 1], memory_order_relaxed);
    return (expanded(s) ? 2*n - 30 : n) / 50.0;
@@ -1435,7 +1571,13 @@ static bool su_slide(void *super, const Plugin *s, int step, int *amount, uint64
    return atomic_load_explicit(&u->slide[k][t], memory_order_relaxed) >> step & 1;
 }
 static int su_seq_pitch(void *super, const Plugin *s, int note) { return m6_moved(&((Super *)super)->cpu, s->base / SU_STRIDE, note); }
-static bool su_muted(void *super, const Plugin *s) { return ((Super *)super)->cpu.mute[s->base / SU_STRIDE] != 0; }
+static bool su_muted(void *super, const Plugin *s) {
+   Super *u = super;
+   const int t = s->base / SU_STRIDE;
+   /* The host can flush MUTE before step 1 with no control frame in between. */
+   if ((su_value(u, SU_MUTE + t) >= 0.5) != u->mute_set[t]) su_cpu_sync(u);
+   return u->cpu.mute[t] || (u->poly && t != u->poly_track);
+}
 /* Keys from outside are down on the track (0x2c02aa): its sequencer's notes and trigs wait (seq_step). */
 static bool su_keys_held(void *super, const Plugin *s) { return ((Super *)super)->cpu.keys[s->base / SU_STRIDE] != 0; }
 static bool su_arp_set(void *super, const Plugin *s) { const MonoSixHost *c = &((Super *)super)->cpu; return c->arp_set[c->pattern][s->base / SU_STRIDE].mode != 0; }
@@ -1563,6 +1705,7 @@ static void su_event(Super *u, const clap_event_header_t *h) {
       const clap_event_midi_t *e = (const void *)h;
       if (h->type != CLAP_EVENT_MIDI) return;
       su_cpu_sync(u);
+      su_poly_sync(u);
       if ((e->data[0] & 0xf0) == 0xe0) su_stick(u, channel, -1, (e->data[2] & 0x7f) * 2 + ((e->data[1] & 0x7f) >> 6));
       else if ((e->data[0] & 0xf0) == 0xb0 && (e->data[1] == 1 || e->data[1] == 2)) su_stick(u, channel, e->data[1] == 1 ? MT_JOY_U : MT_JOY_D, e->data[2] & 0x7f);
       else if ((e->data[0] & 0xf0) == 0xb0 && e->data[1] == 3 && channel < SU_TRACKS) {   /* controller 3 on a track's channel mutes it, 0 opens it (0x24bb50) */
@@ -1578,7 +1721,37 @@ static void su_event(Super *u, const clap_event_header_t *h) {
       : (int)lrint(clamp(isfinite(((const clap_event_note_t *)(const void *)h)->velocity) ? ((const clap_event_note_t *)(const void *)h)->velocity : 0, 0, 1) * 127);
    if (on && !vel) vel = 1;   /* a note-on stays one */
    su_cpu_sync(u);
+   su_poly_sync(u);
    su_note(u, channel, key, vel, M6_SRC_MIDI);
+}
+
+static void su_overdue(Super *u, unsigned again) {
+   /* Overdue timers run in deadline order, then by track. */
+   while (again) {
+      int first = -1;
+      for (int t = 0; t < SU_TRACKS; ++t)
+         if ((again & (1u << t)) && (first < 0 || u->track[t]->swing_at < u->track[first]->swing_at))
+            first = t;
+      again &= ~(1u << first);
+      seq_timer(u->track[first], false);
+   }
+}
+
+/* A shorter incoming step can leave a track timer already due again.
+ * At a MIDI clock the second pass follows the arpeggiators. Between
+ * clocks it follows the first pass through all six tracks immediately. */
+static void su_advance(Super *u, double pos, double per_frame) {
+   unsigned again = 0;
+   const int64_t before = u->track[0]->seq_clock;
+   if (u->after_arp && (pos < (double)before - SEQ_SLACK * per_frame || pos >= (double)before + 1))
+      u->after_arp = 0;   /* transport jump */
+   for (int t = 0; t < SU_TRACKS; ++t)
+      if (!(u->after_arp & (1u << t)) && (u->linked || !u->poly || t == u->poly_track))
+         if (seq_advance(u->track[t], pos, per_frame)) again |= 1u << t;
+   if (again) {
+      if (u->track[0]->seq_clock != before) u->after_arp |= again;
+      else su_overdue(u, again);
+   }
 }
 
 static clap_process_status su_process(const clap_plugin_t *p, const clap_process_t *pr) {
@@ -1588,18 +1761,26 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       const clap_audio_buffer_t *o = &pr->audio_outputs[b];
       if (o->channel_count < 2 || (!o->data32 && !o->data64)) return CLAP_PROCESS_ERROR;
    }
+   su_poly_sync(u);
    bool playing = false;
    double beat = 0, per_frame = 0;
+   if (!u->linked && su_value(u, SU_PAT_LINK) >= 0.5) su_pattern_sync(u);
    for (int t = 0; t < SU_TRACKS; ++t) playing = process_begin(u->track[t], pr, &beat, &per_frame);
+   if (!playing) { u->arp_wrap = false; u->after_arp = 0; }
+   if (atomic_load(&u->scene_fresh) || u->scene_at != u->track[0]->seq.pat)
+      su_scene_sync(u);   /* a load or reset can precede the very first step, with no flush between */
    const clap_input_events_t *ev = pr->in_events;
    const uint32_t count = ev && ev->size && ev->get ? ev->size(ev) : 0;
    uint32_t next = 0;
    for (uint32_t n = 0; n < pr->frames_count; ++n) {
       /* shortcut: no seq_ahead here, so a PATTERN change on the very sample its step starts is late by the unit's rule;
        * give each track its own view of the events if that matters. */
-      if (playing)
-         for (int t = 0; t < SU_TRACKS; ++t)
-            if (!u->poly || t == u->poly_track) seq_advance(u->track[t], (beat + n * per_frame) * 24.0, per_frame * 24.0);   /* POLY: the poly track's alone (0x2313c4) */
+      const int before = u->track[0]->seq.pat;
+      if (playing) su_advance(u, (beat + n * per_frame) * 24.0, per_frame * 24.0);
+      /* The step and its locks lead the beat by SEQ_LEAD samples. At a wrap
+       * the unit clocks the old arpeggiators before selecting the new pattern.
+       * Keep its settings even if a control frame falls between these events. */
+      if (before != u->track[0]->seq.pat && !u->track[0]->seq.step && !u->track[0]->seq.clock) u->arp_wrap = true;
       for (; next < count; ++next) {
          const clap_event_header_t *h = ev->get(ev, next);
          if (h && h->time > n) break;
@@ -1608,13 +1789,24 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       /* The arpeggiators' clock: the host's MIDI clocks while it plays, after the steps of the same clock as in the unit's
          clock routine; stopped, clocks of their own at the host's tempo, since the unit's clock never stops. */
       bool tick;
-      if (playing) { const double c = floor((beat + n * per_frame) * 24.0); tick = c != u->arp_clock; u->arp_clock = c; }
-      else { u->arp_clock = (u->arp_clock < 0 || u->arp_clock >= 1 ? 0 : u->arp_clock) + per_frame * 24.0; tick = u->arp_clock >= 1; }
+      if (playing) {
+         const double pos = (beat + n * per_frame) * 24.0, c = floor(pos);
+         tick = !u->arp_playing || (c != u->arp_clock && !(c == u->arp_clock - 1 && u->arp_clock - pos < SEQ_SLACK * per_frame * 24.0));
+         if (tick) u->arp_clock = c;
+      } else {
+         if (u->arp_playing) u->arp_clock = 0;
+         u->arp_clock += per_frame * 24.0;
+         tick = u->arp_clock >= 1 - 1e-10;   /* enough for a whole clock rounded just below one */
+         if (tick) u->arp_clock = u->arp_clock < 1 ? 0 : u->arp_clock - floor(u->arp_clock);
+      }
+      u->arp_playing = playing;
       if (tick) {
          M6Msg m[M6_OUT];
          int k = 0;
          for (int t = 0; t < SU_TRACKS; ++t) if (u->cpu.arp[t].mode) k = m6_arp_clock(&u->cpu, t, m, k);
          su_deliver(u, m, k);
+         if (u->arp_wrap) { u->arp_wrap = false; su_scene_sync(u); }
+         if (u->after_arp) { su_overdue(u, u->after_arp); u->after_arp = 0; }
       }
       double x[2] = {0, 0}, y[3][2];
       if (pr->audio_inputs_count) {   /* a missing input is silence */
@@ -1960,7 +2152,9 @@ static int64_t su_write(const clap_ostream_t *st, const void *b, uint64_t size) 
  * No extra bytes for a project that still uses the original positions. */
 enum {
    SU_LIST_HEADER = 4, SU_LIST_ROW = 1 + UI_STEPS,
+   SU_CHORD_HEADER = 5, SU_CHORD_ROW = 3 + UI_CHORD_MAX - UI_CHORD,
    SU_MAX_RECORD = SU_RECORD + SU_LIST_HEADER + 2 * SU_LIST_ROWS * SU_LIST_ROW
+                   + SU_CHORD_HEADER + SU_TRACKS * UI_STEPS * SU_CHORD_ROW
 };
 _Static_assert(2*SU_LIST_ROWS <= 255 && SU_MAX_RECORD <= 65535, "list rows fit the pattern record");
 
@@ -1987,6 +2181,8 @@ static int su_save_lists(const Super *u, int k, uint8_t *out, int room) {
       }
       ++count;
    }
+   /* Keep the old padding on empty rows. With no LF1 rows a chord
+    * extension can reuse these four bytes. */
    if (out) { memcpy(out, "LF1", 3); out[3] = (uint8_t)count; }
    return count;
 }
@@ -2007,6 +2203,7 @@ static bool su_check_lists(const uint8_t *record, uint64_t size, bool both) {
    return true;
 }
 static void su_restore_lists(Super *u, int k, const uint8_t *record, uint64_t size) {
+   su_empty_slots(u, k, u->pat_raw[k]);
    su_list_bytes(u, k);
    if (u->other)
       for (int t = 0; t < SU_TRACKS; ++t) for (int l = 0; l < 3; ++l) for (int j = 0; j < 5; ++j)
@@ -2020,6 +2217,84 @@ static void su_restore_lists(Super *u, int k, const uint8_t *record, uint64_t si
       else for (int st = 0; st < UI_STEPS; ++st)
          atomic_store_explicit(&u->track[t]->list_byte[k][l][f][st], at[st+1], memory_order_relaxed);
    }
+}
+/* The short note prefix lives in each track's v11 pattern. The original
+ * SysEx image already carries longer chords. A step, page or track paste
+ * can put such a chord elsewhere. Record only those differences after
+ * the optional LF1 rows, including a return to just the first five. */
+static int su_save_chords(const Super *u, int k, uint8_t *out, int room) {
+   int rows = 0, pos = SU_CHORD_HEADER;
+   uint8_t now[UI_CHORD_MAX], old[UI_CHORD_MAX];
+   for (int t = 0; t < SU_TRACKS; ++t) {
+      const MtPattern *q = &u->track[t]->ui.pat[k];
+      if (!u->pat_raw[k] && !atomic_load_explicit(&q->tails, memory_order_relaxed)) continue;
+      for (int st = 0; st < UI_STEPS; ++st) {
+         const int n = mt_ui_chord(q, st, now);
+         if (n < UI_CHORD) continue;
+         const int was = su_image_chord(u->pat_raw[k], t, st, old);
+         const bool same = was >= UI_CHORD && !memcmp(now, old, UI_CHORD);
+         if (n == UI_CHORD && (!same || was == n)) continue;
+         if (same && n == was && !memcmp(now, old, (size_t)n)) continue;
+         const int tail = n-UI_CHORD;
+         if (out) {
+            if (pos+3+tail > room) return -1;
+            out[pos] = (uint8_t)t;
+            out[pos+1] = (uint8_t)st;
+            out[pos+2] = (uint8_t)tail;
+            memcpy(out+pos+3, now+UI_CHORD, (size_t)tail);
+         }
+         ++rows;
+         pos += 3+tail;
+      }
+   }
+   if (out && rows) {
+      memcpy(out, "CH1", 3);
+      out[3] = (uint8_t)rows;
+      out[4] = (uint8_t)(rows >> 8);
+   }
+   return rows ? pos : 0;
+}
+/* Before loading, check each extension against the first five notes in
+ * the track's own record. With u, recover long chords in older projects too. */
+static bool su_read_chords(Super *u, int k, const uint8_t *r, uint64_t size,
+                           const uint8_t *prefix[SU_TRACKS][UI_PATTERNS]) {
+   uint8_t notes[UI_CHORD_MAX], old[UI_CHORD_MAX];
+   if (u && u->pat_raw[k])
+      for (int t = 0; t < SU_TRACKS; ++t) {
+         MtPattern *q = &u->track[t]->ui.pat[k];
+         for (int st = 0; st < UI_STEPS; ++st) {
+            if (mt_ui_chord(q, st, notes) != UI_CHORD) continue;
+            const int n = su_image_chord(u->pat_raw[k], t, st, old);
+            if (n > UI_CHORD && !memcmp(notes, old, UI_CHORD) && !mt_ui_set_chord(q, st, old, n)) return false;
+         }
+      }
+   uint64_t pos = SU_RECORD;
+   if (size >= pos + SU_LIST_HEADER && !memcmp(r+pos, "LF1", 3))
+      pos += SU_LIST_HEADER + r[pos+3]*SU_LIST_ROW;
+   if (size < pos+3 || memcmp(r+pos, "CH1", 3)) return true;
+   if (size < pos + SU_CHORD_HEADER) return false;
+   int count = r[pos+3] | r[pos+4] << 8, prev = -1;
+   pos += SU_CHORD_HEADER;
+   while (count-- > 0) {
+      if (size < pos+3) return false;
+      const int t = r[pos++], st = r[pos++], n = r[pos++];
+      if (t >= SU_TRACKS || st >= UI_STEPS || t*UI_STEPS+st <= prev ||
+          n > UI_CHORD_MAX-UI_CHORD || size < pos+n) return false;
+      prev = t*UI_STEPS+st;
+      for (int i = 0; i < n; ++i) if (r[pos+i] > 127) return false;
+      if (!u) {
+         const uint8_t *first = prefix[t][k];
+         if (!first) return false;
+         for (int i = 0; i < UI_CHORD; ++i) if (first[st*UI_CHORD+i] > 127) return false;
+      } else {
+         MtPattern *q = &u->track[t]->ui.pat[k];
+         mt_ui_chord(q, st, notes);
+         memcpy(notes+UI_CHORD, r+pos, (size_t)n);
+         if (!mt_ui_set_chord(q, st, notes, UI_CHORD+n)) return false;
+      }
+      pos += n;
+   }
+   return true;
 }
 /* v16 keeps extended arpeggio steps and tracking amounts separately from
  * the hardware records. Retain them even while the menu switch is off. */
@@ -2188,12 +2463,12 @@ static void su_restore_other(Super *u, SuOther *other, const uint8_t *buf, uint3
 static bool su_save_for(const clap_plugin_t *p, const clap_ostream_t *st, uint32_t context) {
    Super *u = p->plugin_data;
    if (!u->other && (atomic_load(&u->pending_bank) || atomic_load(&u->primary) != su_slot(u)) && !xr_prepare(u)) return false;
-   int rows = 0;
+   int record = SU_RECORD;
    for (int k = 0; k < UI_PATTERNS; ++k) {
-      const int n = su_save_lists(u, k, NULL, 0);
-      if (n > rows) rows = n;
+      const int rows = su_save_lists(u, k, NULL, 0);
+      const int n = SU_RECORD + (rows ? SU_LIST_HEADER + rows*SU_LIST_ROW : 0) + su_save_chords(u, k, NULL, 0);
+      if (n > record) record = n;
    }
-   const int record = SU_RECORD + (rows ? SU_LIST_HEADER + rows*SU_LIST_ROW : 0);
    const size_t head_size = SU_HEAD + 2 + UI_PATTERNS * record;
    uint8_t *head = calloc(1, head_size), *buf = malloc(4 + STATE_MAX);
    if (!head || !buf) { free(head); free(buf); return false; }
@@ -2207,7 +2482,11 @@ static bool su_save_for(const clap_plugin_t *p, const clap_ostream_t *st, uint32
    head[SU_HEAD + 1] = (uint8_t)(record >> 8);
    for (int k = 0; k < UI_PATTERNS; ++k) {
       uint8_t *r = head + SU_HEAD + 2 + record * k;
-      if (rows && su_save_lists(u, k, r + SU_RECORD, rows) < 0) { free(head); free(buf); return false; }
+      if (record > SU_RECORD) {
+         const int rows = su_save_lists(u, k, r + SU_RECORD, (record-SU_RECORD-SU_LIST_HEADER)/SU_LIST_ROW);
+         const int pos = SU_RECORD + (rows > 0 ? SU_LIST_HEADER + rows*SU_LIST_ROW : 0);
+         if (rows < 0 || su_save_chords(u, k, r+pos, record-pos) < 0) { free(head); free(buf); return false; }
+      }
       for (int i = 0; i < SU_SCENE; ++i)   /* the first twenty, then behind the masks the arpeggiators' */
          r[i < SU_SCENE_V10 ? i : SU_RECORD_V10 + i - SU_SCENE_V10] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][i], memory_order_relaxed);
       for (int t = 0; t < SU_TRACKS; ++t) {
@@ -2340,14 +2619,27 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
       own[k] = bits_to(bits);
       ok = isfinite(own[k]) && own[k] >= 0 && own[k] <= su_hi(k);
    }
+   const uint8_t *prefix[SU_TRACKS][UI_PATTERNS] = {{0}};
    for (int t = 0; t < SU_TRACKS && ok; ++t) {   /* whole before any of it is taken */
       ok = got - at >= 4;
       if (!ok) break;
       size[t] = buf[at] | (uint64_t)buf[at + 1] << 8 | (uint64_t)buf[at + 2] << 16 | (uint64_t)buf[at + 3] << 24;
       at += 4;
       ok = size[t] >= 8 && got - at >= size[t] && !memcmp(buf + at, machines[(int)lrint(own[SU_PER * t + SU_MACHINE])].magic, 4);
+      if (ok && record > SU_RECORD && buf[at+7] == 11) {
+         if (size[t] < STATE_V10) { ok = false; break; }
+         const int n = buf[at+STATE_V10-1];
+         if (n > UI_PATTERNS || size[t] != STATE_V10 + (uint64_t)n * (1+PAT11)) { ok = false; break; }
+         for (int j = 0; j < n; ++j) {
+            const uint8_t *one = buf + at + STATE_V10 + j*(1+PAT11);
+            if (*one >= UI_PATTERNS || prefix[t][*one]) { ok = false; break; }
+            prefix[t][*one] = one + 1 + P11_CHORD;
+         }
+      }
       at += size[t];
    }
+   for (int k = 0; ok && record > SU_RECORD && k < UI_PATTERNS; ++k)
+      ok = su_read_chords(NULL, k, buf+records+record*k, record, prefix);
    /* the kit memory, from version 12; before it none */
    static uint8_t kit[SU_KITS][MX_KIT_SIZE], has[SU_KITS], now[MX_KIT_SIZE];   /* main thread only */
    memset(has, 0, sizeof has);
@@ -2465,6 +2757,8 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
          atomic_store_explicit(&u->controls[su_slot(u)].value[j + 12 + 2], to_bits(64), memory_order_relaxed);
          atomic_store_explicit(&u->controls[su_slot(u)].value[j + 18 + 2], to_bits(64), memory_order_relaxed);
       }
+      for (int k = 0; k < UI_PATTERNS && ok; ++k)
+         ok = su_read_chords(u, k, record ? buf+records+record*k : NULL, record, NULL);
       if (ok) su_restore_extra(u,extra);
       su_clear_play_display(p);
       atomic_store(&u->pat_fresh, true);
@@ -2793,6 +3087,7 @@ static bool su_copy_pattern(void *super, int k) {
    for (int t = 0; t < SU_TRACKS; ++t) {
       Plugin *s = u->track[t];
       mt_ui_copy_lists(&s->plugin, &s->ui.pat[k], 0, UI_STEPS, s->ui.pat_list);
+      copy_chords(&s->ui.pat[k], s->ui.pat_chord);
       pat_save(s, k, s->ui.pat_clip, true);
       s->ui.pat_full = 1;
       u->clip_swing[t] = atomic_load_explicit(&u->swing[k][t], memory_order_relaxed);
@@ -2813,6 +3108,7 @@ static bool su_paste_pattern(void *super, int k) {
       Plugin *s = u->track[t];
       mt_ui_paste_lists(&s->plugin, &s->ui.pat[k], 0, UI_STEPS, s->ui.pat_list);
       pat_load(&s->ui.pat[k], s->ui.pat_clip, MT_STEPS, 10, true, true);
+      paste_chords(&s->ui.pat[k], s->ui.pat_chord);
       atomic_store_explicit(&u->swing[k][t], u->clip_swing[t], memory_order_relaxed);
       atomic_store_explicit(&u->slide[k][t], u->clip_slide[t], memory_order_relaxed);
       for (int i = 0; i < 64; ++i) atomic_store_explicit(&u->rhythm[k][t][i], u->clip_rhythm[t][i], memory_order_relaxed);
@@ -2822,6 +3118,7 @@ static bool su_paste_pattern(void *super, int k) {
    if (u->clip_raw && !u->pat_raw[k]) u->pat_raw[k] = malloc(MX_PATTERN_SIZE);
    if (u->clip_raw && u->pat_raw[k]) memcpy(u->pat_raw[k], u->clip_raw, MX_PATTERN_SIZE);
    else { free(u->pat_raw[k]); u->pat_raw[k] = NULL; }
+   su_empty_slots(u, k, u->pat_raw[k]);
    atomic_store(&u->scale_fresh, true);
    atomic_store(&u->scene_fresh, true);
    return true;
@@ -2842,7 +3139,7 @@ static void su_seq_get(Super *u, int t, int k, SuSeq *q) {
    q->slide = atomic_load(&u->slide[k][t]);
    for (int st = 0; st < MT_STEPS; ++st) {
       q->pitch[st] = atomic_load_explicit(&p->pitch[st], memory_order_relaxed);
-      for (int c = 0; c < UI_CHORD; ++c) q->chord[st][c] = atomic_load_explicit(&p->chord[st][c], memory_order_relaxed);
+      mt_ui_chord(p, st, q->chord[st]);
       for (int i = 0; i < MT_LOCKS; ++i) q->lock[st][i] = atomic_load_explicit(&p->lock[st][i], memory_order_relaxed);
    }
    for (int i = 0; i < 3; ++i) q->transpose[i] = atomic_load(&u->controls[su_slot(u)].scene[k][1 + SU_TRACKS * i + t]);
@@ -2859,7 +3156,7 @@ static void su_seq_put(Super *u, int t, int k, const SuSeq *q, unsigned what) {
    for (int st = 0; st < MT_STEPS; ++st) {
       if (what & SU_CS_NOTES) {
          atomic_store_explicit(&p->pitch[st], q->pitch[st], memory_order_relaxed);
-         for (int c = 0; c < UI_CHORD; ++c) atomic_store_explicit(&p->chord[st][c], q->chord[st][c], memory_order_relaxed);
+         mt_ui_set_chord(p, st, q->chord[st], UI_CHORD_MAX);
       }
       if (what & SU_CS_LOCKS) for (int i = 0; i < MT_LOCKS; ++i) atomic_store_explicit(&p->lock[st][i], q->lock[st][i], memory_order_relaxed);
    }
@@ -3213,6 +3510,7 @@ static const clap_plugin_t *su_new(const clap_host_t *host) {
          return NULL;
       }
       s->base = t * SU_STRIDE;
+      s->voice[0].index = t;
       s->super = u;
       s->ranges = &u->extended;
       s->primary = &u->primary;

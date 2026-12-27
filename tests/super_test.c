@@ -94,7 +94,8 @@ static float out[6][FRAMES];
 static int playing;   /* the transport runs, from beat 0 at each render */
 static int idleLane;   /* send a value and modulation to a dormant set of controls */
 static int vol_locks;   /* load_notes locks VOL at 10 on step 1 and at 120 on step 4 */
-static void render(const clap_plugin_t *p, int channel, int key, int noise) {
+typedef struct { int frame, id, value; } Change;   /* at 64-frame boundaries, ending with frame -1 */
+static void render_changes(const clap_plugin_t *p, int channel, int key, int noise, const Change *change) {
    static float in[2][FRAMES];
    uint32_t seed = 7;
    for (int i = 0; i < FRAMES; ++i)
@@ -111,6 +112,10 @@ static void render(const clap_plugin_t *p, int channel, int key, int noise) {
       ev.api.ctx = &ev;
       if (key >= 0 && done_ == 64)
          ev.v[ev.n++].n = (clap_event_note_t){{sizeof ev.v[0].n, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON, 0}, -1, 0, (int16_t)channel, (int16_t)key, 1.0};
+      while (change && change->frame == done_) {
+         ev.v[ev.n++].v = (clap_event_param_value_t){{sizeof ev.v[0].v, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, (clap_id)change->id, NULL, -1, -1, -1, -1, change->value};
+         ++change;
+      }
       if (idleLane && done_ == 256) {
          const clap_id id = (clap_id)(idleLane+LEVEL);
          ev.v[ev.n++].v = (clap_event_param_value_t){{sizeof ev.v[0].v, 7, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, id, NULL, -1, -1, -1, -1, 22.25};
@@ -136,6 +141,7 @@ static void render(const clap_plugin_t *p, int channel, int key, int noise) {
    for (int c = 0; c < 6; ++c)
       for (int i = 0; i < FRAMES; ++i) CHECK(isfinite(out[c][i]) && fabsf(out[c][i]) <= 1.0f, "output %c at %d", 'A' + c, i);
 }
+static void render(const clap_plugin_t *p, int channel, int key, int noise) { render_changes(p, channel, key, noise, NULL); }
 static void note_now(const clap_plugin_t *p, int channel, int key, int on);
 static void note_off(const clap_plugin_t *p, int channel, int key) { note_now(p, channel, key, 0); }
 static void note_now(const clap_plugin_t *p, int channel, int key, int on) {
@@ -464,6 +470,153 @@ static void slide_lists(void) {
          }
          done(p);
       }
+   }
+}
+
+/* A01 ends with a VOL slide whose target lies beyond the wrap. At the
+ * first AMP trig in A02, only a page with no slots cancels that slide. */
+static void slide_across_patterns(void) {
+   enum { OUTSIDE, EMPTY, ABSENT };
+   static float ref[FRAMES];
+   for (int kind = OUTSIDE; kind <= ABSENT; ++kind) {
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, T(0, AMP_DEC), 127);
+      set(p, T(0, 13), 4);
+      uint8_t b[MX_PATTERN_SIZE], got[MX_PATTERN_SIZE];
+      mx_pattern_clear(b);
+      b[XP_LENGTH] = 3;
+      b[XP_SLOTS + 1] = 1 << 5;
+      b[XP_LOCKS - 1] = 1;
+      b[XP_LOCKS + 1] = 127;
+      b[XP_LOCKS + 2] = 8;
+      b[XP_SLIDE + 7] = 4;
+      b[XP_AMP + 7] = b[XP_FILT + 7] = b[XP_LFO + 7] = b[XP_NONE + 7] = 6;
+      b[XP_PITCH + 1] = b[XP_PITCH + 2] = 60;
+      pat_send(p, 0, b);
+      mx_pattern_clear(b);
+      b[XP_AMP + 7] = b[XP_FILT + 7] = b[XP_LFO + 7] = b[XP_NONE + 7] = 1;
+      b[XP_PITCH] = 60;
+      if (kind != ABSENT) {
+         b[XP_SLOTS + 1] = 1 << 5;
+         b[XP_LOCKS - 1] = 1;
+         if (kind == OUTSIDE) b[XP_LOCKS + 63] = 7;   /* outside the playing length */
+      }
+      pat_send(p, 1, b);
+      pat_of(p, 1, got);
+      CHECK(!memcmp(b, got, sizeof b), "slot reservation changed on export, case %d", kind);
+      p->reset(p);
+      const Change change[] = {{256, OWN + PAT_NUMBER, 1}, {-1, 0, 0}};
+      playing = 1;
+      render_changes(p, 0, -1, 0, change);
+      playing = 0;
+      if (kind == OUTSIDE) memcpy(ref, out[0], sizeof ref);
+      if (kind == EMPTY) CHECK(!memcmp(ref, out[0], sizeof ref), "an empty reserved slot interrupted the slide");
+      CHECK((energy(0, 17000, 21000) > 0.01) == (kind != ABSENT), "slide through A02, case %d", kind);
+      done(p);
+   }
+}
+
+/* At 250 BPM each clock lasts 441 samples. Clock 23 straddles a control block at the pattern
+ * change: the old arpeggiator must play it. The next pattern first plays on clock 27. */
+static void arp_clock_test(void) {
+   enum { KEY_START, QUEUED, RECEIVE, AFTER_RESET, FREE_CLOCK };
+   for (int what = KEY_START; what <= FREE_CLOCK; ++what) {
+      const int rate = what == FREE_CLOCK ? 48000 : 44100;
+      const int size = what == QUEUED ? 127 : 64;
+      const double tempo = what == FREE_CLOCK ? 239 : 250;
+      const clap_plugin_t *p = create(rate);
+      set(p, OWN + ROUTING, 2);
+      set(p, OWN + AUTO, 0);
+      set(p, T(0, AMP_DEC), 127);
+      set(p, T(0, AMP_REL), 0);
+      static uint8_t msg[MX_MESSAGE(MX_PATTERN_SIZE)];
+      int len = 0;
+      if (what == KEY_START) {
+         set(p, OWN + ARP, 1);
+      } else {
+         uint8_t b[MX_PATTERN_SIZE];
+         mx_pattern_clear(b);
+         b[XP_LENGTH] = 4;
+         b[XP_ARP_MODE] = 1;
+         b[XP_ARP_SPEED] = what == FREE_CLOCK ? 40 : 0;
+         b[XP_PITCH] = 60;
+         b[XP_AMP + 7] = b[XP_FILT + 7] = b[XP_LFO + 7] = b[XP_NONE + 7] = 1;
+         b[XP_ARP_STEPS] = 0xff;
+         pat_send(p, 0, b);
+         if (what != FREE_CLOCK) {
+            mx_pattern_clear(b);
+            b[XP_LENGTH] = 5;
+            b[XP_SPEED] = 1;   /* the next pattern runs at double speed */
+            b[XP_ARP_MODE] = 1;
+            b[XP_PITCH + 1] = 72;
+            if (what == AFTER_RESET) {
+               b[XP_SWING + 7] = 1;
+               b[XP_AMOUNT + 3] = 25;   /* half a step, still at the outgoing speed */
+               b[XP_ARP_STEPS + 1] = 76;   /* the second ARP note plays an octave higher */
+            }
+            b[XP_AMP + 7] = b[XP_FILT + 7] = b[XP_LFO + 7] = b[XP_NONE + 7] = 2;
+            pat_send(p, 1, b);
+         }
+         if (what == RECEIVE) len = pat_make(4, MX_PATTERN_VERSION, b, msg);
+         if (what == AFTER_RESET || what == FREE_CLOCK) p->reset(p);
+      }
+      const int change_at = what == AFTER_RESET ? 2000 : 9000;
+      for (int pos = 0; pos < FRAMES; pos += size) {
+         const int n = FRAMES - pos < size ? FRAMES - pos : size;
+         float *dst[2] = {out[0] + pos, out[1] + pos};
+         clap_audio_buffer_t ob = {.data32 = dst, .channel_count = 2};
+         Events ev = {{NULL, ev_size, ev_get}, {{{0}}}, 0};
+         ev.api.ctx = &ev;
+         if ((what == KEY_START || what == FREE_CLOCK) && pos == 0)
+            ev.v[ev.n++].n = (clap_event_note_t){{sizeof ev.v[0].n, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON, 0}, -1, 0, 0, 60, 1.0};
+         if ((what == QUEUED || what == RECEIVE || what == AFTER_RESET) && pos <= change_at && change_at < pos + n)
+            ev.v[ev.n++].v = (clap_event_param_value_t){{sizeof ev.v[0].v, (uint32_t)(change_at - pos), CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0},
+               OWN + PAT_NUMBER, NULL, -1, -1, -1, -1, 1};
+         /* Receiving A05 while A02 is queued must leave A01 playing until the change. */
+         if (what == RECEIVE && pos <= 9600 && 9600 < pos + n)
+            ev.v[ev.n++].x = (clap_event_midi_sysex_t){{sizeof ev.v[0].x, (uint32_t)(9600 - pos), CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX, 0}, 0, msg, (uint32_t)len};
+         clap_event_transport_t tr = {.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+                                      .song_pos_beats = (clap_beattime)llround(pos * (tempo / 60.0 / rate) * CLAP_BEATTIME_FACTOR), .tempo = tempo};
+         if (what != FREE_CLOCK) tr.flags |= CLAP_TRANSPORT_IS_PLAYING;
+         clap_process_t pr = {.steady_time = -1, .frames_count = (uint32_t)n, .audio_outputs = &ob, .audio_outputs_count = 1, .in_events = &ev.api, .transport = &tr};
+         CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "arp process");
+         if (callbacks) { callbacks = 0; p->on_main_thread(p); }
+      }
+      int first = 0;
+      while (first < FRAMES && fabsf(out[0][first]) < 1e-4f) ++first;
+      if (what == KEY_START) {
+         CHECK(first < 200, "a held key plays on clock zero, first sound at %d", first);
+      } else if (what == FREE_CLOCK) {
+         /* One rest, then a hit, with 41 clocks per note. The first clock itself takes a full interval.
+          * Keep the fraction of a sample at every tick. Allow the control block and output delay. */
+         const int clock = (int)ceil(42 * rate * 60.0 / (24 * tempo));
+         CHECK(first >= clock + 130 && first < clock + 172, "stopped ARP clock %d, first sound at %d", clock, first);
+      } else {
+         CHECK(first >= 441 && first < 600, "the initial rest survives a reset, first sound at %d", first);
+         double end[28] = {0};
+         for (int k = 23; k <= 27; ++k)
+            for (int i = 300; i < 441; ++i) end[k] += fabsf(out[0][441 * k + i]);
+         CHECK(end[23] > 0.6 && end[25] < 0.01 && end[26] < 0.01 && end[27] > 0.6,
+               "ARP change, case %d: last hit %g, gap %g %g, next hit %g", what, end[23], end[25], end[26], end[27]);
+         if (what == AFTER_RESET) {
+            /* The swung timer and the new grid both fire on clock 27. The second hit comes
+             * after the ARP clock. It restarts the cycle on 28, so the octave waits until 34. */
+            int changes[2] = {0};
+            for (int k = 0; k < 2; ++k)
+               for (int i = 441 * (33 + k) + 100; i < 441 * (34 + k); ++i)
+                  changes[k] += (out[0][i] < 0) != (out[0][i - 1] < 0);
+            CHECK(changes[0] >= 14 && changes[0] <= 20 && changes[1] >= 28 && changes[1] <= 36,
+                  "ARP after swing: zero crossings on clocks 33 and 34: %d, %d", changes[0], changes[1]);
+         }
+         if (what == RECEIVE) {
+            uint8_t got[MX_PATTERN_SIZE];
+            pat_of(p, 4, got);
+            CHECK(got[XP_LENGTH] == 5 && got[XP_PITCH + 1] == 72, "received A05");
+         }
+         CHECK(get(p, OWN + PAT_NUMBER) == 1 && get(p, OWN + ARP + 1) == 5, "the second pattern sets ARP speed");
+      }
+      done(p);
    }
 }
 
@@ -1334,6 +1487,81 @@ int main(int argc, char **argv) {
       CHECK(length_of_track_2(p) == 12, "ALL TRACKS: the pattern's length is track 1's on track 2: %d", length_of_track_2(p));
       done(p);
    }
+   {  /* Linked pattern change. A01 is silent. A02 has a note only on step 1,
+       * swung by half a step on tracks 1, 3 and 5. At 120 BPM one clock is 918.75 frames. */
+      enum { FASTER, SLOWER, LATE, SOURCE };
+      for (int test = FASTER; test <= SOURCE; ++test) {
+         const clap_plugin_t *p = create(44100);
+         set(p, OWN + ROUTING, 2);
+         set(p, OWN + AUTO, 0);
+         uint8_t b[MX_PATTERN_SIZE];
+         mx_pattern_clear(b);
+         b[XP_LENGTH] = 2;
+         b[XP_SPEED] = test == SLOWER;
+         pat_send(p, 0, b);
+         mx_pattern_clear(b);
+         b[XP_SPEED] = test == FASTER || test == LATE;
+         b[XP_AMOUNT + 3] = 25;
+         for (int t = 0; t < TRACKS; ++t) {
+            set(p, O(t, MACHINE), 0);
+            set(p, T(t, AMP_DEC), 127);
+            mx_put_mask(b + XP_AMP + 8*t, 1);
+            mx_put_mask(b + XP_FILT + 8*t, 1);
+            mx_put_mask(b + XP_LFO + 8*t, 1);
+            mx_put_mask(b + XP_NONE + 8*t, 1);
+            mx_put_mask(b + XP_SWING + 8*t, t % 2 == 0);
+            b[XP_PITCH + 64*t] = 60;
+         }
+         if (test == SOURCE) {
+            set(p, OWN + EDIT, 4);
+            b[XP_TR_TRACK + 4] = 12;
+         }
+         pat_send(p, 1, b);
+         p->reset(p);
+         const Change change[] = {{128, OWN + POLY, test == SOURCE}, {test == LATE ? 8192 : 256, OWN + PAT_NUMBER, 1}, {-1, 0, 0}};
+         playing = 1;
+         render_changes(p, 0, -1, 0, change);
+         playing = 0;
+         if (test == FASTER)   /* 1X to 2X. The three-clock delay lands on step 2, which has no note. */
+            CHECK(loud() == 0x2a, "swung tracks skip step 1, outputs %x", loud());
+         else if (test == SOURCE)   /* Enter POLY with track 5 as source before asking for A02. */
+            CHECK(get(p, OWN + TR_TRACK + 4) == 76 && loud(), "track 5 plays with A02 transpose %g", get(p, OWN + TR_TRACK + 4));
+         else for (int t = 0; t < TRACKS; ++t) {
+            if (test == SLOWER)   /* 2X to 1X. The delay is still half of three clocks. */
+               CHECK((energy(t, 5800, 6650) > 1e-4) == t % 2 && energy(t, 7150, 8050) > 1e-4, "track %d at clock 6 or 7.5", t + 1);
+            else   /* Queued after A01's final step, which already armed all six tracks without swing. */
+               CHECK(energy(t, 11350, 12100) > 1e-4, "late request, track %d starts at clock 12", t + 1);
+         }
+         done(p);
+      }
+   }
+   {  /* Mute a held step, skip the next note and open the track between steps.
+       * It waits for step 3. Step 4 is a note-off. */
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, O(0, MACHINE), 0);
+      set(p, T(0, AMP_DEC), 127);
+      set(p, T(0, AMP_REL), 0);
+      uint8_t b[MX_PATTERN_SIZE];
+      mx_pattern_clear(b);
+      mx_put_mask(b + XP_AMP, 7);
+      mx_put_mask(b + XP_FILT, 7);
+      mx_put_mask(b + XP_LFO, 7);
+      mx_put_mask(b + XP_NONE, 7);
+      mx_put_mask(b + XP_OFF, 8);
+      memset(b + XP_PITCH, 60, 3);
+      pat_send(p, 0, b);
+      set(p, OWN + MUTE, 1);
+      p->reset(p);
+      set(p, OWN + MUTE, 0);   /* flushed before clock 0, with no control frame yet */
+      const Change change[] = {{2048, OWN + MUTE, 1}, {8192, OWN + MUTE, 0}, {-1, 0, 0}};
+      playing = 1;
+      render_changes(p, 0, -1, 0, change);
+      playing = 0;
+      CHECK(energy(0, 250, 1900) > 1e-4 && energy(0, 4000, 10800) < 1e-6, "mute releases step 1, no replay of step 2");
+      CHECK(energy(0, 11500, 16000) > 1e-4 && tail(0) < 1e-5, "step 3 plays, step 4 releases");
+      done(p);
+   }
    {  /* TRANSPOSE */
       const clap_plugin_t *p = create(44100), *q = create(44100);
       static float plain[FRAMES], other[FRAMES];
@@ -1556,6 +1784,7 @@ int main(int argc, char **argv) {
       done(p);
       done(q);
    }
+   arp_clock_test();
    {  /* the arpeggiators */
       const clap_plugin_t *p = create(44100);
       const clap_plugin_state_t *state = p->get_extension(p, CLAP_EXT_STATE);
@@ -1758,16 +1987,173 @@ int main(int argc, char **argv) {
       p->reset(p);
       render(p, 0, 60, 0);
       CHECK(loud() == 0, "another track's channel plays nothing: outputs %x", loud());
+      set(p, T(0, AMP_REL), 0);
       set(p, OWN + EDIT, 0);
       p->reset(p);
       render(p, 0, 60, 0);
       CHECK(loud() == 0x20, "the poly track follows the track shown: outputs %x", loud());
+      note_off(p, 0, 60);
+      render(p, 0, -1, 0);
       set(p, OWN + POLY, 0);
       render(p, 0, -1, 0);
       render(p, 0, 60, 0);
       CHECK(loud() == 0x01, "POLY off: track 1 alone again: outputs %x", loud());
       render(p, 3, 60, 0);
       CHECK(loud() & 0x08, "and track 4: outputs %x", loud());
+      done(p);
+   }
+   {  /* A source change while playing keeps each physical voice and the sound
+       * already on it. New notes take the new source. Releases can arrive on
+       * the original channel even after a second switch, including POLY off. */
+      const clap_plugin_t *p = create(44100), *q = create(44100);
+      for (int i = 0; i < 2; ++i) {
+         const clap_plugin_t *x = i ? q : p;
+         set(x, OWN + ROUTING, 2);
+         set(x, OWN + AUTO, 0);
+         for (int t = 0; t < TRACKS; ++t) {
+            set(x, O(t, MACHINE), 0);
+            set(x, T(t, AMP_DEC), 127);
+            set(x, T(t, AMP_REL), 0);
+         }
+         set(x, T(3, LEVEL), 60);
+         set(x, OWN + EDIT, 1);
+         set(x, OWN + POLY, 1);
+         render(x, 1, 60, 0);
+      }
+      static float held[FRAMES];
+      render(q, 1, -1, 0);
+      memcpy(held, out[5], sizeof held);
+      set(p, OWN + EDIT, 3);
+      render(p, 3, -1, 0);
+      CHECK(loud() == 0x20 && !memcmp(held, out[5], sizeof held), "POLY source change interrupted voice 6: %x", loud());
+      render(p, 3, 67, 0);
+      CHECK(loud() == 0x30 && rms(4) < 0.3 * rms(5), "voice 5 missed the new source level: %g, %g", rms(4), rms(5));
+      note_off(p, 1, 60);
+      render(p, 0, -1, 0);
+      render(p, 0, -1, 0);
+      CHECK(loud() == 0x10, "release on the former source channel: %x", loud());
+      set(p, OWN + EDIT, 0);
+      set(p, OWN + POLY, 0);
+      render(p, 0, 72, 0);
+      CHECK(loud() == 0x11, "POLY off interrupted the held voice: %x", loud());
+      note_off(p, 3, 67);
+      render(p, 0, -1, 0);
+      render(p, 0, -1, 0);
+      CHECK(loud() == 1, "POLY release after returning to mono: %x", loud());
+      set(p, OWN + POLY, 1);
+      render(p, 0, -1, 0);
+      render(p, 0, -1, 0);
+      CHECK(!loud(), "entering POLY kept a mono note: %x", loud());
+      render(p, 0, 72, 0);
+      CHECK(loud(), "the first press of a key held on entry was lost");
+      /* A mono key on the same physical track can share a pitch with the
+       * held POLY key. Neither release should cut off the other. */
+      for (int first = 0; first < 2; ++first) {
+         set(p, OWN + EDIT, 1);
+         set(p, OWN + POLY, 1);
+         set(p, OWN + TR_TRACK + 5, 71);   /* +7 when the last shared key goes */
+         p->reset(p);
+         render(p, 1, 60, 0);
+         set(p, OWN + POLY, 0);
+         render(p, 5, 60, 0);
+         note_off(p, first ? 1 : 5, 60);
+         render(p, 0, -1, 0);
+         CHECK(tail(5) > 1e-3, "overlapping POLY and mono notes cut short, order %d", first);
+         note_off(p, first ? 5 : 1, 60);
+         render(p, 0, -1, 0);
+         CHECK(tail(5) < 1e-4, "overlapping POLY and mono notes stuck, order %d", first);
+      }
+      set(p, OWN + AUTO, 9);
+      set(p, OWN + POLY, 1);
+      p->reset(p);
+      render(p, 1, 60, 0);
+      set(p, OWN + POLY, 0);
+      render(p, 8, 60, 0);
+      note_off(p, 1, 60);
+      note_off(p, 8, 60);
+      render(p, 0, -1, 0);
+      CHECK(tail(1) < 1e-4 && tail(5) < 1e-4, "POLY release lost an AUTO TRACK note-off");
+      done(p);
+      done(q);
+   }
+   {  /* Per-voice PORTAMENTO on the first POLY note, then the physical
+       * track's LEGATO AMP setting with that key held through POLY off. */
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, OWN + AUTO, 0);
+      set(p, O(5, MACHINE), 0);
+      set(p, T(0, AMP_DEC), 127);
+      set(p, T(0, AMP_PORT), 100);
+      int glide[2];
+      for (int always = 0; always <= 1; ++always) {
+         set(p, OWN + POLY, 0);
+         set(p, OWN + PORTA + 5, always);
+         set(p, OWN + PORTA, !always);
+         p->reset(p);
+         render(p, 5, 36, 0);
+         set(p, OWN + POLY, 1);
+         render(p, 0, 84, 0);
+         glide[always] = crossings(5);
+      }
+      CHECK(glide[0] > 3 * glide[1] && glide[0] > 100, "PORT on voice 6: %d crossings, %d ALWAYS", glide[0], glide[1]);
+      set(p, T(0, AMP_PORT), 0);
+      set(p, T(0, AMP_DEC), 30);
+      set(p, T(5, AMP_DEC), 30);
+      set(p, OWN + LEGATO + 5, 0);
+      p->reset(p);
+      render(p, 0, 60, 0);
+      const double first = head(5);
+      set(p, OWN + POLY, 0);
+      render(p, 5, 65, 0);
+      CHECK(first > 1e-3 && head(5) < 0.02 * first, "voice 6 retriggered over a held POLY note: %g, %g", first, head(5));
+      set(p, OWN + LEGATO + 5, 1);
+      render(p, 5, 67, 0);
+      CHECK(head(5) > 0.5 * first, "voice 6 missed the next trigger: %g", head(5));
+      done(p);
+   }
+   {  /* Live POLY keeps FX open, including after a host reset. Switching
+       * back to an instrument alone must not start a note. */
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, OWN + EDIT, 1);
+      for (int t = 0; t < TRACKS; ++t) {
+         set(p, O(t, MACHINE), 0);
+         set(p, T(t, AMP_REL), 0);
+      }
+      set(p, O(1, MACHINE), THRU);
+      set(p, O(1, INPUT), 3);
+      playing = 1;
+      render(p, 0, -1, 1);
+      set(p, OWN + POLY, 1);
+      render(p, 0, -1, 1);
+      for (int t = 0; t < TRACKS; ++t) CHECK(tail(t) > 1e-3, "POLY closed THRU on voice %d", t + 1);
+      p->reset(p);
+      render(p, 0, -1, 1);
+      for (int t = 0; t < TRACKS; ++t) CHECK(tail(t) > 1e-3, "reset closed THRU on voice %d", t + 1);
+      set(p, OWN + EDIT, 2);
+      render(p, 0, -1, 1);
+      for (int t = 0; t < TRACKS; ++t) CHECK(tail(t) < 1e-4, "THRU left a note on voice %d", t + 1);
+      playing = 0;
+      done(p);
+   }
+   {  /* A step continues on its voice after EDIT TRACK and ends on STOP. */
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, O(0, MACHINE), 0);
+      set(p, O(1, MACHINE), 0);
+      set(p, T(0, AMP_DEC), 127);
+      set(p, T(0, AMP_REL), 0);
+      set(p, OWN + POLY, 1);
+      load_notes(p, 16, 60, 67);
+      playing = 1;
+      render(p, 0, -1, 0);
+      set(p, OWN + EDIT, 1);
+      render(p, 0, -1, 0);
+      CHECK(loud() == 0x20, "POLY source change cut a sustained step: %x", loud());
+      playing = 0;
+      render(p, 0, -1, 0);
+      render(p, 0, -1, 0);
+      CHECK(!loud(), "STOP left a note on a previous POLY source: %x", loud());
       done(p);
    }
    {  /* POLY with an arpeggiator four octaves wide: from key 120 its notes pass 127, which the plug-in drops (before 0.14.2 they
@@ -1882,6 +2268,57 @@ int main(int argc, char **argv) {
       p->reset(p);   /* else the level gets there by the knobs' slew */
       render(p, 0, 60, 0);
       CHECK(get(p, T(0, LEVEL)) == 1 && rms(0) < 1e-4, "the same kit at level 1: track 1's level %g, output %g", get(p, T(0, LEVEL)), rms(0));
+      done(p);
+   }
+   {  /* A dump can hold more chord notes than the panel can add, and
+       * mask bits and stored notes need not correspond one for one. */
+      const clap_plugin_t *p = create(44100);
+      const clap_plugin_state_t *state = p->get_extension(p, CLAP_EXT_STATE);
+      static uint8_t b[MX_PATTERN_SIZE], got[MX_PATTERN_SIZE];
+      set(p, OWN + ROUTING, 2);
+      set(p, T(0, AMP_DEC), 127);
+      pat_of(p, 0, b);
+      for (int m = 0; m < 4; ++m) b[(m < 3 ? 0x30 * m : XP_NONE) + 7] = 1;
+      b[XP_PITCH] = 48;
+      b[XP_ARP_MODE] = 1;
+      b[XP_ARP_SPEED] = 1;
+      b[XP_CHORD + 7] = 5;   /* step 3 has a bit but no notes */
+      b[XP_CHORDS] = 9;
+      for (int i = 0; i < 9; ++i) {
+         b[XP_CHORD_LIST + 2*i] = (uint8_t)(2 * (i < 5 ? 49+i : 79+i));
+         b[XP_CHORD_LIST + 2*i+1] = (uint8_t)(i < 7 ? 0 : i == 7 ? 3 : 1);
+      }
+      b[XP_LOCKS-2] = 0x31;   /* unused count bytes with no assigned slots */
+      b[XP_LOCKS-1] = 0x12;
+      pat_send(p, 0, b);
+      pat_of(p, 0, got);
+      CHECK(!memcmp(b, got, sizeof b), "the long chord, unused entries and empty slot count survive a request");
+      Buffer a = {0};
+      clap_ostream_t os = {&a, buf_write};
+      clap_istream_t is = {&a, buf_read};
+      CHECK(state->save(p, &os), "save a long chord");
+      got[XP_CHORDS] = 5;
+      pat_send(p, 0, got);
+      p->reset(p);
+      playing = 1;
+      render(p, 0, -1, 0);
+      const int short_chord = periods(0);
+      playing = 0;
+      render(p, 0, -1, 0);
+      CHECK(state->load(p, &is), "restore a long chord");
+      free(a.data);
+      set(p, OWN + SWING, 13);
+      b[XP_AMOUNT + 3] = 13;
+      pat_of(p, 0, got);
+      CHECK(!memcmp(b, got, sizeof b), "recall and an unrelated SWING edit preserved the chord list");
+      p->reset(p);
+      playing = 1;
+      render(p, 0, -1, 0);
+      /* At SPD 1 and 120 bpm, each high note replaces about six cycles
+       * of a low note with about 44. One high note alone must fail. */
+      CHECK(short_chord > 40 && periods(0) > short_chord + 60,
+            "ARP after recall plays both high notes past the first five: %d vs %d periods", periods(0), short_chord);
+      playing = 0;
       done(p);
    }
    {  /* a pattern's SysEx dump */
@@ -2152,6 +2589,7 @@ int main(int argc, char **argv) {
    }
    ring_timing();
    slide_lists();
+   slide_across_patterns();
    for (int t = 0; t < TRACKS; ++t) {
       const int transfer = t < 2 ? 32 : t == 2 ? 16 : -5;   /* bus delay minus ADC offset */
       timing_test(44100, 67, t, transfer, false);

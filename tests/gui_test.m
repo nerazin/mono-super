@@ -3935,6 +3935,12 @@ int main(int argc, char **argv) {
             mx_put_mask(pat + XP_SLIDE + 8, 0x100);
             mx_put_mask(pat + XP_SWING + 8, 0x2);
             pat[XP_PITCH + 64] = 62;
+            mx_put_mask(pat + XP_CHORD + 8, 1);
+            pat[XP_CHORDS] = 7;
+            for (int j = 0; j < 7; ++j) {
+               pat[XP_CHORD_LIST + 2*j] = (uint8_t)((64+j)*2);
+               pat[XP_CHORD_LIST + 2*j+1] = 1 << 6;
+            }
             pat[XP_ARP_MODE + 1] = 2;
             pat[XP_TR_TRACK + 1] = 5;
             mx_put_mask(pat + XP_AMP + 8 * 5, 0x8);
@@ -3969,6 +3975,8 @@ int main(int argc, char **argv) {
             CHECK(val(OWN + SU_PER * 3 + SU_MACHINE) == 2 && val(3 * 256 + 17) == 99 && val(OWN + SU_PORTA + 3) == 1 - porta, "and its machine, pages and trig settings");
             CHECK(lock(3, 0, 16) == 40, "and its lock");
             CHECK(pat[XP_LOCKS + 3*64] == 50, "track paste rounded the original LFO position");
+            CHECK(pat[XP_CHORDS] == 14 && pat[XP_CHORD_LIST + 26] == 140 && pat[XP_CHORD_LIST + 27] == (3 << 6),
+                  "track paste lost the end of a long chord");
             {
                NSData *pasted = saveSuper();
                const int edits = undoSteps;
@@ -3977,6 +3985,26 @@ int main(int argc, char **argv) {
                stepCmd(V, sel_registerName("pasteStep:"), 14);
                CHECK(image() && pat[XP_LOCKS + 3*64 + 14] == 50 && undoSteps == edits+1,
                      "step paste rounded WAVE or lost the undo step");
+               CHECK(pat[XP_CHORDS] == 21 && pat[XP_CHORD_LIST + 40] == 140 && pat[XP_CHORD_LIST + 41] == (3 << 6 | 14),
+                     "step paste lost the end of a long chord");
+               {  /* CH1 stores the two extra notes of the copied row. A
+                   * damaged row must be rejected before undo touches the step. */
+                  const uint8_t row[] = {'C','H','1',1,0,3,0,2,69,70};
+                  NSRange loc = [pasted rangeOfData:[NSData dataWithBytes:row length:sizeof row] options:0 range:NSMakeRange(0, pasted.length)];
+                  CHECK(loc.location != NSNotFound, "missing copied chord in the snapshot");
+                  NSData *before = saveSuper();
+                  for (int i = 0; i < 3; ++i) {
+                     NSMutableData *bad = [pasted mutableCopy];
+                     uint8_t *r = (uint8_t *)bad.mutableBytes + loc.location;
+                     if (i == 0) r[6] = 4;    /* no first five notes on step 5 */
+                     if (i == 1) r[7] = 123;  /* too many extra notes */
+                     if (i == 2) r[8] = 128;  /* pitch outside MIDI */
+                     SuperReader reader = {bad.bytes, bad.length};
+                     const clap_istream_t stream = {&reader, readSuper};
+                     CHECK(!((const clap_plugin_state_t *)P->get_extension(P, CLAP_EXT_STATE))->load(P, &stream)
+                           && [before isEqualToData:saveSuper()], "corrupt chord row %d changed the project", i);
+                  }
+               }
                /* A copied byte belongs to that lock. Deleting the lock and
                 * creating a new one in the same list entry must forget it. */
                void (*edit)(id, SEL, int, uint64_t, int) = (void (*)(id, SEL, int, uint64_t, int))objc_msgSend;
@@ -3991,11 +4019,15 @@ int main(int argc, char **argv) {
                restoreSuper(pasted);
                CHECK(image() && pat[XP_LOCKS + 3*64] == 50 && pat[XP_LOCKS + 3*64 + 14] == 0xff,
                      "restoring the track paste lost the LFO slide position");
+               CHECK(pat[XP_CHORDS] == 14 && pat[XP_CHORD_LIST + 26] == 140 &&
+                     mx_mask(pat + XP_CHORD + 8*3) == 1, "restore lost the long chord or kept the later step paste");
                undoSteps = edits;
             }
             choose(1, @"Copy Melody");
             choose(5, @"Paste Melody from Track 2");
             CHECK(undoSteps == 2 && !strcmp(undoName, "Paste Melody"), "MELODY pasted: %d, %s", undoSteps, undoName);
+            CHECK(image() && pat[XP_CHORDS] == 21 && pat[XP_CHORD_LIST + 40] == 141 && pat[XP_CHORD_LIST + 41] == 64,
+                  "melody paste lost the end of a long chord");
             CHECK(image() && mx_mask(pat + XP_AMP + 8 * 5) == 0x101 && pat[XP_PITCH + 64 * 5] == 62 && !mx_mask(pat + XP_SLIDE + 8 * 5) && !mx_mask(pat + XP_SWING + 8 * 5) &&
                   !pat[XP_ARP_MODE + 5] && !pat[XP_TR_TRACK + 5], "track 6: track 2's trigs and notes, its own locks' companions cleared");
             CHECK(lock(5, 3, 8) == -1 && lock(5, 0, 16) == -1 && val(OWN + SU_PER * 5 + SU_MACHINE) == machine6, "track 6: no lock, its own or track 2's; its machine stays");
@@ -4507,22 +4539,27 @@ int main(int argc, char **argv) {
       for (int t=0;t<6;t++) CHECK(val(t*256+P_LEVEL) == (t==2 ? 64 : 127), "track %d's stored level changed",t);
       setp(POLY,1); key(-1,NO);
       key(0,YES); key(127,YES);
-      CHECK(pitch(5) == 0 && pitch(4) == 127, "lost bottom or top MIDI note");
+      CHECK(pitch(4) == 0 && pitch(3) == 127, "POLY re-entry lost the free order or a MIDI endpoint");
       key(0,NO); key(127,NO);
       P->reset(P); key(-1,NO);
       setp(OWN+SU_TR_TRACK+2,76); key(-1,NO); key(60,YES);
       CHECK(pitch(5) == 72, "POLY pitch ignored transpose: %d",pitch(5));
       click(16+188*4+75,484); P->on_main_thread(P); V = W.contentView.subviews.firstObject;
       key(-1,NO);
-      CHECK(val(EDIT) == 4 && pitch(5) == -1 && rectHash(count) == idle, "track change left held notes");
+      CHECK(val(EDIT) == 4 && pitch(5) == 72 && rectHash(count) != idle, "track change lost the held note");
       key(61,YES);
-      CHECK(pitch(5) == 61, "new source's first voice");
+      CHECK(pitch(4) == 73 && pitch(5) == 72, "a source change alone recomputed TRANSPOSE");
+      key(60,NO);
+      CHECK(pitch(4) == 73 && pitch(5) == -1, "old key did not release its own voice");
+      setp(OWN+SU_TR_TRACK+4,65); key(-1,NO); key(62,YES);
+      CHECK(pitch(3) == 63 && pitch(4) == 73, "transpose edit missed a free voice or retuned a held note");
+      key(62,NO);
       [V performSelector:NSSelectorFromString(@"toggleExtended:") withObject:nil]; pump();
       click(462,454); flush();
       const int cd = OWN + 4*SU_PER + SU_OUT_CD;
       CHECK(val(X+cd) == 1 && val(cd) == 0 && editedParam == X+cd, "shared OUT missed Extended automation lane");
       P->stop_processing(P); pump();
-      CHECK(pitch(5) == -1, "stop left notes held");
+      CHECK(pitch(4) == -1 && pitch(5) == -1, "stop left notes held");
       P->reset(P); P->deactivate(P);
       g->destroy(P); V = nil; [W close]; P->destroy(P); superState = false;
    }

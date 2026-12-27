@@ -447,7 +447,8 @@ static int mt_step_locks(uint8_t on[7], const int8_t lock[MT_LOCKS], int amp, in
  * held: the notes the sequencer holds, oldest first, updated. midi: the pitches MIDI in holds. Returns how many. */
 enum { MT_TRIG_AMP = 1, MT_TRIG_FILT = 2, MT_TRIG_LFO = 4, MT_TRIG_OFF = 8, MT_TRIG_NONE = 0x40 };
 enum { MT_MSG_ON, MT_MSG_OFF, MT_MSG_PITCH, MT_MSG_TRIGS, MT_MSG_RELEASE };
-enum { MT_CHORD = 5, MT_HELD = 1 + MT_CHORD };
+/* Each physical track has 128 three-byte note slots, root included. */
+enum { MT_CHORD = 127, MT_HELD = 1 + MT_CHORD };
 typedef struct { uint8_t kind, a; } MtMsg;
 static int mt_step_msgs(unsigned bits, int pitch, const uint8_t chord[MT_CHORD], int poly, const uint8_t midi[128],
                         uint8_t held[MT_HELD], int *nheld, MtMsg out[4 * MT_HELD]) {

@@ -36,8 +36,8 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_32_0
-#define MTBulkView MonoSuperBulkView_0_32_0
+#define MTEditorView MonoSuperEditorView_0_32_1
+#define MTBulkView MonoSuperBulkView_0_32_1
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_SIZE, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
@@ -2263,7 +2263,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
    mt_ui_copy_lists(_p, q, step, 1, &_ui->clip_list);
    _ui->clip_bits = (int)[self bits:step];
    _ui->clip_pitch = atomic_load_explicit(&q->pitch[step], memory_order_relaxed);
-   for (int c = 0; c < UI_CHORD; ++c) _ui->clip_chord[c] = atomic_load_explicit(&q->chord[step][c], memory_order_relaxed);
+   mt_ui_chord(q, step, _ui->clip_chord);
    for (int id = 0; id < UI_LOCKS; ++id) _ui->clip_lock[id] = atomic_load_explicit(&q->lock[step][id], memory_order_relaxed);
 }
 /* Replaces the step: its trigs, pitch, chord and every lock, as the unit's NOTE COPY. */
@@ -2273,7 +2273,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
    for (int id = 0; id < UI_LOCKS; ++id) atomic_store_explicit(&q->lock[step][id], _ui->clip_lock[id], memory_order_relaxed);
    [self setBits:(unsigned)_ui->clip_bits step:step];
    atomic_store_explicit(&q->pitch[step], (uint8_t)_ui->clip_pitch, memory_order_relaxed);
-   for (int c = 0; c < UI_CHORD; ++c) atomic_store_explicit(&q->chord[step][c], _ui->clip_chord[c], memory_order_relaxed);
+   mt_ui_set_chord(q, step, _ui->clip_chord, UI_CHORD_MAX);
    mt_ui_pattern_changed(_p, "Paste Step");
 }
 - (void)setBits:(unsigned)b step:(int)step {
@@ -2321,10 +2321,9 @@ static BOOL rhythmValue(NSString *input, double *value) {
             held ? C(LOCK, 1) : [self keysReach] ? C(TEXT, 1) : C(MUTED, 1), NSTextAlignmentCenter);
    if (pitch != UI_NO_PITCH) {   /* the step's note, under its key */
       char t[12];
-      int chord = 0;
-      while (chord < UI_CHORD && atomic_load_explicit(&[self pat]->chord[step][chord], memory_order_relaxed) != UI_NO_PITCH) ++chord;
+      const int chord = mt_ui_chord([self pat], step, NULL);
       snprintf(t, sizeof t, chord ? "%s%d+%d" : "%s%d", kNotes[pitch % 12], pitch / 12 - 1, chord);   /* +2: a chord's two more notes */
-      drawText(t, NSMakeRect(pad.origin.x, pad.origin.y + 24, pad.size.width, 12), 9, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentCenter);
+      drawText(t, NSMakeRect(pad.origin.x, pad.origin.y + 24, pad.size.width, 12), chord >= 100 ? 8 : 9, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentCenter);
    }
    const int note = [self noteLevel:step];
    if (note) fillRound(NSMakeRect(cx - 21, c->r.origin.y + 75, 42, 3), 1.5, C(NOTE, note / 16.0));
@@ -2843,7 +2842,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
       const int t = [self stepOf:c->id];
       const unsigned pages = [self stepPages:t];
       h = mix(mix(mix(mix(mix(h, t), [self bits:t]), atomic_load_explicit(&[self pat]->pitch[t], memory_order_relaxed)), atomic_load_explicit(&[self pat]->chord[t][0], memory_order_relaxed)), pages);
-      for (int c = 1; c < UI_CHORD; ++c) h = mix(h, atomic_load_explicit(&[self pat]->chord[t][c], memory_order_relaxed));
+      h = mix(h, mt_ui_chord([self pat], t, NULL));
       h = mix(mix(h, [self held] >> c->id & 1), _heldLatch >> c->id & 1);
       h = mix(mix(mix(h, [self playing] == t), [self keysReach]), t >= [self length]);
       return mix(mix(h, pages ? [self pulseLevel] : 0), [self noteLevel:t]);
@@ -3347,7 +3346,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
       }
       [self setBits:0x47 step:t];
       atomic_store_explicit(&q->pitch[t], (uint8_t)key, memory_order_relaxed);
-      for (int c = 0; c < UI_CHORD; ++c) atomic_store_explicit(&q->chord[t][c], UI_NO_PITCH, memory_order_relaxed);
+      mt_ui_set_chord(q, t, NULL, 0);
       added = YES;
    }
    _edited |= [self held];   /* letting go is no tap */
