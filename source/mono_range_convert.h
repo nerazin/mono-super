@@ -266,8 +266,10 @@ static bool xr_prepare(Super *u) {
    if (u->other) return true;
    SuOther *other = malloc(sizeof *other);
    if (!other) return false;
+   su_kit_enter(u);
    other->kit = u->kit_at;
    memcpy(other->image, u->kit_now, MX_KIT_SIZE);
+   su_kit_leave(u);
    xr_seed(u, other, !su_slot(u));
    u->other = other;
    return true;
@@ -316,18 +318,23 @@ static bool xr_switch(Super *u, uint8_t mode) {
       xr_seed(u, NULL, 1);
    }
    SuOther *other = u->other;
-   uint8_t image[MX_KIT_SIZE], kit = u->kit_at;
-   memcpy(image, u->kit_now, sizeof image);
-   memcpy(u->kit_now, other->image, sizeof image);
-   memcpy(other->image, image, sizeof image);
-   u->kit_at = other->kit;
-   other->kit = kit;
    /* The editor, live recorder and SysEx all see the same active pattern.
     * Exchange the playing patterns last, without allocating on the audio thread. */
    int cur[SU_TRACKS];
    for (int t = 0; t < SU_TRACKS; ++t) cur[t] = atomic_load(&u->track[t]->ui.cur);
    for (int i = 1; i <= UI_PATTERNS; ++i) {
-      if (i == UI_PATTERNS) atomic_store(&u->changing_ranges, true);
+      if (i == UI_PATTERNS) {
+         su_kit_enter(u);
+         atomic_store(&u->changing_ranges, true);
+         atomic_store(&u->kit_loaded, false);
+         uint8_t image[MX_KIT_SIZE], kit = u->kit_at;
+         memcpy(image, u->kit_now, sizeof image);
+         memcpy(u->kit_now, other->image, sizeof image);
+         memcpy(other->image, image, sizeof image);
+         u->kit_at = other->kit;
+         other->kit = kit;
+         su_kit_leave(u);
+      }
       for (int t = 0; t < SU_TRACKS; ++t) {
          Plugin *s = u->track[t];
          const int k = (cur[t] + i) % UI_PATTERNS;
@@ -354,10 +361,12 @@ static bool xr_switch(Super *u, uint8_t mode) {
    for (int t = 0; t < SU_TRACKS; ++t) {
       Plugin *s = u->track[t];
       su_select_machine(s, (int)lrint(su_value(u, SU_PER*t + SU_MACHINE)));
+      su_kit_lists(s, su_slot(u), u->kit_now + XK_PAGES + XK_PER*t + P_LFO);
       xr_show_mod(s);
       xr_recall_locks(s);
    }
    atomic_store(&u->pat_told, 0);
+   atomic_store(&u->pat_played, atomic_load(&u->track[0]->ui.cur));
    atomic_store(&u->pat_fresh, true);
    atomic_store(&u->scene_fresh, true);
    atomic_store(&u->joy_fresh, true);

@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.32.1"
+#define MT_VERSION "0.32.2"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -237,8 +237,12 @@ typedef struct {
    bool settled, quick, reload;       /* quick: assigned by POLY, so the machine starts from its init */
    int index, machine;                /* physical track and the last machine sent to it */
    uint32_t reload_lfo;               /* LFO settings due at the next slew */
-   uint64_t keep;                     /* after a POLY change: sound settings held until a note or an edit */
+   uint64_t keep;                     /* controls held through a kit or POLY change, until a note or edit */
+   bool kit_wait;                     /* the old machine still owns this physical track */
+   int sounding;                      /* machine selected by the last note, even between frames */
+   uint8_t env[5];                    /* MULTI ENV words on the physical track */
    bool gate;                         /* a MIDI note started the AMP, so its release ends it */
+   bool seq_amp;                      /* an AMP trig without a note, released on stop or seek */
    /* the keys held, in the order pressed; the note sounding; the frame's news */
    int held[128], nheld, note;        /* note -1: none yet, so start_note */
    int vel, key;                      /* KIT ASSIGN's controllers: the last note-on's velocity, the note sounding (0 until one) */
@@ -261,6 +265,7 @@ typedef struct {
    struct Plugin *owner;
    int slot;
    _Atomic int machine;
+   _Atomic uint8_t kit_list[3][5];    /* exact list positions from the working kit */
    _Atomic uint64_t value[NPARAM];
    _Atomic double mod[NPARAM];
    _Atomic uint8_t ui_flag[NPARAM];
@@ -272,7 +277,8 @@ typedef struct Plugin {
    clap_plugin_t plugin;
    const clap_host_t *host;
    struct Plugin *next;               /* the process's other instances (main thread) */
-   int machine;
+   _Atomic int machine;
+   _Atomic bool assigned;             /* an explicit machine choice overrides a pending kit */
    int base;                          /* SUPER's track: what its parameter ids start at for the host */
    void *super;                       /* and the SUPER it is in */
    _Atomic int start_note;            /* the track's note until one is played */
@@ -302,7 +308,7 @@ typedef struct Plugin {
    int bend;                          /* the pitch bend's top 8 bits, 128 at the centre */
    double tempo, rate;
    MtAlloc alloc;
-   double before[P_LEVEL + 1];        /* controls at the last POLY change */
+   double before[P_LEVEL + 1];        /* controls at the last kit or POLY change */
    bool poly_held[128];               /* POLY: pitches held, through MIDI in (0x2bc018) or by the sequencer */
    uint8_t seq_held[MT_HELD];         /* the notes the sequencer holds, oldest first (0x2ab51c) */
    bool host_down[128];               /* the host's keys down, for the editor's chords */
@@ -472,6 +478,16 @@ static int32_t lock_word(int id, double v) {
 static int lfo_entry(int k, int raw) {
    return lfo_size[k] ? (raw * lfo_size[k]) >> 7 : raw;
 }
+/* Several kit bytes address the same item. A modulation of that item
+ * starts at its original byte, just like a slide between list locks. */
+static int kit_lfo(const MtKnobs *bank, int l, int k) {
+   const double x = knob_at(bank, P_LFO + 8*l + k);
+   if (k < 5) {
+      const int raw = atomic_load_explicit(&bank->kit_list[l][k], memory_order_relaxed);
+      if (raw < 128 && lfo_entry(k, raw) == x) return raw;
+   }
+   return lfo_raw(k, x);
+}
 static int lock_byte(const Plugin *s, int pat, int step, int id, int value) {
    if (value < 0 || id < P_LFO || id >= P_LEVEL) return value;
    const int l = (id - P_LFO) / 8, k = (id - P_LFO) % 8;
@@ -617,13 +633,15 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
       mod[p] = mod_word(p, atomic_load_explicit(&bank->mod[p], memory_order_relaxed));
       any |= mod[p] != 0;
    }
-   const bool assign = v->settled && v->machine != s->machine;
-   v->machine = s->machine;
+   const int machine = v->kit_wait && !remapped ? v->sounding : atomic_load_explicit(&s->machine, memory_order_relaxed);
+   const bool assign = v->settled && v->machine != machine;
+   v->sounding = v->machine = machine;
+   if (remapped) v->kit_wait = v->reload = false;
    const bool load = !s->super && v->reload && (v->pending & PEND_ON);
-   const bool take_sound = !v->settled || remapped || assign || load;
+   const bool take_sound = !v->settled || remapped || (assign && !v->kit_wait) || load;
    if (take_sound) v->keep = 0;
    v->reload_lfo &= take_sound ? 0 : h->lfo_wait;
-   /* On a running POLY change each physical track keeps its current sound until
+   /* On a kit or POLY change each physical track keeps its current sound until
     * its next note. Edits and locks still reach the controls they touch. */
    if (v->keep) {
       for (int id = 0; id <= P_LEVEL; ++id)
@@ -639,7 +657,7 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
          const MtSlide *slide = &s->slide[id];
          const int active = atomic_load_explicit(&s->ui.active[id], memory_order_relaxed);
          const bool same = active >= 0 && lfo_entry(k, slide->raw) == active;
-         const int raw = same ? slide->raw : lfo_raw(k, active >= 0 ? active : knob_at(bank, id));
+         const int raw = same ? slide->raw : active >= 0 ? lfo_raw(k, active) : kit_lfo(bank, l, k);
          if ((v->reload_lfo >> (8*l + k) & 1) && !same && raw == h->lfo_target[l][k]) continue;
          mt_host_lfo_target(h, l, k, raw, same && slide->clocked && !take_sound);
       }
@@ -658,8 +676,8 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
    h->word[W_RECIP] = 0x800000 / tick;
    h->word[W_PITCH] = pitch_word(s, v);
    h->word[W_MTUNE] = mf_master_tune((int)lrint(clamp(knob_at(bank, P_MTUNE) * 10, 4000, 4999)));
-   h->word[W_ROUTE] = 1 | (MT_FX(s->machine) ? MT_INP_AB : 0) | (knob_at(bank, P_LPKEY) >= 0.5 ? MT_LP_KEY : 0) | (knob_at(bank, P_HPKEY) >= 0.5 ? MT_HP_KEY : 0);
-   *init = (VoiceInit){.start = start, .quick = v->quick, .machine = s->machine,
+   h->word[W_ROUTE] = 1 | (MT_FX(machine) ? MT_INP_AB : 0) | (knob_at(bank, P_LPKEY) >= 0.5 ? MT_LP_KEY : 0) | (knob_at(bank, P_HPKEY) >= 0.5 ? MT_HP_KEY : 0);
+   *init = (VoiceInit){.start = start, .quick = v->quick, .machine = machine,
                       .pitch = h->word[W_PITCH], .dtim = h->knob[24 + 3], .tick = tick};
    const unsigned news = v->pending;
    h->word[W_NOTE] = news & PEND_ON ? 0x81 : news & PEND_OFF ? 0x02 : 0;
@@ -704,7 +722,7 @@ static void control_frame(Plugin *s, Voice *v, VoiceInit *init, uint8_t ranges) 
    if (s->queued)
       for (int id = 0; id < MT_LOCKS; ++id) {
          if (s->queue[id] == QUEUE_NONE) continue;
-         const int32_t word = id >= P_LFO && s->queue[id] >= 0 ? (int32_t)s->slide[id].raw << 16
+         const int32_t word = id >= P_LFO ? (s->queue[id] >= 0 ? s->slide[id].raw : kit_lfo(bank, (id-P_LFO)/8, (id-P_LFO)%8)) << 16
             : lock_word(id, s->queue[id] >= 0 ? s->queue[id] : knob_at(bank, id));
          mt_host_lock(h, id, word);
          if (id >= P_LFO) lfos |= 1u << ((id - P_LFO) / 8);
@@ -857,7 +875,7 @@ static void reset(Plugin *s) {
    }
    for (int i = 0; i < MT_VOICES; ++i) {
       Voice *v = &s->voice[i];
-      v->settled = v->quick = v->reload = v->gate = false;
+      v->settled = v->quick = v->reload = v->kit_wait = v->gate = v->seq_amp = false;
       v->keep = 0;
       v->reload_lfo = 0;
       v->nheld = 0;
@@ -915,6 +933,7 @@ static double su_swing(void *super, const Plugin *s, int k, int step);   /* how 
  * LFO words come from the physical source track's raw targets. After a
  * source change it can still have the previous sound until it too plays.
  * The next slew moves those words towards the new targets. */
+static void su_reload_kit(Plugin *s, Voice *v);
 static void reload_sound(Plugin *s, Voice *v) {
    const MtKnobs *bank = knobs(s);
    const Voice *from = &s->voice[0];
@@ -922,6 +941,8 @@ static void reload_sound(Plugin *s, Voice *v) {
    v->keep = 0;
    v->reload_lfo = 0;
    v->reload = false;
+   if (v->kit_wait) su_reload_kit(s, v);
+   v->kit_wait = false;
    for (int id = 0; id < MT_KNOBS; ++id) {
       const double x = active_or(bank, id);
       const bool old = id >= P_AMP && (from->keep >> id & 1) && s->queue[id] == QUEUE_NONE && x == s->before[id];
@@ -932,13 +953,14 @@ static void reload_sound(Plugin *s, Voice *v) {
       for (int k = 0; k < 8; ++k) {
          const int id = P_LFO + 8*l + k;
          const double x = active_or(bank, id);
+         const int raw = atomic_load_explicit(&s->ui.active[id], memory_order_relaxed) >= 0 ? lfo_raw(k, x) : kit_lfo(bank, l, k);
          if (!(from->keep >> id & 1) || s->queue[id] != QUEUE_NONE || x != s->before[id]) {
-            mt_host_lfo_target(h, l, k, lfo_raw(k, x), 0);
+            mt_host_lfo_target(h, l, k, raw, 0);
             continue;
          }
          const unsigned bit = 1u << (8*l + k);
          h->raw[l][k] = from->cpu.lfo_wait & bit ? from->cpu.lfo_target[l][k] : from->cpu.raw[l][k];
-         mt_host_lfo_target(h, l, k, lfo_raw(k, x), 1);
+         mt_host_lfo_target(h, l, k, raw, 1);
          v->reload_lfo |= bit;
       }
    h->level = h->word[W_LEVEL] = (int32_t)lrint(clamp(knob_at(bank, P_LEVEL), 0, 127) * 65536.0);
@@ -956,7 +978,7 @@ static void voice_on(Plugin *s, Voice *v, int key, int vel, unsigned trigs) {
       if (trigs & PEND_FILT) p = (p & ~(unsigned)PEND_FILT) | (r & M6_FILT ? PEND_FILT : 0u);
       if (trigs & PEND_LFO) p = (p & ~(unsigned)PEND_LFO) | (r & M6_LFO ? PEND_LFO : 0u);
       v->pending = p;
-      if ((trigs & PEND_ON) && (r & M6_AMP)) v->gate = true;
+      if ((trigs & PEND_ON) && (r & M6_AMP)) { v->gate = true; v->seq_amp = false; }
       return;
    }
    for (int i = 0; i < v->nheld; ++i)
@@ -1009,8 +1031,11 @@ static void note_on(Plugin *s, int key, int vel) {
    note_play(s, key, vel, midi_trigs(s));
 }
 static void note_off(Plugin *s, int key);
-static void host_off(Plugin *s, int key) {
+static void host_release(Plugin *s, int key) {
    if (s->host_down[key]) { s->host_down[key] = false; --s->host_ndown; }
+}
+static void host_off(Plugin *s, int key) {
+   host_release(s, key);
    note_off(s, key);
 }
 static void note_off(Plugin *s, int key) {
@@ -1201,8 +1226,11 @@ static void seq_msg(Plugin *s, MtMsg m) {
       const int note = s->super ? su_seq_pitch(s->super, s, m.a) : m.a;
       if (note >= 0) v->note = note;
    } break;
-   case MT_MSG_TRIGS: voice_trig(v, (m.a & MT_TRIG_AMP ? PEND_ON : 0u) | (m.a & MT_TRIG_FILT ? PEND_FILT : 0u) | (m.a & MT_TRIG_LFO ? PEND_LFO : 0u)); break;
-   default: v->pending = (v->pending & ~(unsigned)PEND_ON) | PEND_OFF; v->gate = false; break;
+   case MT_MSG_TRIGS:
+      if (s->super && (m.a & MT_TRIG_AMP)) v->seq_amp = true;
+      if ((m.a & MT_TRIG_AMP) && v->kit_wait) reload_sound(s, v);
+      voice_trig(v, (m.a & MT_TRIG_AMP ? PEND_ON : 0u) | (m.a & MT_TRIG_FILT ? PEND_FILT : 0u) | (m.a & MT_TRIG_LFO ? PEND_LFO : 0u)); break;
+   default: v->pending = (v->pending & ~(unsigned)PEND_ON) | PEND_OFF; v->gate = v->seq_amp = false; break;
    }
 }
 /* The playhead reaches a step (0x234062, its messages sent as 0x23901e sends them): its locks, then its notes and trigs,
@@ -1287,10 +1315,12 @@ static void seq_timer(Plugin *s, bool tick) {
 }
 
 /* Runs clock c. placed: as at a start or a jump, which take the pattern asked for at once. */
+static void su_placed(void *super, Plugin *s);
 static void seq_run(Plugin *s, int64_t c, bool placed) {
    if (placed) {
       atomic_store(&s->lock_steps, 0);
       pat_play(s, pat_wanted(s));
+      if (s->super) su_placed(s->super, s);
       mt_seq_at(&s->seq, c, pat_length(pat_now(s)), playing_speed(s, pat_now(s)));
       s->seq_step = s->seq.step;
       s->seq_again = false;
@@ -1337,10 +1367,10 @@ static void seq_run(Plugin *s, int64_t c, bool placed) {
    for (int id = 0; id < MT_LOCKS; ++id) {   /* the slides move a clock: the knob's target, which the word follows by the slew (0x23ada6) */
       int v = mt_slide_clock(&s->slide[id]);
       if (v < 0) continue;
+      /* The control frame writes a queued step lock after this clock.
+       * Its target stays put until the next clock moves the slide. */
+      if (s->queue[id] != QUEUE_NONE) continue;
       if (id >= P_LFO) {
-         /* A queued step lock writes the target again in the frame
-          * routine, after this clock. Its value wins on that frame. */
-         if (s->queue[id] != QUEUE_NONE) continue;
          s->slide[id].raw = (uint8_t)v;
          s->slide[id].clocked = 1;
          v = lfo_entry((id-P_LFO)%8, v);
@@ -1401,8 +1431,11 @@ static void seq_stop(Plugin *s) {
       const int key = s->seq_held[--s->seq_nheld];
       if (s->super) su_seq_note(s->super, s, key, 0); else note_off(s, key);
    }
+   Voice *v = &s->voice[0];
+   if (v->seq_amp && !v->gate) v->pending = PEND_OFF;
+   v->seq_amp = false;
    for (int id = 0; id < MT_LOCKS; ++id)
-      if (s->lock_on[id >> 3] >> (id & 7) & 1) {
+      if ((s->lock_on[id >> 3] >> (id & 7) & 1) || atomic_load_explicit(&s->ui.active[id], memory_order_relaxed) >= 0) {
          s->queue[id] = QUEUE_KIT;
          s->queued = true;
          atomic_store_explicit(&s->ui.active[id], -1, memory_order_relaxed);
@@ -1410,6 +1443,7 @@ static void seq_stop(Plugin *s) {
    memset(s->lock_on, 0, sizeof s->lock_on);
    atomic_store(&s->lock_steps, 0);
    s->swing_step = s->early_step = -1;
+   s->seq_again = s->swing_timer = false;
    memset(s->slide, 0, sizeof s->slide);
    s->seq_clock = SEQ_STOPPED;
    atomic_store_explicit(&s->ui.step, -1, memory_order_relaxed);
@@ -1611,10 +1645,18 @@ static void follow_tempo(Plugin *s, const clap_event_transport_t *tr) {
    if (changed) texts_changed(s);
 }
 
+static void rec_stop(Plugin *s) {
+   if (atomic_exchange_explicit(&s->ui.rec, false, memory_order_relaxed)) {
+      atomic_store(&s->rec_ended, true);
+      if (s->host->request_callback) s->host->request_callback(s->host);
+   }
+}
+
 /* What a process call does before its frames: the tempo, the texts due, a loaded pattern, a stop. Whether the host plays, and
  * where. */
 static bool process_begin(Plugin *s, const clap_process_t *pr, double *at, double *step) {
-   s->tempo = pr->transport && (pr->transport->flags & CLAP_TRANSPORT_HAS_TEMPO) && isfinite(pr->transport->tempo) ? pr->transport->tempo : 120.0;
+   s->tempo = pr->transport && (pr->transport->flags & CLAP_TRANSPORT_HAS_TEMPO) && isfinite(pr->transport->tempo)
+      && pr->transport->tempo > 0 && pr->transport->tempo < 2.5*s->rate ? pr->transport->tempo : 120.0;
    follow_tempo(s, pr->transport);
    s->text_wait -= s->text_wait < pr->frames_count ? s->text_wait : pr->frames_count;
    if (!s->text_wait && atomic_exchange_explicit(&s->text_due, false, memory_order_relaxed)) {
@@ -1632,10 +1674,7 @@ static bool process_begin(Plugin *s, const clap_process_t *pr, double *at, doubl
    *at = playing ? (double)tr->song_pos_beats / (double)CLAP_BEATTIME_FACTOR : 0.0;
    *step = s->tempo / (60.0 * s->rate);
    if (!playing && s->seq_clock != SEQ_STOPPED) {
-      if (atomic_exchange_explicit(&s->ui.rec, false, memory_order_relaxed)) {   /* STOP ends live recording */
-         atomic_store(&s->rec_ended, true);
-         if (s->host->request_callback) s->host->request_callback(s->host);
-      }
+      rec_stop(s);
       seq_stop(s);
    }
    seq_pattern(s);   /* stopped, a change that waited happens */
@@ -2359,21 +2398,28 @@ static bool put(const clap_ostream_t *st, const uint8_t *b, uint64_t size) {
    }
    return true;
 }
+/* Capture all six sets of values together before writing to a host stream.
+ * A kit change during a slow write must not mix two machine identities. */
+typedef struct { int machine, start; double value[NPARAM]; } MtSaved;
+static void state_knobs(const Plugin *s, MtSaved *copy) {
+   copy->machine = s->machine;
+   copy->start = atomic_load_explicit(&s->start_note, memory_order_relaxed);
+   for (int i = 0; i < NPARAM; ++i) copy->value[i] = value(s, i);
+}
 /* A preset holds no editor size and no KEYBOARD CAPTURE: what is loaded from one opens as it would. */
-static bool state_save_for(const clap_plugin_t *p, const clap_ostream_t *st, uint32_t context) {
-   const Plugin *s = p->plugin_data;
+static bool state_write(const Plugin *s, const clap_ostream_t *st, uint32_t context, const MtSaved *copy) {
    uint8_t buf[STATE_V8] = {0};
-   const bool zero = MT_FX(s->machine) && !atomic_load_explicit(&s->start_note, memory_order_relaxed), off = s->keys_off && context != CLAP_STATE_CONTEXT_FOR_PRESET;
+   const bool zero = MT_FX(copy->machine) && !copy->start, off = s->keys_off && context != CLAP_STATE_CONTEXT_FOR_PRESET;
    bool v11 = false;   /* the step model of 0.22.0: older versions cannot hold it */
    for (int k = 0; k < UI_PATTERNS && !v11; ++k) v11 = !pat_old(&s->ui.pat[k]);
    bool many = v11;
-   for (int i = P_BANK; i < NPARAM; ++i) many |= value(s, i) != def_of(s->machine, i);
+   for (int i = P_BANK; i < NPARAM; ++i) many |= copy->value[i] != def_of(copy->machine, i);
    for (int k = 1; k < UI_PATTERNS && !many; ++k) many = pat_has(&s->ui.pat[k]);
    const int count = many ? NPARAM : P_BANK;
-   memcpy(buf, machines[s->machine].magic, 4);
+   memcpy(buf, machines[copy->machine].magic, 4);
    buf[7] = v11 ? 11 : many ? 10 : off ? 8 : zero ? 7 : 6;
    for (int i = 0; i < count; ++i)
-      for (int b = 0; b < 8; ++b) buf[8 + 8 * i + b] = (uint8_t)(to_bits(value(s, i)) >> (8 * b));
+      for (int b = 0; b < 8; ++b) buf[8 + 8 * i + b] = (uint8_t)(to_bits(copy->value[i]) >> (8 * b));
    for (int k = 0; k < 2 && s->ui.pin >= 0 && !s->ui.pin_steps; ++k) {   /* where a pin only hovers, what it was is saved */
       const int id = P_LFO + 8 * s->ui.pin + k;
       for (int b = 0; b < 8; ++b) buf[8 + 8 * id + b] = (uint8_t)(to_bits(s->ui.pin_kit[k]) >> (8 * b));
@@ -2404,6 +2450,11 @@ static bool state_save_for(const clap_plugin_t *p, const clap_ostream_t *st, uin
       if (!put(st, one, 1 + (v11 ? PAT11 : PAT_BYTES))) return false;
    }
    return true;
+}
+static bool state_save_for(const clap_plugin_t *p, const clap_ostream_t *st, uint32_t context) {
+   MtSaved copy;
+   state_knobs(p->plugin_data, &copy);
+   return state_write(p->plugin_data, st, context, &copy);
 }
 static bool state_take(Plugin *s, const uint8_t *buf, uint64_t got, uint32_t context, bool slow);
 static bool state_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32_t context) {
@@ -2859,7 +2910,8 @@ static Plugin *plugin_new(const clap_host_t *host, int m) {
    Plugin *s = calloc(1, sizeof *s);
    if (!s) return NULL;
    s->host = host;
-   s->machine = m;
+   atomic_init(&s->machine, m);
+   atomic_init(&s->assigned, false);
    atomic_init(&s->start_note, start_of(m, 7));
    s->tempo = 120.0;
    s->rate = NATIVE;
@@ -2869,6 +2921,8 @@ static Plugin *plugin_new(const clap_host_t *host, int m) {
       k->owner = s;
       k->slot = b;
       atomic_init(&k->machine, m);
+      for (int l = 0; l < 3; ++l)
+         for (int j = 0; j < 5; ++j) atomic_init(&k->kit_list[l][j], 0xff);
       for (int i = 0; i < NPARAM; ++i) {
          atomic_init(&k->value[i], to_bits(current_default(k, i)));
          atomic_init(&k->ui_flag[i], 0);

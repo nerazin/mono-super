@@ -40,12 +40,12 @@ enum { NPARAM = 81, TRACKS = 6, STRIDE = 256, OWN = TRACKS * STRIDE, MACHINE = 0
        ARP, ARP_PER = 9, OWNED = ARP + ARP_PER * TRACKS,   /* a track's: MODE, SPD, PLAY, OJMP, RNGE, LEN, TRIG AMP, FILT, LFO */   /* a track's: R, L, U, D x two rows x PAGE, DEST, ADD, then MIRR R/L, U/D */
        SCENE = 20 + 16 * TRACKS + ARP_PER * TRACKS + 16 * TRACKS,   /* a pattern's record: settings, swing masks, slide masks, arpeggiators, rhythm tracks */
        HEAD = 8 + 8 * OWNED + 2 + 128 * SCENE,   /* the parameters, the record's size, the records */
-       AMP_DEC = 10, AMP_REL = 11, AMP_PORT = 15, LEVEL = 56, BEND = 59, BANK = 78, PAT_CHANGE = 79, NUMBER = 80, FRAMES = 22050 };
+       AMP_DEC = 10, AMP_REL = 11, AMP_VOL = 13, AMP_PORT = 15, LEVEL = 56, BEND = 59, LOCK_END = 65, BANK = 78, PAT_CHANGE = 79, NUMBER = 80, FRAMES = 22050 };
 enum { SAW = 2, PULS = 3, THRU = 8, VO6 = 15, SID = 16, WAVE = 17, BBOX = 18, DDRW = 19, DENS = 20 };
 #define T(t, id) ((t) * STRIDE + (id))
 #define O(t, k) (OWN + (t) * PER + (k))
 
-typedef union { clap_event_header_t h; clap_event_param_mod_t mod; clap_event_param_value_t v; clap_event_note_t n; clap_event_midi_t m; clap_event_midi_sysex_t x; } Event;
+typedef union { clap_event_header_t h; clap_event_param_mod_t mod; clap_event_param_value_t v; clap_event_note_t n; clap_event_midi_t m; clap_event_midi_sysex_t x; clap_event_transport_t tr; } Event;
 typedef struct { clap_input_events_t api; Event v[64]; uint32_t n; } Events;
 static uint32_t ev_size(const clap_input_events_t *e) { return ((const Events *)e->ctx)->n; }
 static const clap_event_header_t *ev_get(const clap_input_events_t *e, uint32_t i) { return &((const Events *)e->ctx)->v[i].h; }
@@ -619,6 +619,456 @@ static void arp_clock_test(void) {
       done(p);
    }
 }
+
+/* Let the audio thread run without callbacks. A real host can wait until
+ * after the first step to rescan the parameters, or render offline. */
+static void transport_block(const clap_plugin_t *p, int dst, int n, const clap_event_transport_t *tr, Events *ev) {
+   CHECK(dst >= 0 && n > 0 && n <= 4096 && dst+n <= FRAMES, "test buffer");
+   clap_audio_buffer_t ob[3] = {0};
+   float *channels[6];
+   for (int c = 0; c < 6; ++c) channels[c] = out[c] + dst;
+   for (int b = 0; b < 3; ++b) {
+      ob[b].data32 = channels + 2*b;
+      ob[b].channel_count = 2;
+   }
+   if (ev) ev->api = (clap_input_events_t){ev, ev_size, ev_get};
+   const clap_process_t pr = {.steady_time = -1, .frames_count = (uint32_t)n, .transport = tr,
+      .audio_outputs = ob, .audio_outputs_count = 3, .in_events = ev ? &ev->api : NULL};
+   CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "stream");
+}
+static clap_event_transport_t transport_at(int sample, double beat, double bpm, bool run) {
+   return (clap_event_transport_t){.header = {sizeof(clap_event_transport_t), (uint32_t)sample, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0},
+      .flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | (run ? CLAP_TRANSPORT_IS_PLAYING : 0),
+      .tempo = bpm, .song_pos_beats = llround(beat * CLAP_BEATTIME_FACTOR)};
+}
+static void stream_block(const clap_plugin_t *p, int dst, int n, int64_t frame, int rate, double bpm, bool run, Events *ev) {
+   const clap_event_transport_t tr = transport_at(0, frame*bpm/(60.0*rate), bpm, run);
+   transport_block(p, dst, n, &tr, ev);
+}
+static void parameter(Events *ev, int at, int id, double x) {
+   ev->v[ev->n++].v = (clap_event_param_value_t){{sizeof ev->v[0].v, (uint32_t)at, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0},
+      (clap_id)id, NULL, -1, -1, -1, -1, x};
+}
+static void midi_at(Events *ev, int at, int status, int key, int vel) {
+   ev->v[ev->n++].m = (clap_event_midi_t){{sizeof ev->v[0].m, (uint32_t)at, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0},
+      0, {(uint8_t)status, (uint8_t)key, (uint8_t)vel}};
+}
+static void kit_boundary(int rate, int size) {
+   const clap_plugin_t *p = create(rate);
+   uint8_t kit[MX_KIT_SIZE], b[MX_PATTERN_SIZE];
+   set(p, OWN + ROUTING, 2);
+   set(p, OWN + AUTO, 0);
+   kit_of(p, 0, kit);
+   for (int t = 0; t < 2; ++t) {
+      kit[XK_PAGES + XK_PER*t + AMP_DEC] = 127;
+      kit[XK_PAGES + XK_PER*t + AMP_REL] = 0;
+      kit[XK_LEVEL + t] = t ? 120 : 0;
+   }
+   kit_send(p, 0, kit);
+   command(p, MX_LOAD_KIT, 0);
+   kit[XK_LEVEL] = 120;
+   kit[XK_LEVEL + 1] = 0;
+   kit[XK_MACHINE] = 4;
+   kit[XK_MACHINE + 1] = 5;
+   kit_send(p, 127, kit);
+   mx_pattern_clear(b);
+   b[XP_LENGTH] = 2;
+   b[XP_PITCH + 64] = 60;
+   b[XP_AMP + 15] = b[XP_FILT + 15] = b[XP_LFO + 15] = b[XP_NONE + 15] = 1;
+   pat_send(p, 0, b);
+   /* Track 1 first note, track 2 FILT/LFO only, then an AMP without pitch. */
+   b[XP_KIT] = 127;
+   b[XP_PITCH] = 72;
+   b[XP_AMP + 7] = b[XP_FILT + 7] = b[XP_LFO + 7] = b[XP_NONE + 7] = 1;
+   b[XP_PITCH + 64] = 0xff;
+   b[XP_AMP + 15] = 2;
+   pat_send(p, 1, b);
+   pat_send(p, 2, b);
+   mx_pattern_clear(b);
+   b[XP_LENGTH] = 2;
+   pat_send(p, 3, b);
+   b[0xc0 + 7] = 1;   /* a stored MIDI trig also makes the pattern nonempty */
+   pat_send(p, 4, b);
+   p->reset(p);
+   const int step = rate / 20;
+   for (int pos = 0; pos < 4*step; pos += size) {
+      const int n = 4*step - pos < size ? 4*step - pos : size;
+      Events ev = {0};
+      if (pos <= 137 && pos+n > 137) parameter(&ev, 137-pos, OWN+PAT_NUMBER, 1);
+      stream_block(p, pos, n, pos, rate, 300, true, &ev);
+      if (pos+n < step) CHECK(get(p, LEVEL) == 0, "queued kit loaded too soon");
+   }
+   CHECK(get(p, LEVEL) == 120 && get(p, O(1, MACHINE)) == PULS, "kit changes without a main-thread callback");
+   CHECK(energy(0, 0, 2*step) < 1e-8 && energy(0, 2*step+300, 2*step+900) > .001,
+         "kit on first note, %d Hz, block %d", rate, size);
+   CHECK(energy(1, 2*step+500, 3*step) > .01 && energy(1, 3*step+500, 4*step) < 1e-8,
+         "held track takes its kit only on AMP, %d Hz, block %d", rate, size);
+   set(p, LEVEL, 82);
+   set(p, OWN+PAT_NUMBER, 2);
+   for (int turn = 0; turn < 3; ++turn) {
+      if (turn) set(p, OWN+PAT_NUMBER, 2+turn);
+      for (int j = 0; j < 2*step; j += 512) {
+         const int n = 2*step-j < 512 ? 2*step-j : 512;
+         stream_block(p, j, n, (4+turn*2)*step+j, rate, 300, true, NULL);
+      }
+      CHECK(get(p, LEVEL) == (turn == 2 ? 0 : 82), "same kit, empty pattern, MIDI pattern: %d", turn);
+   }
+   pat_of(p, 3, b);
+   CHECK(b[XP_KIT] == 127, "empty pattern kept the working kit when queued");
+   set(p, OWN+PAT_NUMBER, 3);
+   CHECK(get(p, LEVEL) == 120, "direct selection of empty pattern follows its link");
+   command(p, MX_LOAD_KIT, 0);
+   set(p, LEVEL, 87);
+   Buffer a = {0};
+   const clap_plugin_state_t *st = p->get_extension(p, CLAP_EXT_STATE);
+   clap_ostream_t os = {&a, buf_write};
+   clap_istream_t is = {&a, buf_read};
+   CHECK(st->save(p, &os), "save manual kit");
+   set(p, OWN+PAT_NUMBER, 4);
+   CHECK(st->load(p, &is), "restore manual kit");
+   free(a.data);
+   stream_block(p, 0, 128, 0, rate, 300, true, NULL);
+   p->on_main_thread(p);
+   CHECK(get(p, LEVEL) == 87 && get(p, O(0, MACHINE)) == 0, "recall kept manually loaded sound and unsaved edit");
+   done(p);
+}
+
+/* A lock on the attack wins over the kit reload and the first slide
+ * clock. A lock from an earlier step does not win over a later reload. */
+static void kit_locks(void) {
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN+ROUTING, 2);
+   set(p, OWN+AUTO, 0);
+   set(p, O(0, MACHINE), 0);
+   set(p, AMP_DEC, 127);
+   set(p, AMP_VOL, 100);
+   set(p, LOCK_END, 0);
+   uint8_t kit[MX_KIT_SIZE], b[MX_PATTERN_SIZE];
+   kit_of(p, 0, kit);
+   kit_send(p, 1, kit);
+   mx_pattern_clear(b);
+   b[XP_LENGTH] = 4;
+   b[XP_KIT] = 1;
+   b[XP_NONE+7] = 1;
+   b[XP_SLOTS+1] = 32;
+   b[XP_LOCKS] = 0;
+   pat_send(p, 1, b);
+   b[XP_PITCH] = 60;
+   b[XP_AMP+7] = b[XP_FILT+7] = b[XP_LFO+7] = 1;
+   b[XP_LOCKS+1] = 120;
+   b[XP_SLIDE+7] = 1;
+   pat_send(p, 2, b);
+   for (int i = 1; i <= 2; ++i) {
+      p->reset(p);
+      set(p, OWN+PAT_NUMBER, 0);
+      command(p, MX_LOAD_KIT, 0);
+      stream_block(p, 0, 256, 0, 44100, 125, false, NULL);
+      set(p, OWN+PAT_NUMBER, i);
+      Events ev = {0};
+      if (i == 1) midi_at(&ev, 500, 0x90, 60, 127);
+      stream_block(p, 0, 4096, 0, 44100, 125, true, &ev);
+      CHECK(energy(0, 2000, 4096) > .001, "kit reload or later slide clocks lost on pattern %d", i);
+      if (i == 2) CHECK(energy(0, 350, 850) < 1e-8, "slide moved before first clock after locked attack");
+   }
+   done(p);
+}
+
+/* The six separate outputs tell us which physical voices moved. */
+static void joy_routes(bool poly) {
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN+ROUTING, 2);
+   set(p, OWN+EDIT, 3);
+   set(p, OWN+AUTO, 9);
+   set(p, OWN+MULTI_CH, 8);
+   set(p, OWN+MULTI_MODE, 1);
+   for (int t = 0; t < TRACKS; ++t) {
+      set(p, O(t, MACHINE), 0);
+      set(p, T(t, AMP_DEC), 127);
+      set(p, T(t, AMP_REL), 0);
+      for (int j = 12; j <= 18; j += 6) {
+         const int id = OWN+JOY+t*JOY_PER+j;
+         set(p, id, 2); set(p, id+1, 5);
+         set(p, id+2, j == 12 ? 4 : 58);   /* distinguish CC1 and CC2 by AMP VOL */
+      }
+   }
+   set(p, OWN+POLY, poly);
+   p->reset(p);
+   for (int t = 0; t < TRACKS; ++t) note_now(p, poly ? 3 : t, 55+t, 1);
+   render(p, 0, -1, 0);
+   render(p, 0, -1, 0);
+   double ref[TRACKS];
+   int hz[TRACKS];
+   for (int t = 0; t < TRACKS; ++t) {
+      ref[t] = rms(t);
+      hz[t] = periods(t);
+      CHECK(ref[t] > .0001 && hz[t] > 45, "JOY control note %d, poly %d", t, poly);
+   }
+   const int channel[] = {2, 3, 7, 8, 15};
+   for (int i = 0; i < 5; ++i) {
+      const int ch = channel[i];
+      const int mask = ch == 15 ? 0 : ch == 7 ? 63 : poly ? (ch == 2 ? 0 : 63) : 1 << (ch == 8 ? 3 : ch);
+      for (int j = 0; j < 3; ++j) {
+         midi_now(p, (j ? 0xb0 : 0xe0)+ch, j ? j : 127, 127);
+         render(p, 0, -1, 0);
+         for (int t = 0; t < TRACKS; ++t) {
+            const bool moves = (mask >> t) & 1;
+            const double level = rms(t)/ref[t];
+            const int cycles = periods(t);
+            if (j) CHECK(!moves ? level > .9 : j == 1 ? level < .3 : level > .3 && level < .9,
+                         "CC%d ch%d, POLY %d, out %d level %g", j, ch+1, poly, t, level);
+            else CHECK(moves ? cycles > 1.10*hz[t] : abs(cycles-hz[t]) <= 2,
+                       "bend ch%d, POLY %d, out %d cycles %d / %d", ch+1, poly, t, cycles, hz[t]);
+         }
+         midi_now(p, (j ? 0xb0 : 0xe0)+ch, j, j ? 0 : 64);
+      }
+   }
+   done(p);
+}
+
+static void repeated_keys(void) {
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN+ROUTING, 2);
+   set(p, OWN+AUTO, 9);
+   set(p, OWN+MULTI_CH, 8);
+   set(p, OWN+EDIT, 4);
+   for (int t = 0; t < TRACKS; ++t) {
+      set(p, O(t, MACHINE), 0);
+      set(p, T(t, AMP_DEC), 127);
+      set(p, T(t, AMP_REL), 0);
+   }
+   for (int i = 0; i < 5; ++i) {
+      const int ch = i == 1 ? 8 : i == 2 ? 7 : 4;
+      set(p, OWN+TR_TRACK+4, 64);
+      set(p, OWN+TR_SCALE+4, i == 3 ? 2 : 0);
+      p->reset(p);
+      /* Keep the transport running. No stop or reset can rescue a
+       * missed release between the two attacks and the measurement. */
+      Events ev = {0};
+      const int second = 0x90+(i == 4 ? 7 : ch), key = i == 3 ? 61 : 60;
+      midi_at(&ev, 0, 0x90+ch, 60, 120);
+      parameter(&ev, 256, OWN+TR_TRACK+4, 71);
+      midi_at(&ev, 400, second, key, 88);
+      midi_at(&ev, 640, 0x80+ch, 60, 64);
+      midi_at(&ev, 2048, second, key, 0);
+      stream_block(p, 0, 4096, 0, 44100, 125, true, &ev);
+      stream_block(p, 4096, 4096, 4096, 44100, 125, true, NULL);
+      CHECK(energy(4, 1200, 1850) > .001, "premature unison release %d", i);
+      CHECK(energy(4, 6000, 8000) < 1e-8, "pending transpose stranded a repeated pitch %d", i);
+      render(p, 4, 60, 0);
+      CHECK(periods(4) > 180, "transpose missing on next attack %d", i);
+   }
+   set(p, OWN+TR_TRACK+4, 40);
+   p->reset(p);
+   midi_now(p, 0x98, 127, 100);
+   note_now(p, 0, 60, 1);
+   set(p, OWN+EDIT, 0);
+   render(p, 0, -1, 0);
+   CHECK(tail(4) > .0001, "AUTO TRACK 127 missing");
+   midi_now(p, 0x88, 127, 64);
+   render(p, 0, -1, 0);
+   CHECK(tail(4) < 1e-6 && tail(0) > .0001, "AUTO TRACK 127 release after a note on track 1");
+   /* Two different sources forwarding key 127 to track 6, even if a
+    * TRIG POS assignment changes before the first release. */
+   p->reset(p);
+   set(p, OWN+TR_TRACK+4, 64);
+   set(p, OWN+TR_TRACK+5, 40);
+   set(p, OWN+TRIG_POS, 6);
+   set(p, OWN+TRIG_POS+1, 6);
+   note_now(p, 0, 127, 1);
+   note_now(p, 1, 127, 1);
+   set(p, OWN+TRIG_POS, 0);
+   note_off(p, 0, 127);
+   render(p, 0, -1, 0);
+   CHECK(tail(5) > .0001, "second TRIG POS owner lost key 127");
+   note_off(p, 1, 127);
+   render(p, 0, -1, 0);
+   CHECK(tail(5) < 1e-6, "TRIG POS left key 127 sounding");
+   for (int first = 0; first < 2; ++first) {
+      set(p, OWN+TR_TRACK+5, 64);
+      note_now(p, first ? 1 : 5, 60, 1);
+      set(p, OWN+TR_TRACK+5, 71);
+      note_now(p, first ? 5 : 1, 60, 1);
+      note_off(p, 1, 60);
+      note_off(p, 5, 60);
+      render(p, 0, -1, 0);
+      CHECK(tail(5) < 1e-6, "transpose while TRIG POS and MIDI overlap, order %d", first);
+   }
+   set(p, OWN+TRIG_POS+1, 0);
+   set(p, OWN+MULTI_MODE, 1);
+   set(p, OWN+SPLIT_KEY, 64);
+   set(p, OWN+SPLIT_TRACK, 2);
+   note_now(p, 7, 56, 1);
+   set(p, OWN+SPLIT_KEY, 48);
+   set(p, OWN+MULTI_CH, 11);
+   note_off(p, 7, 56);
+   render(p, 0, -1, 0);
+   CHECK(tail(0) < 1e-6 && tail(1) < 1e-6, "release after a split and channel change");
+   note_now(p, 2, 60, 1);
+   set(p, OWN+ARP+2*ARP_PER, 1);
+   note_now(p, 2, 67, 1);
+   note_off(p, 2, 60);
+   note_off(p, 2, 67);
+   set(p, OWN+ARP+2*ARP_PER, 0);
+   render(p, 0, -1, 0);
+   CHECK(tail(2) < 1e-6, "switching ARP on over a held key left a direct note");
+   done(p);
+}
+
+/* The sequencer and TRIG POS both insert notes in step order. A chord
+ * forwarded from the keyboard keeps playing when the host stops. */
+static void transport_chord(void) {
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN+ROUTING, 2);
+   set(p, OWN+AUTO, 0);
+   set(p, O(1, MACHINE), 0);
+   set(p, T(1, AMP_DEC), 127);
+   set(p, T(1, AMP_REL), 0);
+   set(p, OWN+TRIG_POS+4, 2);
+   set(p, OWN+ARP+ARP_PER, 1);
+   set(p, OWN+ARP+ARP_PER+1, 0);
+   p->reset(p);
+   Events ev = {0};
+   midi_at(&ev, 100, 0x94, 60, 110);
+   midi_at(&ev, 140, 0x94, 67, 110);
+   ev.v[ev.n++].tr = transport_at(2100, 0, 125, false);
+   stream_block(p, 0, 4096, 0, 44100, 125, true, &ev);
+   stream_block(p, 4096, 4096, 0, 44100, 125, false, NULL);
+   CHECK(energy(1, 1300, 1900) > .001 && energy(1, 5200, 8192) > .001,
+         "host stop cut the keyboard arpeggio through TRIG POS");
+   note_off(p, 4, 60);
+   note_off(p, 4, 67);
+   render(p, 0, -1, 0);
+   CHECK(tail(1) < 1e-6, "forwarded ARP kept playing after key-up");
+   /* Play 60 and 79 in TRUE order. Step 2 adds another 60, then a
+    * transport event removes only that entry. At 125 BPM a clock is
+    * exactly 882 samples. The second pitch is almost three times as high. */
+   for (int mode = 1; mode <= 3; ++mode) {
+      uint8_t b[MX_PATTERN_SIZE];
+      mx_pattern_clear(b);
+      b[XP_LENGTH] = 8;
+      b[XP_AMP+15] = b[XP_NONE+15] = b[XP_FILT+15] = b[XP_LFO+15] = 2;
+      b[XP_PITCH+65] = 60;
+      b[XP_ARP_MODE+1] = (uint8_t)mode;
+      b[XP_ARP_SPEED+1] = b[XP_ARP_PLAY+1] = 0;
+      pat_send(p, 0, b);
+      p->reset(p);
+      ev.n = 0;
+      midi_at(&ev, 100, 0x94, 60, 110);
+      midi_at(&ev, 140, 0x94, 79, 110);
+      stream_block(p, 0, 4096, 0, 44100, 125, true, &ev);
+      ev.n = 0;
+      ev.v[ev.n++].tr = transport_at(2100, 0, 125, false);
+      stream_block(p, 4096, 4096, 4096, 44100, 125, true, &ev);
+      stream_block(p, 8192, 4096, 0, 44100, 125, false, NULL);
+      int changes[4] = {0};
+      for (int j = 0; j < 4; ++j) {
+         const int from = 4096 + 2100 + 882*(j+1);
+         for (int i = from+200; i < from+800; ++i) changes[j] += (out[1][i] < 0) != (out[1][i-1] < 0);
+      }
+      CHECK(changes[0] > 0 && changes[2] > 0 && changes[1] > 1.5*changes[0] && changes[3] > 1.5*changes[2],
+            "ARP %d lost TRUE order at stop, crossings %d %d %d %d", mode, changes[0], changes[1], changes[2], changes[3]);
+      note_off(p, 4, 60);
+      note_off(p, 4, 79);
+      render(p, 0, -1, 0);
+      CHECK((tail(1) > .001) == (mode == 2), "only SID latches a keyboard chord, ARP %d", mode);
+   }
+   done(p);
+}
+
+/* A real-time host can turn a loop or change tempo inside a buffer.
+ * Cutting at every loop edge or using a different block size must produce
+ * the same six outputs. The negative start also exercises pre-roll. */
+enum { RUN_LOOP, RUN_RAMP, RUN_SHORT };
+static void transport_render(const clap_plugin_t *p, int size, int kind) {
+   p->reset(p);
+   if (kind == RUN_SHORT) set(p, OWN+PAT_NUMBER, 0);
+   const bool ramp = kind == RUN_RAMP;
+   const int loop = kind == RUN_SHORT ? 29 : 5292;
+   for (int i = 0; i < FRAMES; ) {
+      int n = FRAMES-i < size ? FRAMES-i : size;
+      const double inc = ramp ? 120.0/FRAMES : 0;
+      const double bpm = ramp ? 120 : kind == RUN_SHORT ? 60.0*44100/32768 : 250;
+      double beat = i*(bpm + (i-1)*inc/2)/(60*44100);
+      if (!ramp) {
+         beat = (i%loop)*bpm/(60*44100) - (kind == RUN_SHORT ? 0 : .25);
+         if (size == 127 && i%loop + n > loop) n = loop-i%loop;
+      }
+      clap_event_transport_t tr = transport_at(0, beat, bpm+i*inc, true);
+      tr.tempo_inc = inc;
+      if (!ramp) {
+         tr.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+         tr.loop_start_beats = kind == RUN_SHORT ? 0 : -CLAP_BEATTIME_FACTOR/4;
+         tr.loop_end_beats = kind == RUN_SHORT ? 29*(CLAP_BEATTIME_FACTOR/32768) : CLAP_BEATTIME_FACTOR/4;
+      }
+      Events ev = {0};
+      if (!i && kind == RUN_SHORT) parameter(&ev, 5, OWN+PAT_NUMBER, 1);
+      transport_block(p, i, n, &tr, ev.n ? &ev : NULL);
+      i += n;
+   }
+   if (kind == RUN_SHORT) CHECK(get(p, OWN+TR_TRACK) == 71, "short loop missed the queued change");
+}
+static void transport_changes(void) {
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN+ROUTING, 2);
+   set(p, OWN+AUTO, 0);
+   for (int t = 0; t < TRACKS; ++t) {
+      set(p, O(t, MACHINE), 0);
+      set(p, T(t, AMP_DEC), 127);
+      set(p, T(t, AMP_REL), 0);
+   }
+   uint8_t b[MX_PATTERN_SIZE];
+   mx_pattern_clear(b);
+   b[XP_LENGTH] = 8;
+   for (int t = 0; t < 3; ++t) {
+      b[XP_PITCH + t*64] = 58+t;
+      b[XP_AMP + t*8+7] = b[XP_NONE + t*8+7] = 1;
+      if (t != 2) b[XP_FILT + t*8+7] = b[XP_LFO + t*8+7] = 1;
+   }
+   b[XP_SLOTS+1] = 32;   /* AMP VOL slide */
+   b[XP_LOCKS] = 100;
+   b[XP_LOCKS+5] = 20;
+   b[XP_SLIDE+7] = 1;
+   b[XP_ARP_MODE+1] = 2;   /* a SID chord can keep playing after its releases */
+   b[XP_ARP_SPEED+1] = 0;
+   b[XP_CHORD+15] = b[XP_CHORDS+1] = 1;
+   b[XP_CHORD_LIST] = 67*2;
+   b[XP_CHORD_LIST+1] = 1<<6;
+   pat_send(p, 0, b);
+   b[XP_TR_TRACK] = 7;
+   pat_send(p, 1, b);
+   p->reset(p);
+   Events ev = {0};
+   midi_at(&ev, 33, 0x94, 60, 127);
+   parameter(&ev, 283, OWN+PAT_NUMBER, 1);
+   /* Both sides of the seek are in MIDI clock 1. The pending pattern
+    * must still take effect, without the old note, slide or AMP trig. */
+   ev.v[ev.n++].tr = transport_at(1234, .07, 125, true);
+   stream_block(p, 0, 4096, 0, 44100, 125, true, &ev);
+   CHECK(get(p, OWN+TR_TRACK) == 71, "seek with a queued change");
+   for (int t = 0; t < 3; ++t)
+      CHECK(energy(t, 500, 1200) > .001 && energy(t, 3100, 4096) < 1e-8, "seek left track %d sounding", t);
+   CHECK(energy(4, 3100, 4096) > .001, "seek cut a live key");
+   ev.n = 0;
+   ev.v[ev.n++].tr = transport_at(100, 0, 125, false);
+   ev.v[ev.n++].tr = transport_at(700, 0, 125, true);
+   ev.v[ev.n++].tr = transport_at(1900, 0, 125, false);
+   stream_block(p, 0, 4096, 0, 44100, 125, false, &ev);
+   CHECK(energy(0, 1000, 1800) > .001 && energy(0, 3500, 4096) < 1e-8, "in-buffer restart or stop");
+   CHECK(energy(4, 3500, 4096) > .001, "stop cut a live key");
+   note_off(p, 4, 60);
+   render(p, 0, -1, 0);
+   for (int t = 0; t < TRACKS; ++t) CHECK(tail(t) < 1e-6, "post-stop track %d", t);
+   static float reference[6][FRAMES];
+   for (int kind = RUN_LOOP; kind <= RUN_SHORT; ++kind) {
+      transport_render(p, 127, kind);
+      CHECK(energy(0, 4000, FRAMES) > .01, "silent transport test");
+      memcpy(reference, out, sizeof out);
+      transport_render(p, 4096, kind);
+      CHECK(!memcmp(reference, out, sizeof out), "different block sizes on transport run %d", kind);
+   }
+   done(p);
+}
+
 
 int main(int argc, char **argv) {
    CHECK(argc > 1, "usage: super_test bundle");
@@ -1784,6 +2234,15 @@ int main(int argc, char **argv) {
       done(p);
       done(q);
    }
+   transport_changes();
+   joy_routes(false);
+   joy_routes(true);
+   repeated_keys();
+   kit_boundary(44100, 127);
+   kit_boundary(48000, 4096);
+   kit_boundary(96000, 31);
+   kit_locks();
+   transport_chord();
    arp_clock_test();
    {  /* the arpeggiators */
       const clap_plugin_t *p = create(44100);

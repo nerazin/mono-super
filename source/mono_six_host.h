@@ -31,6 +31,7 @@
 
 enum { M6_TRACKS = 6, M6_OUT = 128 };
 enum { M6_SRC_MIDI = 0, M6_SRC_SEQ = 1, M6_SRC_ARP = 2, M6_SRC_POS = 3, M6_SRC_AUTO = 8 };   /* the handler's second argument */
+enum { M6_KEY_POS = M6_SRC_POS | 8 };   /* host only, a keyboard note forwarded by TRIG POS */
 enum { M6_ALL_TRK, M6_SPLIT_KEY };
 
 /* What the handler does to a track. on 1: the note-on 0x246060(track, key, vel); 0: the release 0x24b6f6(track, key);
@@ -60,10 +61,20 @@ typedef struct {
    int mode, trigs, from;       /* 0x2c0dba, 0x2bbd28, 0x2bbfd0: the MODE and trig switches in use, the pattern the clock reads */
    int waiting;                 /* 0x2c0d8a: settings changed, taken at the next note into the list */
    int sounding;                /* 0x26d020 */
+   int sequence;                /* a step can still sound, even just after its note-off */
+   uint32_t steps;              /* step notes in played[] order, for host stop and seek */
    int8_t last;                 /* 0x2bc25b: the note sounding */
    int8_t rhythm_step;          /* display only: last step visited, 1..64 including rests, 0 before the first clock */
    int8_t sorted[32], played[32];   /* 0x2bbae0, 0x2bbba0 */
 } M6Arp;
+
+/* A host can replace TRIG POS while the keys or steps it forwarded are
+ * still sounding. In Super, remember those destinations until release. */
+typedef struct { uint32_t count; uint8_t mask; } M6Forward;
+typedef struct {
+   M6Forward from[2][M6_TRACKS][128];
+   uint32_t live[M6_TRACKS];           /* external and TRIG POS keys before transpose */
+} M6Routes;
 
 typedef struct {
    /* settings: channels 0-15, -1 none */
@@ -82,6 +93,7 @@ typedef struct {
       note 127 is the next one's note 0. Right behind them (0x29d0e5) it counts the notes passed on to each track, so track
       6's note 127 is also track 1's count: once a note was passed on to track 1, note 127 is not passed on to track 6. */
    uint8_t sent[(M6_TRACKS - 1) * 0x7f + 127 + M6_TRACKS];
+   M6Routes *routes;                  /* optional host ownership for forwarded notes */
    /* notes */
    int held[M6_TRACKS][128];          /* 0x29c0bc */
    int keys[M6_TRACKS];               /* 0x2c02aa: keys down from outside */
@@ -95,11 +107,10 @@ typedef struct {
    int count[M6_TRACKS];              /* 0x2c010e */
    int8_t top[M6_TRACKS];             /* 0x2bf890: the newest, the one sounding; -1 none */
    uint8_t in[M6_TRACKS][128];        /* 0x2bf916 */
-   /* 0x2c0e52: the oldest of each track, then (0x2c0e58) each note's note under it. With no note held the OS reads and
-      writes at index -1: track 1's is track 6's oldest, another track's the note 127 of the track before. */
+   /* 0x2c0e52: the oldest of each track, then (0x2c0e58) each note's note under it. */
    int8_t low[M6_TRACKS + M6_TRACKS * 128];
-   /* 0x2c165d: each note's note above it, the newest's the oldest. One byte early here, for index -1 of track 1 (in the
-      OS the last byte of the AUTO TRACK notes' sources, 0x2c15dd, which only the MIDI tracks read). */
+   /* 0x2c165d: each note's note above it, the newest's the oldest.
+      The preceding byte also holds AUTO TRACK 127's source in the OS. */
    int8_t high[1 + M6_TRACKS * 128];
    /* KIT > TRIG */
    int port_always[M6_TRACKS];        /* 0x2bff22: PORTAMENTO ALWAYS, else ONLY LEGATO */
@@ -200,7 +211,9 @@ static int m6_voice_on(MonoSixHost *c, int t, int note) {
    if (n == 0) {
       if (!c->port_always[t]) c->no_port[t] = 1;
       *bottom = (int8_t)note;
-      next[top] = (int8_t)note;
+      /* With no prior key the OS also writes to the preceding list's
+       * final byte. Super isolates the lists so key 127 can always end. */
+      if (!c->routes) next[top] = (int8_t)note;
       next[note] = (int8_t)note;
    } else {
       next[top] = (int8_t)note;
@@ -279,6 +292,8 @@ static void m6_arp_reset(MonoSixHost *c, int t) {
    M6Arp *a = &c->arp[t];
    a->pos = a->count = a->keys = a->div = a->at = a->oct = a->first = 0;
    a->rhythm_step = 0;
+   a->sequence = 0;
+   a->steps = 0;
    a->dir = 1;
    c->rnd_a = 0x12d3d16;
    c->rnd_b = 0x27b35ea9;
@@ -324,18 +339,23 @@ static int m6_arp_settings(MonoSixHost *c, int t, const M6ArpSet *v, M6Msg *out,
    memcpy(s->step, v->step, sizeof s->step);
    return n;
 }
-/* A note into the list: a key's (0x232bda) or the sequencer's (0x232d68, seq), which differ in whether a note sorted in
- * at the list's place moves the place on. But in ADD the list is first cut to the keys down: in KEY that changes
- * nothing, in SID a key after all were let go begins a new list. The first note sounds at the next clock.
+/* A key (0x232bda) and a sequencer note (0x232d68) differ in whether
+ * insertion at the cursor moves it. seq selects that insertion rule.
+ * step records who owns the note. TRIG POS can use the sequencer's
+ * insertion rule for a keyboard note. Outside ADD, trim the list to
+ * held keys first so a new SID chord replaces a latched one.
+ * The first note sounds at the next clock.
  * On a long chord the OS stops inserting at 31 entries but still counts
  * the other keys. Bound a new insertion after a partial release to this list. */
-static int m6_arp_on(MonoSixHost *c, int t, int note, int seq, M6Msg *out, int n) {
+static int m6_arp_on(MonoSixHost *c, int t, int note, int seq, int step, M6Msg *out, int n) {
    M6Arp *a = &c->arp[t];
    const M6ArpSet *now = &c->arp_set[c->pattern][t];
    if (a->waiting) { n = m6_arp_take(c, t, out, n); a->waiting = 0; }
    if (a->count < 31) {
       if (now->mode != M6_ARP_ADD) a->count = a->keys > 31 ? 31 : a->keys;
       const int k = a->count;
+      a->steps = (a->steps & ((1u << k) - 1)) | ((uint32_t)step << k);
+      a->sequence = a->steps != 0;
       a->played[k] = (int8_t)note;
       if (k) {
          int i = 0;
@@ -359,10 +379,20 @@ static int m6_arp_on(MonoSixHost *c, int t, int note, int seq, M6Msg *out, int n
    ++a->keys;
    return n;
 }
+/* If TRIG POS has already sent this pitch from a sequencer, the same
+ * entry now belongs to the key too. Keep its original place in TRUE. */
+static void m6_arp_keyboard(M6Arp *a, int key) {
+   for (int k = a->count - 1; k >= 0; --k)
+      if (a->played[k] == key) {
+         a->steps &= ~(1u << k);
+         a->sequence = a->steps != 0;
+         break;
+      }
+}
 /* A note out of the list (0x22fcac), by the MODE in use. KEY: it leaves the list. SID: the list stays and goes on
  * playing when the last key goes, unless it held one note. ADD: the list empties when the last key goes. With the keys
  * gone the AMP envelope is released, unless all three trig switches are on (then the notes' own note-offs do it). */
-static int m6_arp_off(MonoSixHost *c, int t, int note, M6Msg *out, int n) {
+static int m6_arp_off(MonoSixHost *c, int t, int note, int step, M6Msg *out, int n) {
    M6Arp *a = &c->arp[t];
    if (a->mode == M6_ARP_SID) {
       if (--a->keys > 0) return n;
@@ -373,15 +403,27 @@ static int m6_arp_off(MonoSixHost *c, int t, int note, M6Msg *out, int n) {
       a->keys = a->count = 0;
    } else {
       const int k = a->count;
+      /* With another input still held, remove only one occurrence.
+       * The OS can consume a keyboard unison along with a step note
+       * because it searches past the end of the shortened list. */
+      const int single = c->routes && (c->keys[t] || c->routes->live[t]);
+      int owner = -1;
+      if (single)
+         for (int i = 0; i < k; ++i)
+            if (a->played[i] == note && (int)(a->steps >> i & 1) == step) { owner = i; break; }
       for (int i = 0; i < k; ++i)
          if (a->sorted[i] == note) {
             if (c->arp_set[a->from][t].play && i < a->pos) --a->pos;
             memmove(a->sorted + i, a->sorted + i + 1, (size_t)(k - 1 - i));
+            if (single) break;
          }
       for (int i = 0; i < k; ++i)
-         if (a->played[i] == note) {
+         if (a->played[i] == note && (owner < 0 || i == owner)) {
+            const uint32_t lower = (1u << i) - 1;
+            a->steps = (a->steps & lower) | ((a->steps >> 1) & ~lower);
             memmove(a->played + i, a->played + i + 1, (size_t)(k - 1 - i));
             if (a->count > 0) { --a->count; --a->keys; }
+            if (single) break;
          }
       if (a->keys > 0) return n;
       a->keys = a->count = 0;
@@ -466,38 +508,64 @@ static int m6_arp_clock(MonoSixHost *c, int t, M6Msg *out, int n) {
  * M6_SRC_POS) goes no further. A note-on from outside also ends the notes the
  * track's sequencer holds. */
 static int m6_track(MonoSixHost *c, int t, int key, int vel, int src, M6Msg *out, int n) {
+   const int step = src == M6_SRC_SEQ || src == M6_SRC_POS;
+   if (src == M6_KEY_POS) src = M6_SRC_POS;
    const int outside = (src & 7) == 0;
-   if (!c->poly && c->pos_on[t] && (outside || src == M6_SRC_SEQ))
+   const int live = c->routes && !c->poly && (outside || src == M6_SRC_POS);
+   if (live) {
+      if (vel) ++c->routes->live[t];
+      else if (c->routes->live[t]) --c->routes->live[t];
+   }
+   if (!c->poly && (outside || src == M6_SRC_SEQ)) {
+      M6Forward *f = c->routes ? &c->routes->from[outside][t][key] : NULL;
+      const int forwarded = f && outside ? M6_KEY_POS : M6_SRC_POS;
+      if (f && vel) ++f->count;
+      else if (f && f->count) --f->count;
       for (int i = 0; i < M6_TRACKS; ++i) {
-         if (c->to[t][i] == -1) continue;
-         if (src == M6_SRC_SEQ && c->mute[i]) continue;
-         uint8_t *sent = &c->sent[0x7f * i + key];
+         if (f && !vel) {
+            if (f->count || !(f->mask >> i & 1)) continue;
+            f->mask &= (uint8_t)~(1u << i);
+         } else if (!c->pos_on[t] || c->to[t][i] == -1 || (src == M6_SRC_SEQ && c->mute[i])) continue;
+         /* Use all 128 slots for host input. The unit's rows overlap at
+          * key 127. Its counters occupy the last six slots. */
+         uint8_t *sent = &c->sent[(f ? 128 : 127) * i + key];
          if (vel) {
-            if (*sent) continue;
+            if (f) {
+               if (f->mask >> i & 1) continue;
+               f->mask |= (uint8_t)(1u << i);
+               if ((*sent)++) {
+                  if (outside) m6_arp_keyboard(&c->arp[i], key);
+                  continue;
+               }
+            } else if (*sent) continue;
             if (src == M6_SRC_SEQ) n = m6_seq_off(c, i, out, n);
-            n = m6_note(c, c->base + i, key, vel, M6_SRC_POS, out, n);
-            ++c->sent[(M6_TRACKS - 1) * 0x7f + 127 + i];
-            *sent = 1;
+            n = m6_note(c, c->base + i, key, vel, forwarded, out, n);
+            if (!f) {
+               ++c->sent[(M6_TRACKS - 1) * 0x7f + 127 + i];
+               *sent = 1;
+            }
          } else {
-            n = m6_note(c, c->base + i, key, 0, M6_SRC_POS, out, n);
-            *sent = 0;
+            if (f && --*sent) continue;
+            n = m6_note(c, c->base + i, key, 0, forwarded, out, n);
+            if (!f) *sent = 0;
          }
       }
+   }
    /* the arpeggiator takes the keys and the sequencer's notes; what it plays comes back as M6_SRC_ARP */
    if (vel && outside && c->arp_set[c->pattern][t].mode) {
       if (!c->keys[t]) n = m6_seq_off(c, t, out, n);
       if (c->poly) c->arp_seq = 0;
-      n = m6_arp_on(c, t, key, 0, out, n);
+      n = m6_arp_on(c, t, key, 0, 0, out, n);
       ++c->keys[t];
       return n;
    }
    if (vel && (src & 5) == 1 && c->arp_set[c->pattern][t].mode) {
       if (c->poly) c->arp_seq = 1;
-      return m6_arp_on(c, t, key, 1, out, n);
+      return m6_arp_on(c, t, key, 1, step, out, n);
    }
    if (!vel && c->arp[t].mode && (outside || (src & 1))) {
       if (outside && --c->keys[t] < 0) c->keys[t] = 0;
-      return m6_arp_off(c, t, key, out, n);
+      return m6_arp_off(c, t, key, step, out, n);
    }
    /* POLY (the handler's branches on 0x2bff12): what the arpeggiators did not take goes to the poly track's voice allocator
       (0x2449ba, 0x2448e2), if it is the poly track's: a key on its channel, its sequencer's note, its arpeggiator's. A note
@@ -516,9 +584,10 @@ static int m6_track(MonoSixHost *c, int t, int key, int vel, int src, M6Msg *out
    int *held = &c->held[t][note];
    if (vel) {
       if (++*held != 1) {
-         /* A retrigger over a key kept through POLY off is not its final
-          * release. Applying a waiting transpose here loses both note-offs. */
-         const int wait = c->carried[t] == note + 1 && c->tr_wait[t];
+         /* A retrigger over a held input can briefly empty the list. Keep
+          * both releases on their original pitch. Leave the sequencer and
+          * arpeggiator's own transpose timing alone. */
+         const int wait = c->tr_wait[t] && (c->carried[t] == note + 1 || (live && c->routes->live[t] > 1));
          if (wait) c->tr_wait[t] = 0;
          n = m6_put(c, out, n, 0, t, note, 0, src, key);
          if (wait) c->tr_wait[t] = 1;
@@ -536,15 +605,21 @@ static int m6_track(MonoSixHost *c, int t, int key, int vel, int src, M6Msg *out
  * track gets no note-on. A mute begins as state 2, in which note-offs still pass, and becomes state 1 at the first one
  * that leaves the track with no key held.
  * shortcut: in POLY the list is the allocator's to empty, after this; state 2 then lasts one note-off longer. */
-static int m6_multi(MonoSixHost *c, int key, int vel, M6Msg *out, int n) {
+static unsigned m6_multi_mask(const MonoSixHost *c, int key, int vel) {
    int from = 0, to = M6_TRACKS;
    if (c->mode == M6_SPLIT_KEY) { if (key < c->split_key) to = c->split_track; else from = c->split_track; }
+   unsigned mask = 0;
    for (int t = from; t < to; ++t)
-      if (vel ? c->mute[t] == 0 : c->mute[t] != 1) {
+      if (vel ? c->mute[t] == 0 : c->mute[t] != 1) mask |= 1u << t;
+   return mask;
+}
+static int m6_multi_send(MonoSixHost *c, int key, int vel, unsigned mask, int all, M6Msg *out, int n) {
+   for (int t = 0; t < M6_TRACKS; ++t)
+      if (mask >> t & 1) {
          n = m6_note(c, c->base + t, key, vel, M6_SRC_AUTO, out, n);
          if (!vel && c->mute[t] == 2 && c->count[t] == 0) c->mute[t] = 1;
       }
-   if (c->mode != M6_ALL_TRK) return n;
+   if (!all) return n;
    if (vel) { c->env = c->env_a = 1; ++c->multi_held; }
    else if (--c->multi_held == 0) c->env = c->env_a = 2;
    return n;
@@ -569,20 +644,17 @@ static int m6_mute(MonoSixHost *c, int t, int on, M6Msg *out, int n) {
 static int m6_note(MonoSixHost *c, int ch, int key, int vel, int src, M6Msg *out, int n) {
    const int own = ch >= c->base && ch < c->base + M6_TRACKS;
    if (src == M6_SRC_MIDI) {
-      if (ch == c->multi_ch) return c->mode <= M6_SPLIT_KEY ? m6_multi(c, key, vel, out, n) : n;
+      if (ch == c->multi_ch) return c->mode <= M6_SPLIT_KEY ?
+         m6_multi_send(c, key, vel, m6_multi_mask(c, key, vel), c->mode == M6_ALL_TRK, out, n) : n;
       if (ch == c->auto_ch && (c->auto_first || !own)) {   /* to the track selected, the note-off where the note-on went */
          if (!vel) {
             if (c->auto_key[key] < 0) return n;
             c->auto_key[key] = -1;
-            /* The OS keeps each such note's source for its note-off, and note 127's in the byte that is index -1 of
-               track 1's list: a key played alone on track 1 since has put its number there. From 32 up that reads as a
-               MIDI track, and the note-off is lost: the track's note 127 hangs until it is played again.
-               shortcut: a number below 32 there is taken as it was; the OS's handler takes other ways with it, not traced. */
-            if (key == 127 && (c->high[0] & 0xe0)) return n;
+            if (!c->routes && key == 127 && (c->high[0] & 0xe0)) return n;
             return m6_note(c, c->auto_ch_of[key], key, 0, M6_SRC_AUTO, out, n);
          }
          c->auto_key[key] = (int8_t)key;
-         if (key == 127) c->high[0] = M6_SRC_AUTO;   /* where the OS keeps this note's source: track 1's list at index -1 */
+         if (!c->routes && key == 127) c->high[0] = M6_SRC_AUTO;
          c->auto_ch_of[key] = (int8_t)(c->base + c->shown);
          return m6_note(c, c->base + c->shown, key, vel, M6_SRC_AUTO, out, n);
       }
