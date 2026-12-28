@@ -764,6 +764,8 @@ static void checkMeters(const double peaks[SU_TRACKS][2], int width, double fall
       }
 }
 
+#include "sysex_gui.h"
+
 /* The parts, each in a process of its own, side by side; the long one in several. Alone: gui_test bundle dir-or-"-" "pin". */
 static const struct { const char *name; int shares; } parts[] = {
    {"body", 1},
@@ -774,6 +776,9 @@ static const struct { const char *name; int shares; } parts[] = {
    {"waves", 1},
    {"meters", 1},
    {"bulk", 1},
+   {"library", 1},
+   {"links", 1},
+   {"compatibility", 1},
    {"cycles", 1},
    {"pin", 1},
    {"loose pin", 1},
@@ -2820,6 +2825,10 @@ int main(int argc, char **argv) {
       }));
       Method alert = class_getInstanceMethod(NSAlert.class, @selector(runModal));
       IMP wasAlert = method_setImplementation(alert, imp_implementationWithBlock(^NSModalResponse(NSAlert *ask) {
+         if ([ask.messageText isEqual:@"Import SysEx"]) {
+            CHECK([selected hasPrefix:@"Import"] && ask.buttons.firstObject.enabled, "empty SysEx review");
+            return NSAlertFirstButtonReturn;
+         }
          ++alerts;
          CHECK(ask.buttons.count == 2 && [selected hasPrefix:ask.buttons[0].title] && [ask.buttons[1].title isEqual:@"Cancel"],
                "wrong buttons for %s", selected.UTF8String);
@@ -2976,9 +2985,22 @@ int main(int argc, char **argv) {
       closeSuper(g);
    }
 
+   if (part("library")) testLibrary(f, home);
+   if (part("links")) testLinks(f);
+   if (part("compatibility")) testCompatibility(f, home);
+
    if (part("bulk")) {
       const clap_plugin_gui_t *g = openSuper(f);
       NSData *initial = saveSuper();
+      Method warning = class_getInstanceMethod(NSAlert.class, @selector(runModal));
+      __block int warnings = 0;
+      IMP wasWarning = method_setImplementation(warning, imp_implementationWithBlock(^NSModalResponse(NSAlert *ask) {
+         NSString *report = [(NSTextView *)[(NSScrollView *)ask.accessoryView documentView] string];
+         CHECK([ask.messageText isEqual:@"Review SysEx compatibility"] && [report containsString:@"Kit 128 has no stored sound"] &&
+               [report containsString:@"A16"], "wrong missing kit warning");
+         ++warnings;
+         return NSAlertSecondButtonReturn;
+      }));
       __block NSMenu *shown = nil;
       Method menu = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
       IMP wasMenu = method_setImplementation(menu, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *it, NSPoint o, NSView *v) { shown = m; return YES; }));
@@ -3056,6 +3078,8 @@ int main(int argc, char **argv) {
       V = W.contentView.subviews.firstObject;
       restoreSuper(saveSuper());
       CHECK([all isEqualToData:send(MT_SX_ALL, 0, 0)], "full file changed after import and state restore");
+      CHECK(warnings == 4, "expected four exports with missing kit 128, got %d", warnings);
+      method_setImplementation(warning, wasWarning);
       method_setImplementation(save, wasSave);
       method_setImplementation(menu, wasMenu);
       closeSuper(g);

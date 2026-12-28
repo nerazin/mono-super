@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.33.0"
+#define MT_VERSION "0.34.0"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -1079,15 +1079,19 @@ int mt_ui_chord(const MtPattern *q, int step, uint8_t *notes) {
    if (notes && n < UI_CHORD_MAX) notes[n] = UI_NO_PITCH;
    return n;
 }
+static MtChordTail *reserve_chords(MtPattern *q) {
+   MtChordTail *tail = atomic_load_explicit(&q->tails, memory_order_relaxed);
+   if (!tail) {
+      tail = calloc(UI_STEPS, sizeof *tail);
+      if (tail) atomic_store_explicit(&q->tails, tail, memory_order_release);
+   }
+   return tail;
+}
 bool mt_ui_set_chord(MtPattern *q, int step, const uint8_t *notes, int count) {
    int n = 0;
    while (n < count && n < UI_CHORD_MAX && notes[n] != UI_NO_PITCH) ++n;
-   MtChordTail *tail = atomic_load_explicit(&q->tails, memory_order_relaxed);
-   if (n > UI_CHORD && !tail) {
-      tail = calloc(UI_STEPS, sizeof *tail);
-      if (!tail) return false;
-      atomic_store_explicit(&q->tails, tail, memory_order_release);
-   }
+   MtChordTail *tail = n > UI_CHORD ? reserve_chords(q) : atomic_load_explicit(&q->tails, memory_order_relaxed);
+   if (n > UI_CHORD && !tail) return false;
    if (tail) {
       for (int i = UI_CHORD; i < n; ++i)
          atomic_store_explicit(&tail[step].note[i-UI_CHORD], notes[i], memory_order_relaxed);

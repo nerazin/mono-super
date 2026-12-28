@@ -33,7 +33,13 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
-**Upgrading to 0.33.0.** Open **KIT → DigiPRO Manager…** to audition all 64
+**Upgrading to 0.34.0.** Open **KIT → Import SysEx…** to choose individual
+items and their destinations. In **PATTERN**, use the kit button below the
+grid to set or remove a link. File exports warn about changes to the sound
+or sequence before writing. The [file and kit guide](#the-kit-memory-patterns-and-sysex)
+includes an example. The project format, automation IDs and latency are unchanged.
+
+**Upgrading from before 0.33.0.** Open **KIT → DigiPRO Manager…** to audition all 64
 slots and edit individual user waves. Existing projects keep their bank,
 automation IDs and latency. Moving a wave can change the sound of any kit
 or lock using its slot. See [DigiPRO Manager](#digipro-manager).
@@ -213,6 +219,19 @@ input effects and machine changes can sound different. The plug-in also reports 
   drag gives every cell it crosses on that lane the state the click gave it; a right-click clears a cell and a right
   drag clears every cell it crosses. A drag stays on the lane it started on, and a press, with its drag, is one undo
   step. Ctrl-click is a left click here. **SWING** beside them is the pattern's swing amount.
+- **Link a pattern to a kit.** Open **PATTERN**. Hover over a cell to see its
+  kit number and name. A dot marks a link. Amber means the kit is missing.
+  Right-click, Ctrl-click or use the arrow keys to move the blue frame without
+  playing the pattern. Click the **KIT** button below the grid. It always
+  names the framed pattern.
+  - Choose a stored kit to recall the next time you select that pattern.
+    Changing a link leaves the current sound and unsaved edits alone.
+  - **Save Playing Kit and Link…** stores the working sound at the chosen
+    number and links the pattern in one undo step. Saving over a kit affects
+    every pattern that uses it.
+  - **Keep Current Kit (Unlink)** removes the link. Kits and links are shared
+    by both ranges. In PER TRACK, track 1 selects the kit for all six tracks.
+    For a pattern without trigs, use **NOW** to recall the saved link.
 - **The pattern grid's CPY and PST** take the whole pattern at PATTERNS = ALL TRACKS: all six tracks' steps and
   locks, their swing and slide tracks and arpeggiators, TRANSPOSE's settings, the swing amount and the pattern's
   kit, as the unit's PATTERN COPY does. At PER TRACK they take the track shown's alone, as in Mono Track.
@@ -402,7 +421,7 @@ The size menu at the top left has the same commands.
 
 The parameters are the kit being played, as the unit's current kit is. Beside them the plug-in keeps the unit's
 memory of 128 kits, each in the unit's own 698 bytes, so a kit dumped from a Monomachine goes in and comes out
-byte for byte. A pattern dumped from the unit becomes the six tracks' pattern of its number.
+byte for byte. Each pattern dump carries all six tracks together.
 
 **Pattern dump versions 2–6** work in files and over MIDI. Since 0.30.0 Super converts older dumps on
 import, including the chord lists, arpeggiator settings and scale keys on the synth and MIDI tracks.
@@ -419,19 +438,82 @@ including entries the unit skips. Changing the chord notes rebuilds the
 list in step and track order. A hardware dump holds up to 192 extra notes
 across the six tracks. Save the project to keep edits beyond that limit.
 
-- **In the editor**, KIT's menu (and the size sign's, top left):
-  - **Import SysEx…** reads a `.syx` file. Every kit dump in it goes to its place in the memory, every pattern
-    dump into the six tracks' pattern of its number, every DigiPRO waveform's dump into its place of the 64 (since
-    0.24.0, below). A file with one kit loads that kit too: it becomes the kit being played. With several, the kit
-    being played is loaded again if its place was among them.
-  - **Export Kit as SysEx…** saves the kit being played at its place in the memory and writes its dump to a file.
+#### Import a selection
+
+Open **Import SysEx…** in **KIT** or the size menu. Super starts with all
+valid dumps selected at their original numbers. The three tabs show how many
+kits, patterns and waves will be imported. A dot in a destination menu marks
+an occupied slot. **Result** shows what will be replaced.
+
+For example, to bring **A01–A08 into F01–F08** with their sounds, follow
+these steps.
+
+1. Click **Deselect all**. In **Patterns**, click the A01 row and Shift-click
+   A08. Click **Use highlighted**. For individual items use the checkboxes.
+2. Choose **Place selected patterns → Start at F01**. Placement uses source
+   order and stops at H16. You can also set each destination separately.
+3. Keep **Include linked kits** on. In **Kits**, choose **Place selected kits
+   → First available slots**, a starting number, or individual destinations.
+   The automatic choice skips stored kits, the playing kit and numbers still
+   needed by other patterns. Each shared kit comes in once. Check the updated
+   links in **Patterns**.
+4. Review the replacements. If **Load kit after import** is offered, leave
+   it checked to play that kit and replace unsaved edits. Clear it to keep
+   the working sound. Click **Import**. The entire selection is one undo step.
+
+The load option shows the actual kit number. A new link for track 1's
+playing pattern takes priority. Otherwise Super offers to load a single
+imported kit or refresh a replaced playing slot. If you keep the working
+sound, saving or exporting it later can overwrite the kit in that slot.
+
+**Select all** and **Deselect all** cover the whole file. **Use** and **Skip**
+below the table work on the visible tab or the highlighted range. Turn off
+**Include linked kits** to skip a kit that a selected pattern uses. Kits
+selected separately still come in. Moving one rewrites the links of the
+imported patterns that name it. Existing patterns keep their numbers.
+Replacing a kit can therefore change their sound.
+
+If a kit stays out of the import, its patterns keep the original kit number.
+Super identifies missing kits and shows when an existing kit will be used.
+Two items cannot share a destination. Super also blocks a move that would
+assign a different incoming kit to an unresolved reference. Adjust the
+marked destinations or skip the conflicting items.
+
+The last valid dump for a repeated source slot wins. Super reports skipped
+messages and short dumps. A short dump updates only the supplied part of a
+slot. A pattern ending before its kit number keeps the destination link.
+File import ignores commands such as Load Kit and Save Kit. Waveforms go
+to their original slots. Use [DigiPRO Manager](#digipro-manager) to move them.
+
+#### Export and compatibility
+
+For kit, pattern and bulk files, Super checks the actual data it will write.
+If a limit applies, choose **Cancel** or **Export Anyway**. Cancel leaves
+both the file and kit memory unchanged. Save the project or a Super preset
+to keep everything.
+
+| What the review flags | What goes into the file |
+|---|---|
+| More than 62 lock rows across the six tracks | The first 62 in track, page and parameter order. Reserved and imported MIDI rows count. The review names the omitted rows. |
+| More than 192 extra chord notes | The first 192 in step and track order. The review lists the omitted pitches by track and step. |
+| Different lengths or speeds | All six tracks take track 1's length and speed. A ½× or ¼× speed becomes 1×. |
+| Extended Ranges | The active knob and lock positions and first 16 ARP steps. The other range, range switch and filter tracking amounts stay in the project. The review also shows swing and ARP timing changes. |
+| Missing or unlinked kits and unsaved sounds | A pattern carries a number. Unlinked patterns use the playing kit number. A requested missing kit is exported as a default kit. |
+| DigiPRO user waves | Kits and locks carry slot numbers. Use **Export User Waveforms as SysEx…** separately. The review lists known user slots and warns when modulation could select others. |
+
+**KIT** and the size menu offer the same file commands. For single and
+bulk exports that include the playing kit, Super saves it to its slot in
+one undo step after a successful write. If the playing kit changes during
+review, the file still contains the reviewed sound and Super leaves the
+kit memory alone.
+
+  - **Export Kit as SysEx…** writes the playing kit, including unsaved edits.
   - **Export Pattern as SysEx…** writes the dump of the pattern the editor shows.
   - **Export Bulk SysEx…** writes one `.syx` file. Choose **All Kits and Patterns** for all 128 kits
     and 128 patterns. For a range, choose **Kits** (1–128), **Patterns with Kits** or **Patterns Only**
     (A01–H16). Both endpoints are included. For example, A16 to B03 exports four patterns.
     **Patterns with Kits** includes each referenced kit once. A pattern with no link uses the playing kit.
     Kits go first in slot order, then patterns in bank and number order.
-    - If the playing kit is included, Super saves it to its slot first, in one undo step.
     - **Empty slots are included.** Importing the file replaces the matching slots at the destination.
       Export user DigiPRO waveforms separately.
   - **Load Kit…** and **Save Kit As…** ask for a number, 1 to 128: a kit of the memory becomes the one being
@@ -439,6 +521,9 @@ across the six tracks. Save the project to keep edits beyond that limit.
     (since 0.23.0) empties a kit of the memory, as the unit's CLEAR KIT does; the kit being played stays as it is.
   - **[DigiPRO Manager…](#digipro-manager)** opens the 64 slots even when all of them hold factory waves.
     **Export User Waveforms as SysEx…** and **Erase User Waveforms…** work on all user slots at once.
+
+#### MIDI and playback
+
 - **From MIDI** (where the host passes SysEx to a plug-in; the answers go out on the plug-in's MIDI Out), the
   unit's own messages: a kit's dump (ID `52`) goes into the memory at its number and is not played until loaded,
   as on the unit; **load kit** (`58`) puts a kit of the memory into the parameters; **save kit** (`59`) puts the
@@ -451,7 +536,7 @@ across the six tracks. Save the project to keep edits beyond that limit.
   chord notes, the parameter locks of its seven pages, its swing track, its slide track and its arpeggiator with
   the rhythm track. The dump also holds the pattern's length and speed, TRANSPOSE settings, swing amount and
   kit. The plug-in keeps the MIDI tracks as received and sends them back out with the pattern.
-- **A pattern's kit.** Imported patterns can name a stored kit. At a queued
+- **A pattern's kit.** Imported and manually linked patterns can name a stored kit. At a queued
   change the outgoing arpeggiators get their last clock, then the new kit is
   ready for the first step. In PER TRACK, track 1 chooses the kit. A link to
   the current kit preserves unsaved edits. A link to a different stored kit
@@ -698,7 +783,7 @@ the actual wave level and bypasses the six tracks, effects and sequencer.
 Super suppresses preview when the host signals offline rendering. A live
 recording of A/B includes whatever you audition.
 
-Use **Import SysEx…** for a whole bank in its original slots. **Export User
+Use **Import SysEx…** for any selection of a bank in its original slots. **Export User
 Waveforms as SysEx…** writes every user wave in slot order. **Erase User
 Waveforms…** restores all 64 factory slots after confirmation. A waveform
 dump from a Monomachine or Elektron's C6 supplies the cycle and its nine
@@ -779,9 +864,10 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - **A kit with MULTI MODE at SEQ START or SEQ TRNSP** plays as ALL TRK (those two are not built); it goes back out
   as it came unless MULTI MODE is moved. **A TRIG POS aimed at a MIDI track** loads as OFF.
 - **SysEx** covers kits, patterns and user DigiPRO waveforms. Super does not read or write songs or global
-  settings. A dump goes to its own number. There is no option to receive it at a different slot.
+  settings. File import lets you choose kit and pattern destinations. Incoming
+  MIDI dumps go to their original numbers. MIDI requests are answered without a review window.
 - **Manual kit selection.** On the unit, loading a kit also assigns it to
-  the playing pattern. Super keeps the imported link.
+  the playing pattern. Super keeps the existing link until you change it in **PATTERN**.
 - **A pattern's dump has 62 lock slots for all six tracks**, as the unit's pattern has. Here each track can lock
   all 56 parameters; of more than 62 locked parameters in a pattern the last (by track, page, parameter) are left
   out of its dump. The dump's length and speed are track 1's (at PATTERNS = ALL TRACKS all six have the same).
@@ -838,6 +924,33 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.34.0
+
+- **File import and export.** Checked 60 local SysEx files at their original
+  slots, with kits and patterns relocated, and with just a selection imported.
+  The emulated OS 1.32B receiver accepted all 6,616 relocated dumps. Its
+  replies matched the exported bytes, including 2,247 patterns whose kit
+  references moved with their kits. One file needed a kit number left free
+  to avoid replacing an unresolved reference. Two damaged messages were
+  rejected. See the [0.32.1 checks](#0321) for the source files and limits.
+- **Review and undo.** A separate check covered 25,000 placement plans and
+  700 export cases with up to 336 synth lock rows and 48,768 extra notes
+  per pattern. The surviving rows and notes and the reported omissions
+  matched an independent count. Failed allocations left the project intact.
+  Offscreen AppKit tests exercised the controls, menu choices, project
+  restore, cancellation, a failed write and a change of sound during export.
+- **Playback.** A concurrent test made 1,000 link assignments, imported
+  200 banks and checked the kit numbers of 16,000 exported patterns while
+  playback changed patterns. The grid also keeps the first linked selection
+  made after host activation or reset, before the next audio block.
+- **Compatibility.** At 44.1, 48 and 96 kHz, 0.33.0 and 0.34.0 saved
+  identical project bytes and matched all 8,996,400 audio samples across
+  68 project cases. Another 12 projects with full remapped banks matched
+  across both versions, including 4,762,800 samples during pattern playback.
+  The six-track comparison with both emulated DSPs, including POLY, matched
+  all 25,344,000 output words. No physical Monomachine or live Bitwig
+  session was used for these checks.
 
 ### 0.33.0
 
@@ -1257,6 +1370,10 @@ with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
 
+0.34.0 adds [selective SysEx import](#import-a-selection), editable kit
+links in PATTERN and a [compatibility review](#export-and-compatibility)
+before writing kit, pattern and bulk files.
+
 0.33.0 adds the [DigiPRO Manager](#digipro-manager) for previewing and
 editing individual waveforms without changing the saved project format.
 
@@ -1484,6 +1601,12 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   return to silence.
 - The "bulk" part of `tests/gui_test.m` covers both menus, cancellation, ranges across banks, linked kits,
   empty slots, undo and a full file round trip through project state.
+- The "library", "links" and "compatibility" parts in `tests/sysex_gui.h`
+  exercise the import table, range placement, conflicts, pattern preview,
+  kit assignment and playback, copy across modes, and the warnings at
+  and beyond the file limits. They compare exported bytes with the review
+  and check that cancelling, a failed write or a project recall during
+  review leaves the stored kits alone.
 - `tests/gui_test.m`'s part "super" also takes the kit being played from the editor as a dump, changes it and gives
   it back: it is played, as undo steps, and the editor is made anew only after the call. The same with the pattern
   playing, which the editor then shows. The lanes as the slide and swing tracks (a cell, a drag and a right drag, the third

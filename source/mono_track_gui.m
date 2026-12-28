@@ -36,15 +36,17 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_33_0
-#define MTBulkView MonoSuperBulkView_0_33_0
-#define MTWaveView MonoSuperWaveView_0_33_0
+#define MTEditorView MonoSuperEditorView_0_34_0
+#define MTBulkView MonoSuperBulkView_0_34_0
+#define MTWaveView MonoSuperWaveView_0_34_0
+#define MTImportView MonoSuperImportView_0_34_0
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_SIZE, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
        C_RHYTHM,   /* the arpeggiator's rhythm and offset track (0.17.0) */
        C_FADER,    /* the LEVEL slider on each track strip */
        C_GCLEAR,   /* CLEAR PATTERN beside the grid's CPY and PST (0.23.0) */
+       C_GKIT,     /* kit linked to the framed pattern */
        C_MAX = 420 };
 /* The band has two mutually exclusive sets of controls. Each keeps its own hit boxes. */
 enum { S_TRACKS = -2, S_POLY = -1 };
@@ -65,6 +67,7 @@ static const CGFloat kPadY = 324, kLaneY = 281, kLaneH = 14;   /* the pads, and 
 static const CGFloat kDial = 22;   /* a knob's dial, up and down from its centre: the ring of 17, a lock's ring 4 out, 2 wide */
 static const struct { const char *text; CGFloat x, y; } kNames[5] = {{"MIDI TRIGS", 936, 278}, {"LOCKS", 1136, 278}, {"SCALE", 936, 330}, {"LANES", 936, 382}, {"SWING", 1136, 382}};
 static void patternName(int k, char t[4]) { snprintf(t, 4, "%c%02d", 'A' + k / 16, k % 16 + 1); }
+static NSString *patternTitle(int k) { char t[4]; patternName(k, t); return @(t); }
 typedef struct { int kind, id, section; NSRect r; const char *label; } Ctl;
 
 static const char *const kSection[4] = {NULL, "AMP", "FILT", "EFX"};   /* the first section is titled with the machine */
@@ -388,6 +391,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
 @end
 
 #include "mono_digipro_view.h"
+#include "mono_sysex_view.h"
 
 @implementation MTEditorView {
    const clap_plugin_t *_p;
@@ -420,6 +424,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    unsigned _routeHot;
    NSMenu *_menu;       /* the size sign's, while it is open */
    MTWaveView *_manager;
+   unsigned _recall;    /* ignore an open file or link panel after a state restore */
    int _list, _listId, _listNow, _listRow;   /* a list open on control _list, for parameter _listId: the value shown, the line under the pointer, */
    uint64_t _listSteps; /* or the locks of these steps, held when it opened, */
    NSRect _listBox;     /* where it is */
@@ -515,6 +520,10 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    _page = page <= [self lastPage] ? page : 0;   /* a shorter track leaves the window's choice intact */
    if (_track >= 0 && keepSetup >= 0 && CACurrentMediaTime() - keepAt < 2) _setup = keepSetup;
    keepSetup = -1;
+   if (_track >= 0 && *mt_ui_grid_cursor(_p) >= 0) {
+      _setup = W_PAT;
+      _cursor = *mt_ui_grid_cursor(_p);
+   }
    _keys = !mt_ui_keys_off(plugin);   /* on, unless DEFAULT kept it off in this instance */
    _keySeen = atomic_load_explicit(&ui->keys_count, memory_order_acquire);
    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
@@ -599,12 +608,14 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    [self add:C_GCOPY id:0 section:S_PAT rect:NSMakeRect(pw.origin.x + 32, NSMaxY(pw) - 30, 30, 18) label:"CPY"];
    [self add:C_GPASTE id:0 section:S_PAT rect:NSMakeRect(pw.origin.x + 66, NSMaxY(pw) - 30, 30, 18) label:"PST"];
    if (_track >= 0) [self add:C_GCLEAR id:0 section:S_PAT rect:NSMakeRect(pw.origin.x + 100, NSMaxY(pw) - 30, 30, 18) label:"CLR"];
+   if (_track >= 0) [self add:C_GKIT id:0 section:S_PAT rect:NSMakeRect(pw.origin.x + 156, NSMaxY(pw) - 31, 136, 20) label:NULL];
    [self add:C_PCHANGE id:0 section:S_PAT rect:NSMakeRect(NSMaxX(pw) - 106, NSMaxY(pw) - 30, 54, 18) label:"AT END"];   /* PATTERN CHANGE, named beside them */
    [self add:C_PCHANGE id:1 section:S_PAT rect:NSMakeRect(NSMaxX(pw) - 48, NSMaxY(pw) - 30, 40, 18) label:"NOW"];
    const NSRect key = [self setupRect:1];
    [self add:C_SWITCH id:P_HPKEY section:S_KEY rect:NSMakeRect(key.origin.x + 180, key.origin.y + 70, 64, 44) label:"HPF"];
    [self add:C_SWITCH id:P_LPKEY section:S_KEY rect:NSMakeRect(key.origin.x + 180, key.origin.y + 174, 64, 44) label:"LPF"];
    if (_track >= 0) [self addUnit];
+   if (_setup == W_PAT) [self followPatterns];
    [self followRoutes];
    return self;
 }
@@ -916,6 +927,7 @@ static int polyPitch(uint64_t notes, int t) { return (int)((notes >> (8 * t)) & 
    [C(LINE, 1) setFill];
    NSRectFill(NSMakeRect(w.origin.x + 1, w.origin.y + 29, w.size.width - 2, 1));
    if (_setup == W_PAT) drawText("CHANGE", NSMakeRect(NSMaxX(w) - 172, NSMaxY(w) - 27, 60, 14), 10, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentRight);
+   if (_setup == W_PAT && _track >= 0) [self drawPatternLink:w];
    [self drawHeadings:w];
    for (int i = 0; i < _n; ++i)
       if (_c[i].section == S_VEL + _setup) [self drawCtl:i context:g];
@@ -1024,6 +1036,7 @@ static int polyPitch(uint64_t notes, int t) { return (int)((notes >> (8 * t)) & 
       case C_COPY: case C_PASTE: case C_PCOPY: case C_PPASTE: case C_PLOCKS: case C_GCOPY: case C_GPASTE: case C_GCLEAR: [self drawCopyButton:c index:i]; break;
       case C_PATTERN: [self drawPatternButton:c]; break;
       case C_GRID: [self drawGrid:c]; break;
+      case C_GKIT: [self drawKitLink:c]; break;
       case C_PCHANGE: [self drawChange:c]; break;
       case C_LANE: [self drawLane:c]; break;
       case C_LEN: case C_SPEED: case C_PAGE: [self drawScale:c]; break;
@@ -1451,8 +1464,9 @@ static NSRect faderRail(const Ctl *c) {
    if (_setup != 2 || CACurrentMediaTime() < _hasAt) return;
    _hasAt = CACurrentMediaTime() + 0.25;
    _has[0] = _has[1] = 0;
+   const BOOL all = _track >= 0 && mt_ui_own(_p, SU_PAT_LINK);
    for (int k = 0; k < UI_PATTERNS; ++k)
-      if (mt_ui_pattern_has(_p, k)) _has[k >> 6] |= 1ull << (k & 63);
+      if (all ? mt_ui_pattern_content(_p, k) : mt_ui_pattern_has(_p, k)) _has[k >> 6] |= 1ull << (k & 63);
 }
 - (NSRect)cellRect:(int)k { const NSRect r = _c[_grid].r; return NSMakeRect(r.origin.x + 22 + k % 16 * kCellW, r.origin.y + k / 16 * kCellH, kCellW, kCellH); }
 /* The pad whose lane cell is at this point, or -1 between them. */
@@ -1538,15 +1552,103 @@ static NSRect faderRail(const Ctl *c) {
       if (k == next && next != now) strokeRound(NSInsetRect(cell, -1, -1), 5, 2, C(VALUE, [self pulse]));
       if (k == _cursor) strokeRound(NSInsetRect(cell, -1.5, -1.5), 5, 1.5, C(PLUME, 1));
       else if (k == _gridHover && k != now) strokeRound(cell, 4, 1, C(TEXT, 0.7));
+      const int kit = mt_ui_pattern_kit(_p, k);
+      if (kit >= 0) {
+         const BOOL saved = mt_ui_kit_info(_p, kit, NULL);
+         fillRound(NSMakeRect(NSMaxX(cell)-5, NSMinY(cell)+2, 3, 3), 1.5, C(saved ? (k == now ? DARK : NOTE) : LOCK, 1));
+      }
       char num[3];
       snprintf(num, sizeof num, "%d", k % 16 + 1);
       drawText(num, NSMakeRect(cell.origin.x, cell.origin.y + 3, cell.size.width, 12), 9, NSFontWeightSemibold,
                k == now ? C(DARK, 1) : has ? C(TEXT, 1) : C(MUTED, 0.7), NSTextAlignmentCenter);
    }
 }
+/* The header can follow a hover. The footer and every action always name
+ * the framed pattern, even when playback advances while a menu is open. */
+- (void)drawPatternLink:(NSRect)w {
+   const int k = _gridHover < 0 ? _cursor : _gridHover, kit = mt_ui_pattern_kit(_p, k);
+   char name[MT_KIT_NAME + 1], code[4], text[64];
+   patternName(k, code);
+   const BOOL saved = mt_ui_kit_info(_p, kit, name);
+   if (!mt_ui_own(_p, SU_PAT_LINK))
+      drawText("TRK 1 RECALLS KIT", NSMakeRect(w.origin.x + 82, w.origin.y + 8, 118, 15), 10, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentLeft);
+   if (kit < 0) snprintf(text, sizeof text, "%s   KEEP CURRENT KIT", code);
+   else snprintf(text, sizeof text, "%s   KIT %02d   %s", code, kit + 1, saved ? name : "MISSING");
+   drawText(text, NSMakeRect(w.origin.x + 203, w.origin.y + 8, 234, 15), 11, NSFontWeightSemibold,
+            C(kit < 0 ? MUTED : saved ? NOTE : LOCK, 1), NSTextAlignmentRight);
+}
+- (void)drawKitLink:(const Ctl *)c {
+   const int kit = mt_ui_pattern_kit(_p, _cursor);
+   const unsigned color = kit >= 0 && !mt_ui_kit_info(_p, kit, NULL) ? LOCK : PLUME;
+   char code[4], text[32];
+   patternName(_cursor, code);
+   if (kit < 0) snprintf(text, sizeof text, "%s  KIT  —", code);
+   else snprintf(text, sizeof text, "%s  KIT  %02d", code, kit + 1);
+   fillRound(c->r, 4, C(color, 0.09));
+   strokeRound(c->r, 4, 1, C(color, 0.7));
+   drawText(text, NSMakeRect(NSMinX(c->r)+6, NSMinY(c->r)+4, 106, 14), 10, NSFontWeightSemibold, C(color, 1), NSTextAlignmentCenter);
+   drawText("▾", NSMakeRect(NSMaxX(c->r)-22, NSMinY(c->r)+2, 16, 16), 12, NSFontWeightMedium, C(color, 1), NSTextAlignmentCenter);
+}
+- (void)assignPatternKit:(NSMenuItem *)item {
+   if (!self.superview) return;
+   const int k = [item.representedObject intValue], kit = (int)item.tag;
+   if (kit == -2) {
+      MTEditorView *me = self;
+      const unsigned recall = _recall;
+      NSAlert *ask = [NSAlert new];
+      ask.messageText = [NSString stringWithFormat:@"Save playing kit and link %@", patternTitle(k)];
+      ask.informativeText = @"Enter a kit number from 1 to 128. Saving replaces that slot for every pattern that uses it.";
+      NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 22)];
+      field.integerValue = mt_ui_kit(_p)+1;
+      ask.accessoryView = field;
+      [ask addButtonWithTitle:@"Save and Link"];
+      [ask addButtonWithTitle:@"Cancel"];
+      ask.window.initialFirstResponder = field;
+      if ([ask runModal] != NSAlertFirstButtonReturn || !me.superview || recall != me->_recall) return;
+      NSScanner *number = [NSScanner scannerWithString:field.stringValue];
+      NSInteger n;
+      if (![number scanInteger:&n] || !number.isAtEnd || n < 1 || n > MT_KITS || !mt_ui_save_link(me->_p, k, (int)n-1)) { NSBeep(); return; }
+   } else if (!mt_ui_link_kit(_p, k, kit)) { NSBeep(); return; }
+   _hasAt = 0;
+   [self tick:nil];
+}
+- (void)openKitLink:(const Ctl *)c {
+   MTEditorView *me = self;
+   [self endScroll];
+   [self letKeysGo];
+   const int k = _cursor, linked = mt_ui_pattern_kit(_p, k), playing = mt_ui_kit(_p);
+   NSMenu *menu = [NSMenu new];
+   menu.autoenablesItems = NO;
+   NSString *title = [NSString stringWithFormat:@"%@   ·   %@", patternTitle(k), mt_ui_pattern_trigs(_p,k) ?
+                         @"On next selection" : @"Empty pattern  ·  Use NOW to recall"];
+   [menu addItemWithTitle:title action:nil keyEquivalent:@""].enabled = NO;
+   void (^choice)(NSString *, int) = ^(NSString *text, int kit) {
+      NSMenuItem *it = [menu addItemWithTitle:text action:@selector(assignPatternKit:) keyEquivalent:@""];
+      it.target = me;
+      it.representedObject = @(k);
+      it.tag = kit;
+      if (kit == linked) it.state = NSControlStateValueOn;
+   };
+   choice(@"Keep Current Kit (Unlink)", -1);
+   choice(@"Save Playing Kit and Link…", -2);
+   BOOL first = YES;
+   for (int n = 0; n < MT_KITS; ++n) {
+      char name[MT_KIT_NAME+1];
+      const BOOL saved = mt_ui_kit_info(_p, n, name);
+      if (!saved && n != linked) continue;
+      if (first) { [menu addItem:NSMenuItem.separatorItem]; first = NO; }
+      choice([NSString stringWithFormat:@"Kit %02d%@%@", n+1, *name ? [@"   " stringByAppendingString:@(name)] : @"",
+              !saved ? @"   (missing)" : n == playing ? @"   (playing)" : @""], n);
+      menu.itemArray.lastObject.enabled = saved;
+   }
+   _menu = menu;
+   [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(c->r), NSMaxY(c->r)+2) inView:self];
+   me->_menu = nil;
+}
 - (void)moveCursor:(int)k {
    if (k < 0 || k >= UI_PATTERNS || k == _cursor) return;
    _cursor = k;
+   if (_track >= 0) *mt_ui_grid_cursor(_p) = k;
    [self tick:nil];
 }
 /* BANK and NUMBER set: stopped it plays at once, else as PATTERN CHANGE says. The frame goes there too, so CPY copies what was picked.
@@ -1555,8 +1657,8 @@ static NSRect faderRail(const Ctl *c) {
  * if that is ever heard. */
 - (void)pickPattern:(int)k {
    [self moveCursor:k];
-   if ([self base:P_BANK] != k / 16) mt_ui_set(_p, P_BANK, k / 16);
-   if ([self base:P_NUMBER] != k % 16) mt_ui_set(_p, P_NUMBER, k % 16);
+   if ([self base:P_BANK] != k / 16) mt_ui_grid_set(_p, P_BANK, k / 16);
+   if ([self base:P_NUMBER] != k % 16) mt_ui_grid_set(_p, P_NUMBER, k % 16);
 }
 - (void)drawChange:(const Ctl *)c {
    const BOOL on = ([self base:P_PAT_NOW] >= 0.5) == (c->id == 1);
@@ -2248,7 +2350,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
    case C_COPY: return [self stepHasContent:[self stepOf:c->id]];
    case C_PASTE: return _ui->clip_full;
    case C_PCOPY: return !mt_ui_page_empty(_p, _page);
-   case C_GCOPY: return mt_ui_pattern_has(_p, _cursor);
+   case C_GCOPY: return _track >= 0 && mt_ui_own(_p, SU_PAT_LINK) ? mt_ui_pattern_occupied(_p, _cursor) : mt_ui_pattern_has(_p, _cursor);
    case C_GPASTE: return _ui->pat_full;
    case C_GCLEAR: return YES;   /* at ALL TRACKS the other tracks' part is not this one's to judge */
    default: return _ui->page_full;
@@ -2439,10 +2541,34 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
    (void)m;
    NSOpenPanel *panel = [NSOpenPanel openPanel];
    MTEditorView *me = self;   /* the host may destroy the editor while the panel is open: then its plug-in may be gone too */
-   panel.message = @"A SysEx file from the unit: kits, patterns and DigiPRO waveforms";
-   if ([panel runModal] != NSModalResponseOK || !me.superview) return;
+   const unsigned recall = _recall;
+   panel.message = @"Choose a SysEx file to review its kits, patterns and DigiPRO waveforms.";
+   if ([panel runModal] != NSModalResponseOK || !me.superview || recall != me->_recall) return;
    NSData *d = [NSData dataWithContentsOfURL:panel.URL];
-   if (![me importSysexData:d]) NSBeep();
+   MtImport *file = mt_ui_import_read(me->_p, d.bytes, d.length);
+   NSAlert *review = [NSAlert new];
+   if (!file || !(file->count[MT_IN_KIT] + file->count[MT_IN_PATTERN] + file->count[MT_IN_WAVE])) {
+      free(file);
+      review.messageText = @"No items to import";
+      review.informativeText = d ? @"Choose a file with valid Monomachine kit, pattern or DigiPRO waveform dumps." : @"Super could not read this file.";
+      [review addButtonWithTitle:@"OK"];
+      [review runModal];
+      return;
+   }
+   review.messageText = @"Import SysEx";
+   review.informativeText = [NSString stringWithFormat:@"%@\nChoose what to use. A dot marks an occupied destination.", panel.URL.lastPathComponent];
+   NSButton *accept = [review addButtonWithTitle:@"Import"];
+   [review addButtonWithTitle:@"Cancel"];
+   MTImportView *options = [[MTImportView alloc] initWithFile:file action:accept];
+   review.accessoryView = options;
+   if ([review runModal] != NSAlertFirstButtonReturn || !me.superview || recall != me->_recall) return;
+   if (![options apply:me->_p]) {
+      NSAlert *failed = [NSAlert new];
+      failed.messageText = @"Nothing was imported";
+      failed.informativeText = @"The selection could not be applied. Check the playing pattern, kit and destination slots and try again.";
+      [failed addButtonWithTitle:@"OK"];
+      [failed runModal];
+   }
 }
 /* KIT and the size sign share these commands. The manager also opens
  * on a factory-only bank, to preview waves and load the first one. */
@@ -2508,13 +2634,39 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
    [a addButtonWithTitle:@"Cancel"];
    if ([a runModal] == NSAlertFirstButtonReturn && me.superview) [me eraseUserWaves];
 }
+- (void)writeSysex:(NSURL *)url kind:(int)kind low:(int)lo high:(int)hi {
+   MTEditorView *me = self;
+   const unsigned recall = _recall;
+   MtExport *file = mt_ui_export_make(_p, kind, lo, hi);
+   if (!file) { NSBeep(); return; }
+   if (sxConfirm(sxReport(file)) && me.superview && recall == me->_recall) {
+      NSData *data = [NSData dataWithBytesNoCopy:file->bytes length:file->size freeWhenDone:NO];
+      NSError *error = nil;
+      if (![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
+         NSAlert *failed = [NSAlert new];
+         failed.messageText = @"Could not save the SysEx file";
+         failed.informativeText = error.localizedDescription ?: @"Check the destination and try again.";
+         [failed addButtonWithTitle:@"OK"];
+         [failed runModal];
+      } else if (!mt_ui_export_store(me->_p, file)) {
+         NSAlert *changed = [NSAlert new];
+         changed.messageText = @"SysEx file saved";
+         changed.informativeText = @"The playing kit changed during review. Super wrote the reviewed file and left the kit memory untouched.";
+         [changed addButtonWithTitle:@"OK"];
+         [changed runModal];
+      }
+   }
+   mt_ui_export_free(file);
+}
 - (void)exportKit:(NSMenuItem *)m {
    (void)m;
    NSSavePanel *panel = [NSSavePanel savePanel];
    MTEditorView *me = self;
+   const unsigned recall = _recall;
    panel.nameFieldStringValue = @"kit.syx";
-   if ([panel runModal] != NSModalResponseOK || !me.superview) return;
-   if (![[me kitSysex] writeToURL:panel.URL atomically:YES]) NSBeep();
+   panel.message = @"Exporting stores the playing kit in its slot.";
+   if ([panel runModal] != NSModalResponseOK || !me.superview || recall != me->_recall) return;
+   [me writeSysex:panel.URL kind:MT_SX_ONE_KIT low:0 high:0];
 }
 /* The kit memory by number, 1 to 128 as the unit counts them. */
 - (BOOL)loadKitNumber:(int)n { return mt_ui_kit_load(_p, n - 1); }
@@ -2541,23 +2693,24 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
    (void)m;
    NSSavePanel *panel = [NSSavePanel savePanel];
    MTEditorView *me = self;
+   const unsigned recall = _recall;
    panel.nameFieldStringValue = @"pattern.syx";
-   if ([panel runModal] != NSModalResponseOK || !me.superview) return;
-   if (![[me patternSysex] writeToURL:panel.URL atomically:YES]) NSBeep();
+   panel.message = @"A pattern carries its kit number. Use Export Bulk SysEx to include the kit.";
+   if ([panel runModal] != NSModalResponseOK || !me.superview || recall != me->_recall) return;
+   [me writeSysex:panel.URL kind:MT_SX_ONE_PATTERN low:0 high:0];
 }
 - (void)exportBulk:(NSMenuItem *)m {
    (void)m;
    MTEditorView *me = self;
+   const unsigned recall = _recall;
    NSSavePanel *panel = [NSSavePanel savePanel];
    panel.nameFieldStringValue = @"Mono Super.syx";
-   panel.message = @"The file includes empty slots. If you include the playing kit, Super saves it to its slot first.";
+   panel.message = @"The file includes empty slots. Including the playing kit also saves it to its slot.";
    MTBulkView *options = [MTBulkView new];
    panel.accessoryView = options;
-   if ([panel runModal] != NSModalResponseOK || !me.superview) return;
-   size_t n = 0;
-   uint8_t *bytes = mt_ui_sysex_bulk(me->_p, (int)options.kind.indexOfSelectedItem,
-                                     (int)options.first.indexOfSelectedItem, (int)options.last.indexOfSelectedItem, &n);
-   if (!bytes || ![[NSData dataWithBytesNoCopy:bytes length:n freeWhenDone:YES] writeToURL:panel.URL atomically:YES]) NSBeep();
+   if ([panel runModal] != NSModalResponseOK || !me.superview || recall != me->_recall) return;
+   [me writeSysex:panel.URL kind:(int)options.kind.indexOfSelectedItem
+                 low:(int)options.first.indexOfSelectedItem high:(int)options.last.indexOfSelectedItem];
 }
 /* A larger window is moved as far as it takes to be on its screen, its title bar first. */
 - (void)pickSize:(NSMenuItem *)m {
@@ -2649,6 +2802,7 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
       _hasAt = 0;
       [self followPatterns];
    }
+   if (_track >= 0) *mt_ui_grid_cursor(_p) = w == W_PAT ? _cursor : -1;
    if (w >= 0) {
       [self setNeedsDisplayInRect:NSInsetRect([self setupRect:w], -6, -6)];
       for (int i = 0; i < _n; ++i)
@@ -2853,8 +3007,23 @@ static uint64_t mixText(uint64_t h, const char *t) {
    case C_GRID: {
       const int next = [self patNext];
       h = mix(mix(mix(mix(mix(h, [self patNow]), next), _cursor), _gridHover), next != [self patNow] ? [self pulseLevel] : 0);
+      if (_track >= 0) {
+         h = mix(h, mt_ui_own(_p, SU_PAT_LINK));
+         const int show = _gridHover < 0 ? _cursor : _gridHover;
+         for (int k = 0; k < UI_PATTERNS; ++k) {
+            const int kit = mt_ui_pattern_kit(_p, k);
+            char name[MT_KIT_NAME + 1];
+            const BOOL saved = mt_ui_kit_info(_p, kit, k == show ? name : NULL);
+            h = mix(h, kit + 1 + 256*saved);
+            if (k == show) h = mixText(h, name);
+         }
+      }
       for (int w = 0; w < 4; ++w) h = mix(h, (double)(uint32_t)(_has[w >> 1] >> (32 * (w & 1))));   /* whole in a double */
       return h;
+   }
+   case C_GKIT: {
+      const int kit = mt_ui_pattern_kit(_p, _cursor);
+      return mix(mix(mix(h, _cursor), kit), mt_ui_kit_info(_p, kit, NULL));
    }
    case C_CLEAR: return mix(mix(h, [self canClear]), [self keysReach]);
    case C_COPY: case C_PASTE: case C_PCOPY: case C_PPASTE: case C_PLOCKS: case C_GCOPY: case C_GPASTE: case C_GCLEAR: {
@@ -2933,6 +3102,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
          _sig[i] = s;
          NSRect dirty = _c[i].r;
          if (_c[i].kind == C_RHYTHM) { dirty.origin.y -= 52; dirty.size.height += 52; }   /* counter and hover readout */
+         if (_c[i].kind == C_GRID && _track >= 0) { dirty.origin.y -= 38; dirty.size.height += 38; }
          [self setNeedsDisplayInRect:NSInsetRect(dirty, -3, -3)];
       }
    }
@@ -3234,6 +3404,8 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 /* A state loaded meanwhile stays as it is: what a pin would put back is the old one's. */
 - (void)loaded {
+   ++_recall;
+   [_menu cancelTrackingWithoutAnimation];
    [_manager resign];   /* drop any pending name or drag before the editor rebuild */
    [self closeList];
    if (_rhythmChanged || _rhythmDrag) mt_ui_change_cancel(_p);
@@ -3583,7 +3755,8 @@ static uint64_t mixText(uint64_t h, const char *t) {
    case C_MACHINE: [self openMachines:i]; _listPress = YES; _listAt = pt; break;   /* held and let go on a line, it picks it */
    case C_PATTERN: [self showSetup:_setup == 2 ? -1 : 2]; break;
    case C_CLOSE: [self showSetup:-1]; break;
-   case C_PCHANGE: mt_ui_set(_p, P_PAT_NOW, c->id); break;
+   case C_PCHANGE: mt_ui_grid_set(_p, P_PAT_NOW, c->id); break;
+   case C_GKIT: [self openKitLink:c]; return;
    case C_LANE: [self pressLane:c at:pt right:NO]; break;   /* the one trig, as the unit's TRIG SELECT on AMP, FILTER or LFO, or the step in the track's slide or swing track; ctrl-click too (the user's choice) */
    case C_GRID: {   /* a click picks one; ctrl-click, as right-click, only puts CPY and PST there */
       const int k = [self cellAt:pt];

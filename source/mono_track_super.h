@@ -16,7 +16,7 @@
 
 _Static_assert(SU_TRACKS == 2 * MK_TRACKS, "six tracks (mono_track_ui.h has SUPER's own parameters' numbers)");
 enum { SU_STRIDE = 256, SU_OWN = SU_TRACKS * SU_STRIDE };
-enum { SU_KITS = 128, SU_NO_KIT = 0xff, SU_SYSEX = 1 << 18, SU_SYSEX_OUT = MX_MESSAGE(MX_PATTERN_SIZE) };
+enum { SU_KITS = MT_KITS, SU_NO_KIT = 0xff, SU_SYSEX = 1 << 18, SU_SYSEX_OUT = MX_MESSAGE(MX_PATTERN_SIZE) };
 /* A pattern's settings that are not a track's steps, one byte each: TRANSPOSE's nineteen in the parameters' order, then
  * the swing amount, then the arpeggiators' nine a track. A pattern's record in a state: the first twenty, the six tracks'
  * swing masks, their slide masks, the arpeggiators' settings, and their rhythm and offset tracks of 16 bytes. */
@@ -141,6 +141,7 @@ typedef struct {
    /* main thread */
    int shown;                         /* the track whose editor is open */
    int scale_page;                    /* last SCALE page chosen in this window, shared by all tracks */
+   int grid_cursor;                   /* framed pattern while the grid is open. Never saved */
    bool gui, hidden;                  /* hidden: the host hid the editor and has not shown it since */
    void *parent;
    /* audio thread */
@@ -669,7 +670,7 @@ static int su_image_chord(const uint8_t *b, int t, int step, uint8_t *notes) {
 }
 /* Leave the complete original chord encoding alone for unrelated edits.
  * After a chord edit, write the playable notes in the OS's search order. */
-static void su_give_chords(const Super *u, int k, uint8_t *b) {
+static void su_give_chords(const Super *u, int k, uint8_t *b, MtPatternReport *report) {
    uint8_t list[2*XP_CHORD_MAX], notes[UI_CHORD_MAX], old[UI_CHORD_MAX];
    uint64_t mask[SU_TRACKS] = {0};
    bool changed = false;
@@ -678,9 +679,15 @@ static void su_give_chords(const Super *u, int k, uint8_t *b) {
       for (int t = 0; t < SU_TRACKS; ++t) {
          const int n = mt_ui_chord(&u->track[t]->ui.pat[k], st, notes);
          if (!changed) changed = n != su_image_chord(b, t, st, old) || memcmp(notes, old, (size_t)n);
-         for (int i = 0; i < n && count < XP_CHORD_MAX; ++i) {
-            mask[t] |= 1ull << st;
+         for (int i = 0; i < n; ++i) {
             const int e = st | t << 6 | notes[i] << 9;
+            if (report) {
+               const int at = report->notes++ - XP_CHORD_MAX;
+               if (!at) report->omitted = malloc(UI_STEPS * SU_TRACKS * UI_CHORD_MAX * sizeof *report->omitted);
+               if (at >= 0 && report->omitted) report->omitted[at] = (uint16_t)e;
+            }
+            if (count == XP_CHORD_MAX) continue;
+            mask[t] |= 1ull << st;
             list[2*count] = (uint8_t)(e >> 8);
             list[2*count++ + 1] = (uint8_t)e;
          }
@@ -748,7 +755,7 @@ static int su_pat_kit(const Super *u, int k) {
  * it was while it still says the lock's value (an LFO's list keeps the raw value the unit had); the MIDI tracks' locks
  * keep their slots. The unit has 62 slots for all six tracks: of more locked parameters the last are left out. The
  * length and speed are track 1's. */
-static void su_pat_give(const Super *u, int k, uint8_t *b) {
+static void su_fill_pattern(const Super *u, int k, uint8_t *b, MtPatternReport *report) {
    static uint8_t was[XP_LOCK_SLOTS * 64];   /* main thread only */
    static int8_t at[SU_TRACKS * 64];        /* each parameter's old slot, -1 none */
    int slot = 0;
@@ -773,9 +780,23 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
       const uint64_t empty = atomic_load_explicit(&q->empty_slots, memory_order_relaxed);
       for (int id = 0; id < 64; ++id) {
          const int old = at[64 * t + id];
-         bool has = old >= 0 && (id >= UI_LOCKS || (empty >> id & 1));
-         for (int i = 0; i < UI_STEPS && id < UI_LOCKS; ++i) has |= atomic_load_explicit(&q->lock[i][id], memory_order_relaxed) >= 0;
-         if (!has || slot >= XP_LOCK_SLOTS) continue;
+         bool written = false;
+         for (int i = 0; i < UI_STEPS && id < UI_LOCKS; ++i) written |= atomic_load_explicit(&q->lock[i][id], memory_order_relaxed) >= 0;
+         const bool has = written || (old >= 0 && (id >= UI_LOCKS || (empty >> id & 1)));
+         if (!has) continue;
+         if (report) ++report->locks;
+         if (slot >= XP_LOCK_SLOTS) {
+            if (report) {
+               report->dropped[t] |= UINT64_C(1) << id;
+               if (!written) {
+                  bool empty_row = true;
+                  if (id >= UI_LOCKS && old >= 0)
+                     for (int i = 0; i < UI_STEPS; ++i) if (was[64*old+i] != 0xff) { empty_row = false; break; }
+                  if (empty_row) report->reserved[t] |= UINT64_C(1) << id;
+               }
+            }
+            continue;
+         }
          b[XP_SLOTS + 8 * t + id / 8] |= (uint8_t)(1 << id % 8);
          for (int i = 0; i < UI_STEPS; ++i) {
             const int v = id < UI_LOCKS ? atomic_load_explicit(&q->lock[i][id], memory_order_relaxed) : -1, n = id >= P_LFO && id < UI_LOCKS ? lfo_size[(id - P_LFO) % 8] : 0;
@@ -787,6 +808,11 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
          ++slot;
       }
       const _Atomic int8_t *a = u->controls[su_slot(u)].scene[k] + SU_SCENE_V10 + SU_ARP_PER * t;
+      if (report) {
+         report->length[t] = pat_length(q);
+         report->speed[t] = pat_speed(q);
+         for (int i = 16; i < 64; ++i) if (atomic_load(&u->rhythm[k][t][i]) != 64) report->rhythm |= 1u << t;
+      }
       b[XP_ARP_MODE + t] = (uint8_t)atomic_load_explicit(&a[A_MODE], memory_order_relaxed);
       b[XP_ARP_SPEED + t] = (uint8_t)atomic_load_explicit(&a[A_SPD], memory_order_relaxed);
       b[XP_ARP_PLAY + t] = (uint8_t)(atomic_load_explicit(&a[A_PLAY], memory_order_relaxed) | atomic_load_explicit(&a[A_OJMP], memory_order_relaxed) << 3);
@@ -798,9 +824,9 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
       b[XP_TR_SCALE + t] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][1 + SU_TRACKS + t], memory_order_relaxed);
       b[XP_TR_KEY + t] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][1 + 2 * SU_TRACKS + t], memory_order_relaxed);
    }
-   su_give_chords(u, k, b);
-   b[XP_LENGTH] = (uint8_t)pat_length(&u->track[0]->ui.pat[k]);
-   b[XP_SPEED] = (uint8_t)pat_speed(&u->track[0]->ui.pat[k]);
+   su_give_chords(u, k, b, report);
+   b[XP_LENGTH] = (uint8_t)(report ? report->length[0] : pat_length(&u->track[0]->ui.pat[k]));
+   b[XP_SPEED] = (uint8_t)(report ? report->speed[0] : pat_speed(&u->track[0]->ui.pat[k]));
    if (b[XP_SPEED] > 3) b[XP_SPEED] = 0;
    b[XP_TR] = (uint8_t)atomic_load_explicit(&u->controls[su_slot(u)].scene[k][0], memory_order_relaxed);
    memset(b + XP_AMOUNT, 0, 3);
@@ -811,22 +837,19 @@ static void su_pat_give(const Super *u, int k, uint8_t *b) {
       b[XP_LOCKS - 1] = (uint8_t)slot;
       if (!had_slots) memset(b + XP_LOCKS + 64*slot, 0xff, sizeof was - (size_t)64*slot);
    }
-   b[XP_KIT] = (uint8_t)su_pat_kit(u, k);
+   b[XP_KIT] = (uint8_t)(report ? report->kit : su_pat_kit(u, k));
 }
+static void su_pat_give(const Super *u, int k, uint8_t *b) { su_fill_pattern(u, k, b, NULL); }
 /* Pattern k as its image: what it was received as, or a cleared pattern, with the pattern as it is now. */
 static void su_pat_image(const Super *u, int k, uint8_t *b) {
    if (u->pat_raw[k]) memcpy(b, u->pat_raw[k], MX_PATTERN_SIZE); else mx_pattern_clear(b);
    su_pat_give(u, k, b);
 }
 /* MIDI replies and files use the same dumps. Scratch space belongs to the main thread. */
-static int su_dump_pattern_with(const Super *u, int k, int kit, uint8_t *out) {
+static int su_dump_pattern(const Super *u, int k, uint8_t *out) {
    static uint8_t mem[MX_PATTERN_SIZE], runs[2 * MX_PATTERN_SIZE];
    su_pat_image(u, k, mem);
-   mem[XP_KIT] = (uint8_t)kit;
    return mx_dump(MX_PATTERN, MX_PATTERN_VERSION, k, mem, MX_PATTERN_SIZE, out, runs);
-}
-static int su_dump_pattern(const Super *u, int k, uint8_t *out) {
-   return su_dump_pattern_with(u, k, su_pat_kit(u, k), out);
 }
 static int su_dump_kit(const Super *u, int k, uint8_t *out) {
    static uint8_t empty[MX_KIT_SIZE], runs[2 * MX_KIT_SIZE];
@@ -918,9 +941,9 @@ static int su_wave_dump(const Super *u, int k, uint8_t *out) {
 
 #include "mono_digipro.h"
 
-/* File and MIDI messages reach this receiver on the main thread. A kit dump updates its slot.
- * The file importer decides which kit to load after the last message. Older patterns are converted
- * once, in the stored image, so MIDI tracks and the six playing tracks use the same version. */
+/* MIDI messages reach this receiver on the main thread. A kit dump updates its slot.
+ * Files are reviewed separately. Both convert older patterns in the stored image
+ * so MIDI tracks and the six playing tracks use the same version. */
 static bool su_sysex(Super *u, const uint8_t *msg, int n) {
    int version, number;
    switch (mx_id(msg, n)) {
@@ -3273,6 +3296,7 @@ static bool su_gui_create(const clap_plugin_t *p, const char *api, bool floating
    if (u->gui) return false;
    u->shown = (int)lrint(su_value(u, SU_EDIT));
    u->scale_page = 0;
+   u->grid_cursor = -1;
    u->gui = gui_create(su_shown(p), api, floating);
    return u->gui;
 }
@@ -3453,87 +3477,8 @@ void mt_ui_meter(const clap_plugin_t *p, float peak[SU_TRACKS][2]) {
    for (int t = 0; t < SU_TRACKS; ++t)
       for (int c = 0; c < 2; ++c) peak[t][c] = u ? (float)atomic_exchange_explicit(&u->meter[t][c], 0, memory_order_relaxed) / 8388608.0f : 0;
 }
-/* A .syx file's bytes, from the editor: every message of the unit's in it (kits, patterns, DigiPRO waveforms) is taken as
- * from MIDI; how many were. A file
- * of one kit is that kit to play: it is loaded too. With more, the kit being played is loaded again if it was among
- * them. The editor is made anew a moment later, not within this call. */
-int mt_ui_sysex_import(const clap_plugin_t *p, const uint8_t *bytes, size_t n) {
-   const Plugin *s = p->plugin_data;
-   Super *u = s->super;
-   int taken = 0, kits = 0, last = -1;
-   bool mine = false;
-   if (!u) return 0;
-   for (size_t i = 0; i < n; ++i) {
-      if (bytes[i] != 0xf0) continue;
-      size_t end = i + 1;
-      while (end < n && bytes[end] != 0xf7 && bytes[end] != 0xf0) ++end;
-      if (end >= n || bytes[end] != 0xf7 || end - i + 1 > SU_SYSEX_OUT) { i = end - 1; continue; }
-      const int size = (int)(end - i + 1);
-      if (su_sysex(u, bytes + i, size)) {
-         ++taken;
-         if (mx_id(bytes + i, size) == MX_KIT) { ++kits; last = bytes[i + 9]; mine |= last == u->kit_at; }
-      }
-      i = end;
-   }
-   if (kits == 1 || mine) su_kit_load(u, kits == 1 ? last : u->kit_at);
-   if (taken) su_state_changed(u, "Import SysEx");
-   return taken;
-}
-/* The kit being played as a dump (MX_MESSAGE(MX_KIT_SIZE) bytes at most): saved at its place in the memory first, as the
- * unit's own dump is of the memory. Its length. */
-_Static_assert(MX_MESSAGE(MX_PATTERN_SIZE) <= MT_UI_SYSEX, "the editor's room for a dump");
-int mt_ui_sysex_kit(const clap_plugin_t *p, uint8_t *out) {
-   const Plugin *s = p->plugin_data;
-   Super *u = s->super;
-   if (!u) return 0;
-   uint8_t image[MX_KIT_SIZE];
-   su_kit_prepare(u, image);
-   const int current = u->kit_at;
-   su_kit_store(u, current, image);
-   su_kit_leave(u);
-   const int size = su_dump_kit(u, current, out);
-   su_state_changed(u, "Save Kit");
-   return size;
-}
-/* The unit sends kits in slot order before the patterns. A range of patterns can bring its kits along once each.
- * Allocate before saving the playing kit, and leave the kit memory alone if that slot isn't included. */
-uint8_t *mt_ui_sysex_bulk(const clap_plugin_t *p, int what, int lo, int hi, size_t *size) {
-   Super *u = ((const Plugin *)p->plugin_data)->super;
-   bool kits[SU_KITS] = {false};
-   uint8_t links[UI_PATTERNS];
-   *size = 0;
-   if (!u) return NULL;
-   if (what == MT_SX_ALL) {
-      for (int k = 0; k < SU_KITS; ++k) kits[k] = true;
-      lo = 0;
-      hi = UI_PATTERNS - 1;
-   } else {
-      if (lo < 0 || lo > hi || hi >= (what == MT_SX_KITS ? SU_KITS : UI_PATTERNS)) return NULL;
-      if (what == MT_SX_KITS) {
-         for (int k = lo; k <= hi; ++k) kits[k] = true;
-      } else if (what != MT_SX_PAT_KITS && what != MT_SX_PATTERNS) return NULL;
-   }
-   const size_t count = (size_t)(hi - lo + 1);
-   size_t cap = what == MT_SX_KITS ? 0 : count * MX_MESSAGE(MX_PATTERN_SIZE);
-   if (what != MT_SX_PATTERNS) cap += count * MX_MESSAGE(MX_KIT_SIZE);
-   uint8_t *out = malloc(cap);
-   if (!out) return NULL;
-   uint8_t image[MX_KIT_SIZE];
-   su_kit_prepare(u, image);
-   if (what != MT_SX_KITS)
-      for (int k = lo; k <= hi; ++k) {
-         links[k] = (uint8_t)su_pat_kit(u, k);
-         if (what == MT_SX_PAT_KITS) kits[links[k]] = true;
-      }
-   const int current = u->kit_at;
-   if (kits[current]) su_kit_store(u, current, image);
-   su_kit_leave(u);
-   for (int k = 0; k < SU_KITS; ++k) if (kits[k]) *size += (size_t)su_dump_kit(u, k, out + *size);
-   if (what != MT_SX_KITS)
-      for (int k = lo; k <= hi; ++k) *size += (size_t)su_dump_pattern_with(u, k, links[k], out + *size);
-   if (kits[current]) su_state_changed(u, "Save Kit");
-   return out;
-}
+#include "mono_sysex_export.h"
+
 /* SCALE: take the pattern and old length once, even if playback moves on during the edit. Fill every page reached
  * in order (page 4 needs page 2), checking each track separately. Publish the lengths only after all copies are
  * done, since su_pattern_sync can spread a changed length to the other tracks on the next audio frame. */
@@ -3572,7 +3517,10 @@ void mt_ui_set_length(const clap_plugin_t *p, int length) {
  * PATTERN COPY has it. False at PER TRACK: there the track shown's alone is copied, as before. Main thread. */
 static bool su_copy_pattern(void *super, int k) {
    Super *u = super;
-   if (su_value(u, SU_PAT_LINK) < 0.5) return false;
+   if (su_value(u, SU_PAT_LINK) < 0.5) {
+      u->clip_full = false;    /* never paste a stale whole-pattern link after a track copy */
+      return false;
+   }
    for (int t = 0; t < SU_TRACKS; ++t) {
       Plugin *s = u->track[t];
       mt_ui_copy_lists(&s->plugin, &s->ui.pat[k], 0, UI_STEPS, s->ui.pat_list);
@@ -3832,6 +3780,101 @@ void mt_ui_arp_step_set(const clap_plugin_t *p, int pattern, int i, int v) {
 /* The kit memory by number, 0-127: which kit is being played; that kit loaded (false if nothing was put there; the
  * editor is made anew soon after); the kit being played saved there. */
 int mt_ui_kit(const clap_plugin_t *p) { const Plugin *s = p->plugin_data; return s->super ? ((const Super *)s->super)->kit_at : -1; }
+int *mt_ui_grid_cursor(const clap_plugin_t *p) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   return u ? &u->grid_cursor : NULL;
+}
+/* Before the first audio block after activation or reset, the shared
+ * selection initializes all six tracks. Publish a grid click there too
+ * so that this first sync cannot replace the user's new choice. Use the
+ * same host notifications as su_pattern_sync. Leave the sequencers and
+ * the kit change itself to the host's flush or process call. */
+void mt_ui_grid_set(const clap_plugin_t *p, int id, int v) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   const int i = id == P_BANK ? 0 : id == P_NUMBER ? 1 : id == P_PAT_NOW ? 2 : -1;
+   if (i < 0 || v < 0 || v > hi_of(id)) return;
+   if (u && su_value(u, SU_PAT_LINK) >= 0.5) {
+      const uint64_t bits = to_bits(v);
+      if (atomic_exchange(&u->controls[su_slot(u)].value[SU_PAT_BANK+i], bits) != bits)
+         atomic_fetch_or(&u->pat_told, (uint8_t)(1u << i));
+   }
+   mt_ui_set(p, id, v);
+}
+static void su_kit_name(const uint8_t *image, char *name) {
+   int n = 0;
+   while (image && n < MT_KIT_NAME && image[n] && image[n] != 0xff) {
+      name[n] = image[n] >= ' ' && image[n] <= '~' ? (char)image[n] : '?';
+      ++n;
+   }
+   while (n && name[n - 1] == ' ') --n;
+   name[n] = 0;
+}
+bool mt_ui_kit_info(const clap_plugin_t *p, int n, char *name) {
+   const Super *u = ((const Plugin *)p->plugin_data)->super;
+   const bool has = u && n >= 0 && n < SU_KITS && u->kit_has[n];
+   if (name) su_kit_name(has ? u->kit[n] + XK_NAME : NULL, name);
+   return has;
+}
+int mt_ui_pattern_kit(const clap_plugin_t *p, int pattern) {
+   const Super *u = ((const Plugin *)p->plugin_data)->super;
+   const int n = u && pattern >= 0 && pattern < UI_PATTERNS ? atomic_load(&u->pat_kit[pattern]) : SU_NO_KIT;
+   return n < SU_KITS ? n : -1;
+}
+bool mt_ui_pattern_trigs(const clap_plugin_t *p, int k) {
+   const Super *u = ((const Plugin *)p->plugin_data)->super;
+   return u && k >= 0 && k < UI_PATTERNS && su_pat_used(u,k);
+}
+/* Treat the initial selection like any other current pattern, even if
+ * the host has not sent a single audio block yet. Leave a genuine
+ * pending change for su_follow_kit. */
+static void su_keep_working_kit(Super *u, int pattern) {
+   int initial = -1;
+   if (pattern == atomic_load(&u->track[0]->ui.cur))
+      atomic_compare_exchange_strong(&u->pat_played, &initial, pattern);
+}
+/* Editing the reference is independent of LOAD and SAVE. In particular
+ * assigning the current pattern must not discard a working sound. */
+bool mt_ui_link_kit(const clap_plugin_t *p, int pattern, int kit) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u || pattern < 0 || pattern >= UI_PATTERNS || kit < -1 || (kit >= 0 && !mt_ui_kit_info(p, kit, NULL))) return false;
+   const uint8_t link = kit < 0 ? SU_NO_KIT : (uint8_t)kit;
+   su_keep_working_kit(u, pattern);
+   if (atomic_exchange(&u->pat_kit[pattern], link) != link)
+      su_state_changed(u, kit < 0 ? "Unlink Pattern Kit" : "Link Pattern Kit");
+   return true;
+}
+bool mt_ui_save_link(const clap_plugin_t *p, int pattern, int kit) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u || pattern < 0 || pattern >= UI_PATTERNS || kit < 0 || kit >= SU_KITS) return false;
+   uint8_t image[MX_KIT_SIZE];
+   su_kit_prepare(u, image);
+   su_kit_store(u, kit, image);
+   atomic_store(&u->pat_kit[pattern], (uint8_t)kit);
+   su_kit_leave(u);
+   su_state_changed(u, "Save Kit and Link Pattern");
+   return true;
+}
+bool mt_ui_pattern_occupied(const clap_plugin_t *p, int k) {
+   const Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u || k < 0 || k >= UI_PATTERNS) return false;
+   return u->pat_raw[k] || atomic_load(&u->pat_kit[k]) < SU_KITS || mt_ui_pattern_content(p,k);
+}
+bool mt_ui_pattern_content(const clap_plugin_t *p, int k) {
+   const Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u || k < 0 || k >= UI_PATTERNS) return false;
+   if (atomic_load(&u->pat_midi[k])) return true;
+   const int slot = su_slot(u);
+   for (int i = 0; i < SU_SCENE; ++i) {
+      const int def = i == SU_SCENE_V10-1 && expanded(u->track[0]) ? 15 : i < SU_SCENE_V10 ? 0 : (int)su_def(su_scene_param(i));
+      if (atomic_load(&u->controls[slot].scene[k][i]) != def) return true;
+   }
+   for (int t = 0; t < SU_TRACKS; ++t) {
+      if (pat_has(&u->track[t]->ui.pat[k]) || atomic_load(&u->slide[k][t]) || atomic_load(&u->swing[k][t]) != 0xaaaaaaaaull)
+         return true;
+      for (int i = 0; i < 64; ++i) if (atomic_load(&u->rhythm[k][t][i]) != 64) return true;
+   }
+   return false;
+}
 bool mt_ui_kit_load(const clap_plugin_t *p, int n) {
    const Plugin *s = p->plugin_data;
    Super *u = s->super;
@@ -3847,6 +3890,8 @@ bool mt_ui_kit_save(const clap_plugin_t *p, int n) {
    su_state_changed(u, "Save Kit");
    return true;
 }
+#include "mono_sysex_import.h"
+
 /* The pattern playing as a dump (MT_UI_SYSEX bytes at most): what it was received as, or a cleared pattern, with the six
  * tracks' pattern as it is now. Its length. */
 int mt_ui_sysex_pattern(const clap_plugin_t *p, uint8_t *out) {
@@ -3958,6 +4003,7 @@ static const clap_plugin_t *su_new(const clap_host_t *host) {
    if (!u) return NULL;
    u->host = host;
    u->browser = (MtWaveBrowser){.slot = -1, .octave = 4};
+   u->grid_cursor = -1;
    atomic_init(&u->wave_busy, false);
    atomic_init(&u->wave_pending, false);
    atomic_init(&u->preview.request, 0);

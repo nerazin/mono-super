@@ -184,6 +184,69 @@ int mt_ui_kit(const clap_plugin_t *p);                 /* the number of the kit 
 bool mt_ui_kit_load(const clap_plugin_t *p, int n);    /* kit n of the memory is played; false if nothing was put there. The editor is made anew soon after */
 bool mt_ui_kit_save(const clap_plugin_t *p, int n);    /* the kit being played is saved as kit n */
 bool mt_ui_kit_clear(const clap_plugin_t *p, int n);   /* kit n of the memory is emptied (the unit's CLEAR KIT); the kit being played stays */
+/* Links are shared by both ranges. -1 leaves the playing kit alone. */
+enum { MT_KITS = 128, MT_KIT_NAME = 11 };
+bool mt_ui_kit_info(const clap_plugin_t *p, int n, char *name);  /* optional name has MT_KIT_NAME + 1 bytes */
+int mt_ui_pattern_kit(const clap_plugin_t *p, int pattern);
+bool mt_ui_link_kit(const clap_plugin_t *p, int pattern, int kit);
+bool mt_ui_save_link(const clap_plugin_t *p, int pattern, int kit);
+bool mt_ui_pattern_occupied(const clap_plugin_t *p, int pattern);   /* whole slot, including links, scenes and imported MIDI data */
+bool mt_ui_pattern_content(const clap_plugin_t *p, int pattern);    /* grid fill, separate from the kit dot */
+bool mt_ui_pattern_trigs(const clap_plugin_t *p, int pattern);      /* OS test for a queued kit change */
+int *mt_ui_grid_cursor(const clap_plugin_t *p);    /* survives a rebuild during linked playback, -1 if closed */
+void mt_ui_grid_set(const clap_plugin_t *p, int id, int value);
+/* File review. Source indexes and destinations are zero based. Only
+ * selected, dest and include_kits are edited while the panel is open. */
+enum { MT_IN_KIT, MT_IN_PATTERN, MT_IN_WAVE, MT_IN_KINDS };
+typedef struct {
+   int version, dest, kit, steps;  /* version 0 absent, kit -1 unlinked */
+   bool selected, keep_link;   /* a short pattern ending before its kit number */
+   char name[MT_KIT_NAME + 1];
+} MtImportItem;
+typedef struct {
+   MtImportItem item[MT_IN_KINDS][UI_PATTERNS];
+   int count[MT_IN_KINDS], skipped, repeats, partial, playing, current;
+   bool occupied[MT_IN_KINDS][UI_PATTERNS], include_kits;
+   char kit_name[MT_KITS][MT_KIT_NAME + 1];
+   int links[UI_PATTERNS];
+} MtImport;
+typedef struct {
+   int source[MT_IN_KINDS][UI_PATTERNS];    /* destination -> selected source, -1 unused */
+   int link[UI_PATTERNS];                   /* source pattern -> new kit number */
+   bool needed[MT_KITS], missing[UI_PATTERNS], existing[UI_PATTERNS], conflict[MT_IN_KINDS][UI_PATTERNS];
+   bool referenced[MT_KITS];                /* do not auto-place over an existing or unresolved link */
+   int collision;                          /* first unresolved link receiving a different kit, -1 if none */
+   int count[MT_IN_KINDS], total, replacements, affected, unresolved, load;
+} MtImportMap;
+MtImport *mt_ui_import_read(const clap_plugin_t *p, const uint8_t *bytes, size_t size);  /* caller frees */
+bool mt_ui_import_map(const MtImport *file, MtImportMap *map);   /* false if empty or invalid */
+int mt_ui_import_apply(const clap_plugin_t *p, const MtImport *file, bool load);
+/* A file and its compatibility report come from the same export.
+ * Preparing a file is read-only. Save the working kit after a successful
+ * write only, provided it still matches the reviewed image. */
+enum { MT_SX_ONE_KIT = MT_SX_PATTERNS + 1, MT_SX_ONE_PATTERN };
+enum { MT_SX_LOCKS = 62, MT_SX_CHORDS = 192 };
+typedef struct {
+   bool included, missing, unlinked, used, unsaved;
+   int kit, locks, notes, length[SU_TRACKS], speed[SU_TRACKS], machine[SU_TRACKS];
+   uint64_t dropped[SU_TRACKS], reserved[SU_TRACKS];    /* bit = page * 8 + parameter, including MIDI */
+   uint16_t *omitted;    /* note << 9 | track << 6 | step, after MT_SX_CHORDS */
+   int swing, file_swing, arp_speed[SU_TRACKS], arp_len[SU_TRACKS], file_speed[SU_TRACKS], file_len[SU_TRACKS];
+   unsigned rhythm;      /* tracks with edits beyond the first 16 rhythm steps */
+} MtPatternReport;
+typedef struct {
+   uint8_t *bytes;
+   size_t size;
+   int playing;
+   bool store, with_kits, extended, wide, has_digipro;
+   uint64_t user_waves, used_waves;
+   unsigned tracking;
+   MtPatternReport pattern[UI_PATTERNS];
+} MtExport;
+MtExport *mt_ui_export_make(const clap_plugin_t *p, int what, int lo, int hi);
+bool mt_ui_export_store(const clap_plugin_t *p, const MtExport *file);
+void mt_ui_export_free(MtExport *file);
+const char *mt_ui_export_label(int machine, int id);
 /* The unit's SUPER COPY between tracks: t is the track whose cell was used, in the pattern its editor shows. */
 enum { MT_CP_TRACK, MT_CP_MELODY, MT_CP_MACHINE, MT_CP_KINDS };
 int mt_ui_track_clip(const clap_plugin_t *p, int what);   /* the track it was copied from, 0-5; -1 nothing copied */
