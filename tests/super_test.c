@@ -23,6 +23,7 @@
  *    kit goes in, comes back byte for byte (the MIDI tracks' part with it), plays, and brings its kit when it begins;
  *    versions 2 to 5 are upgraded, unsupported versions and a wrong checksum refused; the state keeps the patterns' kits and images
  *  - input, note and automation timing, reset, host buffer sizes and latency at 44.1, 48 and 96 kHz
+ *  - fractional swing with MIDI clock present, pitch transfers across reset and RINGMOD assignment timing
  *  - its own parameters' texts round trip */
 #include <clap/clap.h>
 #include <dlfcn.h>
@@ -398,39 +399,6 @@ static void timing_test(int rate, int latency, int t, int transfer, bool mono) {
    done(p);
 }
 
-/* A constant on A is the signal. An impulse on B can reach the
- * right channel only as RINGMOD's external carrier. */
-static void ring_timing(void) {
-   enum { N = 2048 };
-   static float left[N], right[N];
-   for (int i = 0; i < N; ++i) left[i] = 0.125f;
-   right[1024] = 0.5f;
-   for (int t = 0; t < TRACKS; ++t) {
-      const clap_plugin_t *p = create(44100);
-      set(p, O(t, MACHINE), 12);   /* FX RINGMOD */
-      set(p, O(t, INPUT), 1);
-      set(p, O(t, OUT_AB), 1);
-      set(p, T(t, 1), 127);
-      set(p, T(t, 3), 127);
-      set(p, T(t, AMP_DEC), 127);
-      set(p, T(t, AMP_REL), 127);
-      p->reset(p);
-      float *src[] = {left, right}, *dst[] = {out[0], out[1]};
-      clap_audio_buffer_t ib = {.data32 = src, .channel_count = 2}, ob = {.data32 = dst, .channel_count = 2};
-      clap_process_t pr = {.steady_time = -1, .frames_count = N, .audio_inputs = &ib, .audio_inputs_count = 1,
-                           .audio_outputs = &ob, .audio_outputs_count = 1};
-      CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "external carrier input");
-      int peak = 0;
-      for (int j = 1; j < N; ++j) if (fabsf(out[1][j]) > fabsf(out[1][peak])) peak = j;
-      /* The fixed stages peak 16 samples after the carrier impulse.
-       * Include the input buffer and B's two extra transfer blocks. */
-      const int carrier[] = {8, 14, 19, 4, 9, 14};
-      const int when = 1024 + (t < 3 ? 67 : 35) + 16 - carrier[t];
-      CHECK(peak == when && fabsf(out[1][peak]) > 0.01f, "RINGMOD track %d peak at %d, expected %d", t + 1, peak, when);
-      done(p);
-   }
-}
-
 /* Two SysEx bytes that select TRI, then two that select RND. They
  * sound alike as ordinary locks but cross list boundaries at different
  * clocks when the first step slides to the third. */
@@ -653,6 +621,186 @@ static void midi_at(Events *ev, int at, int status, int key, int vel) {
    ev->v[ev->n++].m = (clap_event_midi_t){{sizeof ev->v[0].m, (uint32_t)at, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0},
       0, {(uint8_t)status, (uint8_t)key, (uint8_t)vel}};
 }
+
+/* A system message between two opposite POLY edits must be inaudible.
+ * If it syncs POLY early, the brief ON can release the held note. */
+static void system_midi(void) {
+   static float held[4096];
+   const int status[] = {0, 0xf8, 0xfa, 0xfb, 0xfc, 0xf2, 0xfe, 0xff};
+   const clap_plugin_t *p = create(44100);
+   set(p, OWN + ROUTING, 2);
+   set(p, OWN + AUTO, 0);
+   set(p, T(0, AMP_DEC), 127);
+   set(p, T(0, AMP_REL), 0);
+   for (int i = 0; i < (int)(sizeof status / sizeof *status); ++i) {
+      p->reset(p);
+      Events ev = {0};
+      midi_at(&ev, 8, 0x90, 60, 100);
+      parameter(&ev, 1030, OWN + POLY, 1);
+      if (i) midi_at(&ev, 1032, status[i], status[i] == 0xf2 ? 3 : 0, 0);
+      parameter(&ev, 1034, OWN + POLY, 0);
+      stream_block(p, 0, 4096, 0, 44100, 125, false, &ev);
+      if (i) CHECK(!memcmp(held, out[0], sizeof held), "MIDI %02x changed a held note", status[i]);
+      else {
+         CHECK(energy(0, 3000, 4096) > .001, "silent held note");
+         memcpy(held, out[0], sizeof held);
+      }
+   }
+   done(p);
+}
+
+/* Give each step its own output so a skipped, repeated or late step
+ * cannot hide behind an earlier note. The host can place a swung note
+ * between clocks, even at 2x and 75% where both gaps are half-integers. */
+static void host_swing(void) {
+   static float ref[6][FRAMES];
+   const int rates[] = {44100, 48000, 96000};
+   const int clocks[] = {6, 3, 8, 4}, amount[] = {16, 25, 7, 30};
+   for (int r = 0; r < 3; ++r) for (int speed = 0; speed < 4; ++speed) {
+      const int rate = rates[r], bpm = speed ? 250 : 125;
+      const clap_plugin_t *p = create(rate);
+      set(p, OWN + ROUTING, 2);
+      set(p, OWN + AUTO, 0);
+      uint8_t b[MX_PATTERN_SIZE];
+      mx_pattern_clear(b);
+      b[XP_LENGTH] = 32;
+      b[XP_SPEED] = (uint8_t)speed;
+      b[XP_AMOUNT + 3] = (uint8_t)amount[speed];
+      for (int t = 0; t < TRACKS; ++t) {
+         const int at = 8*t + 7;
+         b[XP_SWING + at] = speed == 2 ? 0xab : 0xaa;   /* also swing the first step at 3/4x */
+         b[XP_PITCH + 64*t + t] = 60;
+         b[XP_AMP + at] = b[XP_FILT + at] = b[XP_LFO + at] = b[XP_NONE + at] = (uint8_t)(1 << t);
+         set(p, T(t, AMP_DEC), 127);
+      }
+      pat_send(p, 0, b);
+      enum { PATTERN_ONLY, BOTH_CLOCKS, STOPPED, DIRECT };
+      for (int run = PATTERN_ONLY; run <= DIRECT; ++run) {
+         p->reset(p);
+         const int size = run == PATTERN_ONLY ? 127 : 4096;
+         for (int i = 0; i < FRAMES; i += size) {
+            const int n = FRAMES-i < size ? FRAMES-i : size;
+            Events ev = {0};
+            if (run == DIRECT) {
+               /* A stopped host can play the same notes directly. Step
+                * messages lead the beat by two host samples. */
+               const double step = rate*60.0*clocks[speed]/(24*bpm);
+               for (int t = 0; t < TRACKS; ++t) {
+                  const double late = (t%2 || (!t && speed == 2)) ? amount[speed]/50.0 : 0;
+                  const int at = (int)fmax(0, ceil((t + late)*step) - 2);
+                  if (at >= i && at < i+n) midi_at(&ev, at-i, 0x90+t, 60, 100);
+               }
+            } else if (run == BOTH_CLOCKS || run == STOPPED) {
+               /* An unrelated MIDI clock, with start, stop, song position
+                * and continue arriving inside buffers. */
+               for (int k = (i+196)/197; k*197 < i+n; ++k) {
+                  const int status = !k ? 0xfa : k == 16 ? 0xfc : k == 17 ? 0xf2 : k == 18 ? 0xfb : 0xf8;
+                  midi_at(&ev, k*197-i, status, status == 0xf2 ? 3 : 0, 0);
+               }
+            }
+            stream_block(p, i, n, i, rate, bpm, run == PATTERN_ONLY || run == BOTH_CLOCKS, &ev);
+         }
+         if (run == PATTERN_ONLY) {
+            CHECK((loud() & 3) == 3, "missing swing reference");
+            memcpy(ref, out, sizeof ref);
+         } else if (run == STOPPED) CHECK(!loud(), "MIDI clock started a stopped sequencer");
+         else CHECK(!memcmp(ref, out, sizeof out), "%d Hz, speed %d: %s changed playback", rate, speed,
+                    run == DIRECT ? "direct note timing" : "MIDI clock");
+      }
+      done(p);
+   }
+}
+
+/* Listen for the first changed sample on the far side of each PRCH
+ * transfer. The two pitch sources have separate outputs in 6xMONO. */
+static void pitch_timing(void) {
+   enum { N = 2048 };
+   static float ref[6][N];
+   for (int wave = 0; wave < 2; ++wave) {
+      const clap_plugin_t *p = create(44100);
+      set(p, OWN + ROUTING, 2);
+      set(p, OWN + AUTO, 0);
+      for (int t = 0; t < TRACKS; ++t) {
+         if (t == 0 || t == 3) {
+            set(p, O(t, MACHINE), wave ? WAVE : SID);
+            set(p, T(t, 4), wave ? 99 : 32);   /* WAVE sync or SID ring */
+            if (!wave) set(p, T(t, 5), 64);   /* MSRC PRCH */
+         }
+         set(p, T(t, AMP_DEC), 127);
+      }
+      for (int pass = 0; pass < 6; ++pass) {
+         const int dst = pass <= 2 ? 0 : 3, at = pass % 2 ? 511 : 512;
+         p->reset(p);
+         Events ev = {0};
+         for (int t = 0; t < TRACKS; ++t) midi_at(&ev, 0, 0x90+t, t % 3 == 2 ? 36 : 60, 100);
+         if (pass > 0 && pass < 5) midi_at(&ev, at, 0x90 + (5-dst), 96, 100);
+         transport_block(p, 0, N, NULL, &ev);
+         if (!pass) {
+            for (int t = 0; t < TRACKS; ++t) memcpy(ref[t], out[t], sizeof ref[t]);
+         } else if (pass == 5) {
+            for (int t = 0; t < TRACKS; ++t)
+               CHECK(!memcmp(ref[t], out[t], sizeof ref[t]), "PRCH across reset on track %d", t+1);
+         } else {
+            /* The update closing on 511 starts at 496. Track 3 gets it one
+             * block later. Pitch travels two blocks, audio takes 35 samples
+             * plus one more block on track 1. Both paths arrive together. */
+            const int start = (at < 512 ? 496 : 528) + 2*16 + 35 + 16;
+            int first = 0;
+            while (first < N && out[dst][first] == ref[dst][first]) ++first;
+            CHECK(first >= start && first < start+16, "%s PRCH %d to %d at %d, changed at %d",
+                  wave ? "WAVE" : "SID", 6-dst, dst+1, at, first);
+         }
+      }
+      done(p);
+   }
+}
+
+/* A constant on A is the signal. An impulse on B can reach the
+ * right channel only as RINGMOD's external carrier. */
+static void ring_timing(void) {
+   enum { N = 2048 };
+   static float left[N], right[N];
+   for (int i = 0; i < N; ++i) left[i] = 0.125f;
+   right[1024] = 0.5f;
+   for (int t = 0; t < TRACKS; ++t) {
+      const clap_plugin_t *p = create(44100);
+      /* Start in RINGMOD, then switch from THRU at every sample of
+       * the 32-sample control frame. EXT keeps its phase across buffers. */
+      for (int pass = 0; pass <= 32; ++pass) {
+         if (pass) {
+            set(p, O(t, MACHINE), THRU);
+            p->reset(p);
+            transport_block(p, 0, 255 + pass, NULL, NULL);
+         }
+         set(p, O(t, MACHINE), 12);   /* FX RINGMOD */
+         set(p, O(t, INPUT), 1);
+         set(p, O(t, OUT_AB), 1);
+         set(p, T(t, 1), 127);
+         set(p, T(t, 3), 127);
+         set(p, T(t, AMP_DEC), 127);
+         set(p, T(t, AMP_REL), 127);
+         if (!pass) p->reset(p);
+         const int size = pass ? 127 : N;
+         for (int i = 0; i < N; i += size) {
+            float *src[] = {left+i, right+i}, *dst[] = {out[0]+i, out[1]+i};
+            clap_audio_buffer_t ib = {.data32 = src, .channel_count = 2}, ob = {.data32 = dst, .channel_count = 2};
+            clap_process_t pr = {.steady_time = -1, .frames_count = (uint32_t)(N-i < size ? N-i : size),
+                                 .audio_inputs = &ib, .audio_inputs_count = 1, .audio_outputs = &ob, .audio_outputs_count = 1};
+            CHECK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE, "external carrier input");
+         }
+         /* Exclude the transient from changing machines. */
+         int peak = pass ? 960 : 0;
+         for (int j = peak + 1; j < N; ++j) if (fabsf(out[1][j]) > fabsf(out[1][peak])) peak = j;
+         /* The fixed stages peak 16 samples after the carrier impulse.
+          * Include the input buffer and B's two extra transfer blocks. */
+         const int carrier[] = {8, 14, 19, 4, 9, 14};
+         const int when = 1024 + (t < 3 ? 67 : 35) + 16 - carrier[t];
+         CHECK(peak == when && fabsf(out[1][peak]) > 0.01f, "RINGMOD track %d phase %d peak at %d, expected %d", t+1, pass, peak, when);
+      }
+      done(p);
+   }
+}
+
 static void kit_boundary(int rate, int size) {
    const clap_plugin_t *p = create(rate);
    uint8_t kit[MX_KIT_SIZE], b[MX_PATTERN_SIZE];
@@ -2234,6 +2382,8 @@ int main(int argc, char **argv) {
       done(p);
       done(q);
    }
+   system_midi();
+   host_swing();
    transport_changes();
    joy_routes(false);
    joy_routes(true);
@@ -3046,6 +3196,7 @@ int main(int argc, char **argv) {
       CHECK(loud() == 0, "GND GND is silent: outputs %x", loud());
       done(p);
    }
+   pitch_timing();
    ring_timing();
    slide_lists();
    slide_across_patterns();

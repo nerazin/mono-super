@@ -33,7 +33,12 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
-**Upgrading to 0.32.2.** Pattern changes can sound different on the first step and
+**Upgrading to 0.32.3.** A host reset now clears the pitch that track 1 could
+inherit from track 6 on a previous run. A MIDI clock or transport message
+between two quick POLY edits can no longer cut off a held note. The project
+format, automation IDs and reported latency are unchanged.
+
+**Upgrading from before 0.32.2.** Pattern changes can sound different on the first step and
 on notes held across a kit change. Each synth track takes its new sound on its
 next note or AMP trig. Save your kit edits before selecting a pattern linked to
 a different kit. The project format, automation IDs and reported latency are
@@ -113,7 +118,10 @@ input effects and machine changes can sound different. The plug-in also reports 
   When a step and a keyboard chord share an arpeggiator through TRIG POS,
   stopping removes the step notes. A keyboard chord latched by SID stays latched.
   Super reads CLAP transport events at their sample positions, including tempo
-  ramps and loop boundaries inside a buffer.
+  ramps and loop boundaries inside a buffer. For external sync, let the host
+  follow the clock. Super ignores raw MIDI Clock, Start, Continue, Stop and
+  Song Position messages. They cannot start a second clock or apply pending
+  changes early. SysEx file and event handling is unchanged.
 - **PATTERNS**: **ALL TRACKS**, as above; **PER TRACK**, each track plays the pattern its own parameters name, with
   its own length and speed, and SUPER's three do nothing. A project saved by 0.5.0 or earlier opens at PER TRACK,
   as it played.
@@ -134,7 +142,10 @@ input effects and machine changes can sound different. The plug-in also reports 
   faster pattern before the last hit, the new first step's swing still uses the
   old step duration. At 1× going to 2×, a first step swung to 75% can fall on
   step 2. You hear step 2 twice if its own timer is already due. Queuing after
-  the last hit leaves the first timer as scheduled.
+  the last hit leaves the first timer as scheduled. Super keeps fractional
+  timing between MIDI clocks. At 125 BPM, 1× and 66% swing, the offbeat is
+  38.4 ms late. A Monomachine following external MIDI clock rounds that to
+  two pulses, or 40 ms. See [Accuracy](#accuracy).
 - **Slide** (the unit's slide track): a parameter locked on a step of a track's slide track moves from there to
   the value it is next locked to, a step each MIDI clock, and arrives when that step does. What moves is the knob's
   target, which the sound follows as it follows a knob. Use **SLIDE SWING** under LANES to edit both tracks
@@ -785,18 +796,57 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   playback. See [Accuracy](#accuracy).
 - **GND GND** starts in the kernel's power-on state on a new track. After
   another machine the filter and the delay's echoes ring out under it.
-- The step timing is the host's transport, not the unit's clock.
+- The host supplies step timing. External MIDI clock on the unit can give
+  different swing and restart timing.
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.32.3
+
+These checks used OS 1.32B in emulation and a CLAP test host. They cover
+the six audio tracks in Normal mode. No physical MIDI cable, hardware
+Monomachine or live Bitwig session was used for this version.
+
+**External clock and swing.** The OS measures incoming clock intervals
+in groups of 24. With external sync it schedules each gap between hits
+in whole pulses. Half pulses round up. A swung first step waits at least
+one pulse if its delay is positive. At 2× and 75% swing, alternating
+gaps of 4½ and 1½ clocks become 5 and 2. The playhead keeps advancing
+every three clocks, so a track can skip a step or play one twice. Pulses
+received during a pause can also rearm a due hit without playing it.
+Super follows the host timeline and keeps the fractional gaps.
+
+| Timing check | Result |
+|---|---|
+| External MIDI clock in the OS | All 13,440 pulses matched the whole-pulse timing calculation across four speeds, 31 swing settings and 48 queued changes. A further 496 randomized changes matched over 87,615 pulses. The emulated MIDI port received all 2,160 test messages and all 2,280 observed audio-track steps matched. |
+| Super against the OS's internal clock | The first 172 cases at 125 BPM gave 516 CLAP renders at 44.1, 48 and 96 kHz. All 227,202 step, note and lock events landed at their expected samples, including the sequencer's two-sample lead. |
+| Host resets | In 432 comparisons across all three output modes and sample rates, SID and WAVE with PRCH matched fresh playback on all six channels. On 0.32.2 the 216 SID comparisons differed. |
+| Audio with the fixed transfer timing | All 128,000 PRCH words agreed with the two source DSPs' pitches at the scheduled blocks. All 6,144,000 output words matched. Six RINGMODs matched at 108,000 EXT taps and 1,728,000 output words. The standard six-track comparison matched all 25,344,000 words. |
+
+**Where the timing varies.** In 210 runs with the main processor and
+both DSPs running together, Super's fixed schedule matched 360,948 of
+405,950 pitch words after startup. On track 4, all 43,375 differences
+occurred when the interrupt read track 3's pitch just before it changed.
+In paired tests with seven effects on track 3, the share of differing
+track 4 words rose from 0.29% with NEIBOR to 36.9% with INP A+B.
+The other 1,627 differences came from the timing of uploads to track 1.
+These counts depend on the material and processor load.
+
+RINGMOD takes its EXT position when the machine starts and keeps it
+through playback. In 90 assignments per track, tracks 1, 4, 5 and 6
+always used the [listed offsets](#how-it-behaves). Track 2 took +13
+instead of +14 in 28 cases. Track 3 took +2 instead of +3 in 29.
+Super keeps the most frequent timing on each track for repeatable renders.
 
 ### 0.32.2
 
 The kit and MIDI checks ran the relevant routines of OS 1.32B on an emulated
 main processor. The DSP checks compared Normal mode with two emulated DSPs
 using Super's control words and input positions. The transport tests used a
-CLAP host harness. No physical Monomachine or live Bitwig session was used
-for this version.
+CLAP host harness. A later Bitwig playback check covered AUTO TRACK
+releases after switching tracks and a two-key KEY arpeggio across loops,
+stops and restarts. No physical Monomachine was used.
 
 | Check | Result |
 |---|---|
@@ -993,10 +1043,10 @@ The continuous tests kept the track histories between pairs.
 - **Clock and POLY.** The arpeggiator and six-track replays compare CPU
   events. The DSP replays use Super's control words and input positions.
   Separate tests cover the release safeguards described above. The OS tests
-  use the unit's internal clock and linked patterns in Normal. The host
+  before 0.32.3 used the unit's internal clock and linked patterns in Normal. The host
   provides Super's clock. At six tempos all 30,240 step numbers matched,
   with up to 0.19533 ms between the emulated timer and ideal host time.
-  External MIDI sync and song mutes are outside these comparisons.
+  The external clock results above are separate. Song mutes remain untested.
   The host seek tests compare the same timeline split into different
   buffers. Position changes within the usual 32-sample tolerance can be
   treated as clock jitter. Announced loop turns are handled separately.
@@ -1152,6 +1202,10 @@ all 21 machines with SYN controls. GND GND has none. The audio comparison
 with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
+
+0.32.3 clears stale PRCH pitch on host reset and keeps raw MIDI system
+messages from applying POLY or kit changes early. See [Accuracy](#accuracy)
+for the external sync, swing, pitch transfer and RINGMOD checks.
 
 0.32.2 loads linked kits before the first step. Held synth voices take
 their new sound on the next note or AMP trig. It also fixes lost releases
@@ -1352,8 +1406,12 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   a slide, compare joystick routing by sound and release repeated notes across
   edits to transpose and routing. They exercise timed seeks, a stop during
   a mixed arpeggio, tempo ramps and loops shorter than one MIDI clock.
-  It also checks RINGMOD's EXT input on all six tracks, a split MULTI ENV kit and the sound
-  of slides between imported LFO list values.
+  The timing tests compare swung steps with individually timed MIDI notes,
+  add a second clock to a running and stopped host, and check SID and WAVE
+  pitch transfers across a reset. RINGMOD's EXT input is checked on all
+  six tracks at startup and after assigning the machine at each of the 32
+  samples in a control frame. Other checks cover a split MULTI ENV kit and
+  the sound of slides between imported LFO list values.
 - The editor tests cover the separate MULTI ENV readout, changing one shared field and
   copying locks without losing their original list values.
 - The "kit" part of `tests/gui_test.m` clicks KIT and selects the menu commands. It fills in the kit number

@@ -1570,6 +1570,8 @@ static void su_reset(Super *u) {
       set_value(u->track[t], P_POLY, 0);
       reset(u->track[t]);
       at[t] = &u->track[t]->voice[0].track;
+      /* The first PRCH read precedes the deferred DSP reset in apply_init. */
+      at[t]->pitch = 0;
    }
    m6_reset(&u->six, at);
    u->captured = u->rendered = 0;
@@ -1945,6 +1947,9 @@ static void su_event(Super *u, const clap_event_header_t *h) {
       on = h->type == CLAP_EVENT_NOTE_ON;
    } else if (h->type == CLAP_EVENT_MIDI && h->size >= sizeof(clap_event_midi_t)) {
       const clap_event_midi_t *e = (const void *)h;
+      /* CLAP transport owns the clock. A MIDI system message must not
+       * latch pending kit or POLY changes between control updates. */
+      if (e->data[0] >= 0xf0) return;
       channel = e->data[0] & 0x0f;
       if ((e->data[0] & 0xe0) == 0x80) { key = e->data[1] & 0x7f; on = (e->data[0] & 0xf0) == 0x90 && e->data[2] > 0; }
    } else return;
