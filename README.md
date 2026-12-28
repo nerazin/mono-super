@@ -33,7 +33,12 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
-**Upgrading to 0.32.3.** A host reset now clears the pitch that track 1 could
+**Upgrading to 0.33.0.** Open **KIT → DigiPRO Manager…** to audition all 64
+slots and edit individual user waves. Existing projects keep their bank,
+automation IDs and latency. Moving a wave can change the sound of any kit
+or lock using its slot. See [DigiPRO Manager](#digipro-manager).
+
+**Upgrading from before 0.32.3.** A host reset now clears the pitch that track 1 could
 inherit from track 6 on a previous run. A MIDI clock or transport message
 between two quick POLY edits can no longer cut off a held note. The project
 format, automation IDs and reported latency are unchanged.
@@ -432,8 +437,8 @@ across the six tracks. Save the project to keep edits beyond that limit.
   - **Load Kit…** and **Save Kit As…** ask for a number, 1 to 128: a kit of the memory becomes the one being
     played (nothing happens if nothing was put there), or the kit being played is saved there. **Clear Kit…**
     (since 0.23.0) empties a kit of the memory, as the unit's CLEAR KIT does; the kit being played stays as it is.
-  - **Export User Waveforms as SysEx…** and **Erase User Waveforms…** (since 0.24.0): below; both are off while
-    there is none.
+  - **[DigiPRO Manager…](#digipro-manager)** opens the 64 slots even when all of them hold factory waves.
+    **Export User Waveforms as SysEx…** and **Erase User Waveforms…** work on all user slots at once.
 - **From MIDI** (where the host passes SysEx to a plug-in; the answers go out on the plug-in's MIDI Out), the
   unit's own messages: a kit's dump (ID `52`) goes into the memory at its number and is not played until loaded,
   as on the unit; **load kit** (`58`) puts a kit of the memory into the parameters; **save kit** (`59`) puts the
@@ -664,15 +669,47 @@ Added in 0.15.0 from Mono Extra, whose cores they are, file for file.
 The knobs that are lists on the unit (SID's WAVE, MOD and MSRC, WAVE's WAVE and SYNC, the Digibank's waves by
 name) read as those entries; typed, an entry's name sets it.
 
-**The user's DigiPRO waveforms** (since 0.24.0, as Mono Extra's since its 0.12.0). The unit keeps 64 places of DigiPRO
-waveforms; a dump made by Elektron's C6 or another unit puts a waveform into one, and DDRW and DENS then play it in place
-of the factory's wave there. Its dump holds the wave and its nine band-limited copies, all 2044 words the DSPs read, so
-the plug-in computes nothing: it plays the words as they came, as the unit does. The knobs that pick a wave read the
-waveform's own four letters (USER when it has none). The waveforms are saved with the project and are part of the host's
-undo (an import and an erase are one step each). **Export User Waveforms as SysEx…** writes all of them to one file, as
-the dumps that came in, byte for byte. **Erase User Waveforms…**, after a question, gives up all of them for the
-factory's (the unit's ERASE ALL). There is no DIGIPRO MGR: no single erase, no renaming, no moving to another place. A project with a user waveform uses at least state version 14, which requires
-0.24.0 or later. See [Extended Ranges](#projects-and-sysex) for newer formats.
+### DigiPRO Manager
+
+Open **KIT → DigiPRO Manager…** or use the size menu. All six tracks and
+both ranges share these 64 slots. DDRW's WAV1 and WAV2 and DENS's WAVE
+play the user wave wherever you see an amber dot. The other slots play
+their factory waves. Select a slot to see one cycle at a larger scale.
+Each graph scales to its own peak for visibility.
+
+| Action | How |
+|---|---|
+| Listen | Double-click a slot, press Return or click PLAY. C2 through C5 change the pitch and play the wave. STOP fades it out. |
+| Browse by ear | Turn on AUTO, then click slots or use the arrow keys. Esc closes the manager. |
+| Load or replace | Choose LOAD or REPLACE, or drop a DigiPRO `.syx` file onto a slot. If the file contains several valid waves, pick one. Super asks before replacing a user wave. Kits, patterns and the other waves in the file stay out of this operation. |
+| Rename | Click RENAME or double-click the large name. Enter one to four printable ASCII characters. Return saves and Esc cancels. |
+| Move or swap | Drag a user wave onto another slot, or click MOVE and choose the destination with a click or arrows and Return. Esc cancels. A factory destination leaves the original slot playing its factory wave. Two user slots exchange their contents. |
+| Save one wave | EXPORT writes a single SysEx dump with the current name and slot number. |
+| Erase one wave | Click ERASE or press Delete and confirm. The slot plays its factory wave again. |
+
+**Kits, locks and automation keep their slot numbers.** For example, moving a
+user wave from 03 to a factory slot 12 makes any kit pointing at 03 play
+the factory TRI. To hear the moved wave in that kit, select 12. Each edit
+is one undo step in hosts that support CLAP undo. The bank is saved in
+the project. The selection and preview settings stay in the open instance.
+
+The preview plays a dry DDRW voice for 0.8 seconds through A/B. It uses
+the actual wave level and bypasses the six tracks, effects and sequencer.
+Super suppresses preview when the host signals offline rendering. A live
+recording of A/B includes whatever you audition.
+
+Use **Import SysEx…** for a whole bank in its original slots. **Export User
+Waveforms as SysEx…** writes every user wave in slot order. **Erase User
+Waveforms…** restores all 64 factory slots after confirmation. A waveform
+dump from a Monomachine or Elektron's C6 supplies the cycle and its nine
+band-limited copies. Super keeps all 2,044 words. Convert WAV audio to
+DigiPRO SysEx before importing it.
+
+DDRW and DENS show the four-character name, or USER for a blank name.
+Typing a name selects the first match, ignoring case. Numbers still set
+the raw knob value. Projects with user waves use at least state version
+14, supported since 0.24.0. See [Extended Ranges](#projects-and-sysex)
+for newer formats.
 
 ### VO-6
 
@@ -788,8 +825,8 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   host's transport and have no transport of their own to start. The DSP's part of them is in: the second pitch
   glide, to the transpose those modes send, at MULTI ENV's PORT speed. Nothing sends that transpose yet.
 - Not built yet: songs, the MIDI sequencer, and SysEx for songs and the global settings.
-- **User DigiPRO waveforms** can be imported, exported or erased as a group.
-  Super has no DIGIPRO MGR for renaming or moving individual waves.
+- **DigiPRO Manager** is a plug-in editor with a separate preview voice.
+  The hardware's screen and button sequence are different.
 - **Timing varies slightly on the unit.** Hardware interrupts can delay a pitch
   update or split a chain of notes across control updates. RINGMOD can start EXT
   one sample earlier on tracks 2 and 3. Super uses fixed timing for repeatable
@@ -801,6 +838,23 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.33.0
+
+- After renaming and rearranging **1,962 user waves in 33 banks**, every
+  exported wave passed through the emulated OS 1.32B receiver and sender
+  with identical name, sample data and reply. The test included 969 swaps,
+  24 moves into factory slots, single erases and project restore.
+- With both the original and rearranged banks, DDRW and DENS matched all
+  **25,952,256 output words** in each comparison with both emulated DSPs.
+  The separate six-track comparison including POLY matched all 25,344,000
+  words. A concurrent test made 250,000 swaps during playback and found
+  no partial updates.
+- At 44.1, 48 and 96 kHz, the combined output matched the live tracks plus
+  the isolated preview on A/B, sample for sample. C/D, E/F and saved
+  project bytes stayed identical. These checks used a CLAP test host and
+  offscreen AppKit. This version was not tested on a physical Monomachine
+  or in a live Bitwig session.
 
 ### 0.32.3
 
@@ -1203,6 +1257,9 @@ with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
 
+0.33.0 adds the [DigiPRO Manager](#digipro-manager) for previewing and
+editing individual waveforms without changing the saved project format.
+
 0.32.3 clears stale PRCH pitch on host reset and keeps raw MIDI system
 messages from applying POLY or kit changes early. See [Accuracy](#accuracy)
 for the external sync, swing, pitch transfer and RINGMOD checks.
@@ -1418,6 +1475,9 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   field for Save Kit As, Load Kit and Clear Kit, checks slots 1 and 128, and undoes a clear. It exercises
   SysEx import, single kit and pattern export, and user waveform export and erase. It checks cancellation,
   undo history and editor refreshes without opening modal windows.
+- The "waves" part opens DigiPRO Manager from both menus. It checks the preview and offline silence,
+  name entry, file drops, damaged dumps, duplicate entries in a bank, drag and keyboard moves,
+  single-slot export and erase, undo, and the DDRW and DENS labels in both ranges.
 - The "meters" part plays notes on each track separately and on all six together at 44.1 kHz.
   It measures left and right peaks at output AB and checks the corresponding bars with precise values
   shown and hidden. It also checks silent tracks, peaks between refreshes, the 24 dB/s fall and the

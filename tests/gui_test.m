@@ -225,6 +225,21 @@ static NSData *waveFile(void) {
    return [NSData dataWithBytes:msg length:WHOLE];
 }
 
+/* Independent expectation for a relocated dump. Change one packed sample
+ * too, so that a swap of just the names cannot pass. */
+static NSData *waveAt(int slot, const char name[4], int tweak) {
+   NSMutableData *wave = [waveFile() mutableCopy];
+   uint8_t *b = wave.mutableBytes;
+   b[9] = (uint8_t)slot;
+   memcpy(b + 10, name, 4);
+   b[15] ^= tweak;
+   unsigned sum = 0;
+   for (NSUInteger i = 10; i < wave.length - 5; ++i) sum += b[i];
+   b[wave.length - 5] = sum >> 7 & 127;
+   b[wave.length - 4] = sum & 127;
+   return wave;
+}
+
 /* The system file panels stay offscreen. The plug-in still reads and writes its files. */
 @interface FilePanel : NSObject
 @property (copy) NSString *nameFieldStringValue, *message;
@@ -234,6 +249,13 @@ static NSData *waveFile(void) {
 @end
 @implementation FilePanel
 - (NSModalResponse)runModal { ++_runs; return _cancel ? NSModalResponseCancel : NSModalResponseOK; }
+@end
+
+@interface WaveDrop : NSObject
+@property (strong) NSPasteboard *draggingPasteboard;
+@property NSPoint draggingLocation;
+@end
+@implementation WaveDrop
 @end
 
 /* Drive the real bulk save accessory. */
@@ -663,6 +685,39 @@ static void closeSuper(const clap_plugin_gui_t *g) {
    superState = false;
 }
 
+/* Give the child at this point the actual mouse events. V stays the parent
+ * for timer ticks, menu dispatch and host callbacks. */
+static void waveMouse(NSEventType type, CGFloat x, CGFloat y, int count) {
+   NSView *m = [V valueForKey:@"manager"];
+   NSEvent *e = [NSEvent mouseEventWithType:type location:at(x,y) modifierFlags:0 timestamp:0 windowNumber:W.windowNumber
+                                    context:nil eventNumber:0 clickCount:count pressure:1];
+   CHECK(m, "manager closed");
+   if (type == NSEventTypeLeftMouseDown) {
+      CHECK([W.contentView hitTest:e.locationInWindow] == m, "missed manager at %.0f %.0f", x, y);
+      [m mouseDown:e];
+   } else if (type == NSEventTypeLeftMouseDragged) [m mouseDragged:e];
+   else [m mouseUp:e];
+}
+static void waveClick(CGFloat x, CGFloat y) {
+   waveMouse(NSEventTypeLeftMouseDown, x, y, 1);
+   if ([V valueForKey:@"manager"]) waveMouse(NSEventTypeLeftMouseUp, x, y, 1);
+   pump();
+}
+static void waveKey(unsigned short code) {
+   NSView *m = [V valueForKey:@"manager"];
+   CHECK(m && W.firstResponder == m, "manager lost keyboard focus");
+   CHECK(!editorKey(code, 0), "manager passed key %d to the host", code);
+   pump();
+}
+static void waveName(NSString *text, SEL end) {
+   NSTextField *f = [[V valueForKey:@"manager"] valueForKey:@"field"];
+   NSTextView *ed = (NSTextView *)f.currentEditor;
+   CHECK(ed && ed.selectedRange.length == f.stringValue.length, "wave name not selected");
+   [ed insertText:text replacementRange:ed.selectedRange];
+   [ed doCommandBySelector:end];
+   pump();
+}
+
 /* Keep each track's note at the same sample offset relative to the control
  * clock in both runs. Track -1 plays all six, one buffer apart. */
 static void meterNotes(int track, double *peak) {
@@ -716,6 +771,7 @@ static const struct { const char *name; int shares; } parts[] = {
    {"effects", 1},
    {"super", 1},
    {"kit", 1},
+   {"waves", 1},
    {"meters", 1},
    {"bulk", 1},
    {"cycles", 1},
@@ -2542,6 +2598,209 @@ int main(int argc, char **argv) {
       [W close];
       P->destroy(P);
    }
+   }
+
+   if (part("waves")) {
+      const clap_plugin_gui_t *g = openSuper(f);
+      for (int offset = 0; offset <= 2048; offset += 2048) {
+         setp(offset + 6*256 + SU_MACHINE, 19);            /* DDRW */
+         setp(offset + 6*256 + SU_PER + SU_MACHINE, 20);   /* DENS */
+      }
+      P->on_main_thread(P);
+      V = W.contentView.subviews.firstObject;
+      NSData *initial = saveSuper();
+      undoSteps = textRescans = 0;
+      Method menu = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
+      IMP wasMenu = method_setImplementation(menu, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *it, NSPoint o, NSView *v) {
+         NSMenuItem *item = [m itemWithTitle:@"DigiPRO Manager…"];
+         CHECK(item.enabled && item.target == V && v == V && item.action, "missing DigiPRO Manager");
+         [m performActionForItemAtIndex:[m indexOfItem:item]];
+         return YES;
+      }));
+      __block NSString *confirm = nil;
+      __block int prompts = 0, choice = -1;
+      __block BOOL cancel = YES;
+      Method alert = class_getInstanceMethod(NSAlert.class, @selector(runModal));
+      IMP wasAlert = method_setImplementation(alert, imp_implementationWithBlock(^NSModalResponse(NSAlert *ask) {
+         ++prompts;
+         CHECK([ask.buttons.firstObject.title isEqual:confirm] && [ask.buttons.lastObject.title isEqual:@"Cancel"], "unexpected confirmation");
+         if (choice >= 0) {
+            NSPopUpButton *source = (NSPopUpButton *)ask.accessoryView;
+            CHECK([source isKindOfClass:NSPopUpButton.class] && source.numberOfItems == 2
+                  && ![[source itemTitleAtIndex:0] isEqual:[source itemTitleAtIndex:1]], "indistinguishable wave entries");
+            [source selectItemAtIndex:choice];
+         } else CHECK(!ask.accessoryView, "unexpected choice");
+         return cancel ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
+      }));
+      FilePanel *open = [FilePanel new], *save = [FilePanel new];
+      Method op = class_getClassMethod(NSOpenPanel.class, @selector(openPanel));
+      Method sp = class_getClassMethod(NSSavePanel.class, @selector(savePanel));
+      IMP wasOpen = method_setImplementation(op, imp_implementationWithBlock(^id(id cls) { return open; }));
+      IMP wasSave = method_setImplementation(sp, imp_implementationWithBlock(^id(id cls) { return save; }));
+      open.URL = [NSURL fileURLWithPath:[@(home) stringByAppendingPathComponent:@"bank.syx"]];
+      save.URL = [NSURL fileURLWithPath:[@(home) stringByAppendingPathComponent:@"one.syx"]];
+      NSView *(^manager)(void) = ^{ return (NSView *)[V valueForKey:@"manager"]; };
+      int (^slot)(void) = ^{ return [[manager() valueForKey:@"slot"] intValue]; };
+      void (^checkName)(int, const char *) = ^(int k, const char *name) {
+         const clap_id ids[] = {0, 2, 256+3, 2048, 2050, 2048+256+3};
+         for (int j = 0; j < 6; ++j) {
+            char text[64] = {0};
+            double value = -1;
+            CHECK(PA->value_to_text(P, ids[j], 2*k, text, sizeof text) && !strcmp(text, name)
+                  && PA->text_to_value(P, ids[j], name, &value) && value == 2*k, "wave %d, parameter %d says %s for %s", k, ids[j], text, name);
+         }
+      };
+      __block int changes = 0;
+      void (^edit)(const char *, NSData *, NSData *) = ^(const char *name, NSData *a, NSData *b) {
+         CHECK(undoSteps == ++changes && !undoOpen && !strcmp(undoName, name) && [saveSuper() isEqualToData:superMade],
+               "%s undo snapshot (%d, %s)", name, undoSteps, undoName);
+         NSMutableData *expected = [a mutableCopy];
+         if (b) [expected appendData:b];
+         CHECK([expected isEqualToData:[V valueForKey:@"wavesSysex"]], "wrong bank after %s", name);
+         NSView *m = manager();
+         textRescans = 0;
+         P->on_main_thread(P);
+         CHECK(m && manager() == m && m.window == W && textRescans, "lost manager or stale parameter names after %s", name);
+      };
+
+      click(1288, 12 + 53*5 + 29);
+      CHECK(manager() && slot() == 0, "factory selection");
+      checkName(0, "SINE");
+      waveClick(962,448); waveClick(1084,448); waveClick(1205,448); waveClick(1175,399);
+      CHECK(![manager() valueForKey:@"field"] && !save.runs && !prompts, "factory edit enabled");
+      waveKey(53);
+      CHECK(!manager(), "Esc left manager open");
+      click(200, 7);
+      waveMouse(NSEventTypeLeftMouseDown, 153,110,2);
+      waveMouse(NSEventTypeLeftMouseUp, 153,110,2);
+      CHECK(P->activate(P,48000,1,256) && P->start_processing(P), "preview activation");
+      double peak = 0;
+      for (int j = 0; j < 160; ++j) {
+         process(NULL,0,false);
+         for (int i = 0; i < 256; ++i) {
+            CHECK(outL[i] == outR[i] && (j < 150 || !outL[i]), "preview duration or stereo");
+            peak = fmax(peak, fabs(outL[i]));
+         }
+      }
+      CHECK(peak > .04 && peak < .06, "preview peak %g", peak);
+      waveClick(1047,329); waveKey(124); waveKey(125);
+      process(NULL,0,false);
+      CHECK(slot() == 9 && [[manager() valueForKey:@"playing"] boolValue], "auto preview");
+      const clap_plugin_render_t *render = P->get_extension(P, CLAP_EXT_RENDER);
+      CHECK(render && render->set(P, CLAP_RENDER_OFFLINE), "offline render mode");
+      waveClick(1113,329);
+      process(NULL,0,false);
+      for (int i = 0; i < 256; ++i) CHECK(!outL[i] && !outR[i], "monitor printed to offline output");
+      CHECK(render->set(P, CLAP_RENDER_REALTIME), "restore render mode");
+      waveClick(1047,329);
+      P->stop_processing(P); P->deactivate(P);
+      CHECK(!undoSteps && [initial isEqualToData:saveSuper()], "preview changed project");
+
+      waveClick(153,110);
+      open.cancel = YES;
+      waveClick(993,399);
+      open.cancel = NO;
+      NSMutableData *bad = [waveFile() mutableCopy];
+      ((uint8_t *)bad.mutableBytes)[20] ^= 1;
+      CHECK([bad writeToURL:open.URL atomically:YES], "bad file");
+      waveClick(993,399);
+      CHECK(!undoSteps && !prompts && open.runs == 2 && [manager() valueForKey:@"notice"], "bad wave accepted");
+      CHECK([waveFile() writeToURL:open.URL atomically:YES], "wave file");
+      waveClick(993,399);
+      edit("Load Waveform", waveAt(0,"MINE",0), nil);
+      checkName(0, "MINE");
+      waveClick(962,448);
+      waveName(@"ABCDE", @selector(insertNewline:));
+      waveName(@"æ", @selector(insertNewline:));
+      waveName(@"    ", @selector(insertNewline:));
+      waveName(@"CANC", @selector(cancelOperation:));
+      CHECK(![manager() valueForKey:@"field"] && undoSteps == changes, "bad name or cancel");
+      waveClick(962,448);
+      waveName(@"Bit", @selector(insertNewline:));
+      edit("Rename Waveform", waveAt(0,"Bit",0), nil);
+      checkName(0, "Bit");
+      save.cancel = YES;
+      waveClick(1175,399);
+      CHECK(![NSFileManager.defaultManager fileExistsAtPath:save.URL.path], "cancel wrote a wave");
+      save.cancel = NO;
+      waveClick(1175,399);
+      CHECK(save.runs == 2 && [save.nameFieldStringValue isEqual:@"DigiPRO-01.syx"]
+            && [waveAt(0,"Bit",0) isEqualToData:[NSData dataWithContentsOfURL:save.URL]], "single export");
+
+      waveClick(1084,448); waveKey(124); waveKey(53);
+      CHECK(slot() == 0 && changes == undoSteps, "cancel move");
+      waveMouse(NSEventTypeLeftMouseDown,153,110,1);
+      waveMouse(NSEventTypeLeftMouseDragged,839,446,1);
+      waveMouse(NSEventTypeLeftMouseUp,839,446,1);
+      edit("Move Waveform", waveAt(63,"Bit",0), nil);
+      CHECK(slot() == 63, "selection lost after drag");
+      checkName(0, "SINE"); checkName(63, "Bit");
+      waveClick(153,110);
+      NSMutableData *bank = [bad mutableCopy];
+      [bank appendData:waveAt(5,"MINE",21)];
+      [bank appendData:waveAt(5,"MINE",42)];   /* two identical labels */
+      CHECK([bank writeToURL:open.URL atomically:YES], "multi-wave file");
+      choice = 1; confirm = @"Load";
+      waveClick(993,399);
+      CHECK(prompts == 1 && undoSteps == changes, "cancel bank");
+      cancel = NO;
+      waveClick(993,399);
+      edit("Load Waveform", waveAt(0,"MINE",42), waveAt(63,"Bit",0));
+      confirm = @"Replace";
+      waveClick(993,399);
+      CHECK(undoSteps == changes, "identical reload made history");
+      choice = 0; cancel = YES;
+      waveClick(993,399);
+      CHECK(prompts == 4 && undoSteps == changes, "cancel replace");
+      cancel = NO;
+      waveClick(993,399);
+      edit("Load Waveform", waveAt(0,"MINE",21), waveAt(63,"Bit",0));
+      NSData *beforeSwap = saveSuper();
+      waveClick(1084,448); waveClick(839,446);
+      edit("Swap Waveforms", waveAt(0,"Bit",0), waveAt(63,"MINE",21));
+      checkName(0,"Bit"); checkName(63,"MINE");
+      waveClick(1084,448); waveKey(123); waveKey(36);
+      edit("Move Waveform", waveAt(0,"Bit",0), waveAt(62,"MINE",21));
+      choice = -1; cancel = YES; confirm = @"Erase";
+      waveKey(51);
+      CHECK(prompts == 6 && undoSteps == changes, "cancel erase");
+      cancel = NO;
+      waveClick(1205,448);
+      edit("Erase Waveform", waveAt(0,"Bit",0), nil);
+      NSData *afterErase = saveSuper();
+      waveClick(153,110); waveClick(1242,329); waveClick(1047,329); waveClick(962,448);
+      CHECK([manager() valueForKey:@"field"], "pending name before recall");
+      restoreSuper(beforeSwap);
+      CHECK(manager() && ![manager() valueForKey:@"field"] && slot() == 0 && [[manager() valueForKey:@"automatic"] boolValue]
+            && [[manager() valueForKey:@"octave"] intValue] == 5 && ![[manager() valueForKey:@"playing"] boolValue], "undo lost browser or played a note");
+      checkName(0,"MINE"); checkName(63,"Bit");
+      restoreSuper(afterErase);
+      checkName(0,"Bit"); checkName(63,"FEM]");
+      restoreSuper(initial);
+      CHECK(![V valueForKey:@"wavesSysex"], "factory restore");
+      checkName(0,"SINE");
+      CHECK([waveAt(12,"0010",72) writeToURL:open.URL atomically:YES], "drop file");
+      WaveDrop *drop = [WaveDrop new];
+      drop.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+      CHECK([drop.draggingPasteboard writeObjects:@[open.URL]], "drop URL");
+      drop.draggingLocation = at(993,399);
+      CHECK(![manager() draggingEntered:(id)drop], "drop outside slot");
+      drop.draggingLocation = at(839,446);
+      CHECK([manager() draggingUpdated:(id)drop] == NSDragOperationCopy && [manager() performDragOperation:(id)drop], "drop on slot 64");
+      [drop.draggingPasteboard releaseGlobally];
+      edit("Load Waveform", waveAt(63,"0010",72), nil);
+      double raw = 0;
+      CHECK(slot() == 63 && PA->text_to_value(P, 0, "0010", &raw) && raw == 10, "numeric name took over raw entry");
+      waveClick(1247,48);
+      CHECK(!manager() && [saveSuper() isEqualToData:superMade], "close changed bank");
+      click(200, 7);
+      CHECK(slot() == 63 && ![[manager() valueForKey:@"playing"] boolValue], "reopen lost selection or played");
+      CHECK(g->hide(P) && g->show(P) && !manager(), "manager stayed after host hide");
+      method_setImplementation(sp, wasSave);
+      method_setImplementation(op, wasOpen);
+      method_setImplementation(alert, wasAlert);
+      method_setImplementation(menu, wasMenu);
+      closeSuper(g);
    }
 
    if (part("kit")) {

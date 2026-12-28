@@ -36,8 +36,9 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_32_3
-#define MTBulkView MonoSuperBulkView_0_32_3
+#define MTEditorView MonoSuperEditorView_0_33_0
+#define MTBulkView MonoSuperBulkView_0_33_0
+#define MTWaveView MonoSuperWaveView_0_33_0
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_SIZE, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
@@ -379,11 +380,14 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
 - (void)startRefresh;
 - (void)stopRefresh;
 - (void)closeEditing;
+- (void)closeWaves;
 - (void)takeKeys;
 - (void)resized;
 - (void)holdEdges;
 - (int)draggedWidth:(BOOL)w height:(BOOL)h;
 @end
+
+#include "mono_digipro_view.h"
 
 @implementation MTEditorView {
    const clap_plugin_t *_p;
@@ -415,6 +419,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    NSPoint _routePoint;
    unsigned _routeHot;
    NSMenu *_menu;       /* the size sign's, while it is open */
+   MTWaveView *_manager;
    int _list, _listId, _listNow, _listRow;   /* a list open on control _list, for parameter _listId: the value shown, the line under the pointer, */
    uint64_t _listSteps; /* or the locks of these steps, held when it opened, */
    NSRect _listBox;     /* where it is */
@@ -1911,6 +1916,7 @@ static NSRect faderRail(const Ctl *c) {
    [self setHover:i >= 0 && _c[i].kind == C_SIZE ? i : [self valueHit:pt]];
 }
 - (void)mouseMoved:(NSEvent *)e {
+   if (_manager) return;
    _scrollTouch = NO;   /* no finger scrolls while the pointer moves: no hold is left on if its end never came */
    if (_pinLoose) [self movePin:[self convertPoint:e.locationInWindow fromView:nil]];
    else if (_list >= 0) [self hoverList:[self convertPoint:e.locationInWindow fromView:nil]];
@@ -2438,12 +2444,15 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
    NSData *d = [NSData dataWithContentsOfURL:panel.URL];
    if (![me importSysexData:d]) NSBeep();
 }
-/* KIT and the size sign share these commands. The waveform commands are off with no user waveforms. */
+/* KIT and the size sign share these commands. The manager also opens
+ * on a factory-only bank, to preview waves and load the first one. */
 - (void)addSysex:(NSMenu *)menu {
    [menu addItemWithTitle:@"Import SysEx…" action:@selector(importSysex:) keyEquivalent:@""].target = self;
    [menu addItemWithTitle:@"Export Kit as SysEx…" action:@selector(exportKit:) keyEquivalent:@""].target = self;
    [menu addItemWithTitle:@"Export Pattern as SysEx…" action:@selector(exportPattern:) keyEquivalent:@""].target = self;
    [menu addItemWithTitle:@"Export Bulk SysEx…" action:@selector(exportBulk:) keyEquivalent:@""].target = self;
+   [menu addItem:NSMenuItem.separatorItem];
+   [menu addItemWithTitle:@"DigiPRO Manager…" action:@selector(openWaves:) keyEquivalent:@""].target = self;
    const int waves = mt_ui_waves(_p);
    NSMenuItem *out = [menu addItemWithTitle:@"Export User Waveforms as SysEx…" action:@selector(exportWaves:) keyEquivalent:@""];
    out.target = self;
@@ -2451,6 +2460,29 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
    NSMenuItem *erase = [menu addItemWithTitle:waves ? [NSString stringWithFormat:@"Erase User Waveforms (%d)…", waves] : @"Erase User Waveforms…" action:@selector(eraseWaves:) keyEquivalent:@""];
    erase.target = self;
    erase.enabled = waves > 0;
+}
+- (void)openWaves:(NSMenuItem *)m {
+   (void)m;
+   if (_manager || _track < 0 || !self.superview) return;
+   [self closeField:2];
+   [self closeList];
+   [self showSetup:-1];
+   [self endScroll];
+   [self endOwn];
+   [self letKeysGo];
+   _heldMouse = _heldLatch = 0;
+   _manager = [[MTWaveView alloc] initWithPlugin:_p];
+   [self addSubview:_manager];
+   [self.window makeFirstResponder:_manager];
+}
+- (void)closeWaves {
+   if (!_manager) return;
+   [_manager resign];
+   [_manager remember];
+   [_manager removeFromSuperview];
+   _manager = nil;
+   [self takeKeys];
+   self.needsDisplay = YES;
 }
 - (NSData *)wavesSysex {
    size_t n = 0;
@@ -2851,6 +2883,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 - (void)tick:(id)sender {
    (void)sender;
+   [_manager refresh];
    if (_scrollId >= 0 && CACurrentMediaTime() > _scrollUntil && !(_scrollRec && _scrollTouch)) [self endScroll];
    if (_rhythmScroll >= 0 && !_scrollTouch && CACurrentMediaTime() > _scrollUntil) [self endScroll];
    if (_resizedAt && CACurrentMediaTime() > _resizedAt + kResizePause) [self sizeSettled];
@@ -2932,6 +2965,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 /* Up, Down and Return move in a list and pick from it. Esc closes a list, else puts back a pin being dragged, else closes a setup window, else lets go of latched trigs, else of a selected page, else closes the editor. A monitor sees it whatever has the window's keys,
  * so it works with KEYBOARD CAPTURE off; every other key, and Esc in a text field, passes by. */
 - (NSEvent *)escape:(NSEvent *)e {
+   if (_manager) return self.window && e.window == self.window && [_manager handleKey:e] ? nil : e;
    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
    const BOOL enter = e.keyCode == 36 || e.keyCode == 76;
    const BOOL synOnly = _listId == -1 && enter && (e.modifierFlags & mods) == NSEventModifierFlagShift;
@@ -2988,13 +3022,18 @@ static uint64_t mixText(uint64_t h, const char *t) {
    [nc addObserver:self selector:@selector(windowBecameKey:) name:NSWindowDidBecomeKeyNotification object:self.window];
    [nc addObserver:self selector:@selector(windowClosing:) name:NSWindowWillCloseNotification object:self.window];
    [self startRefresh];
+   if (_track >= 0 && mt_ui_wave_browser(_p)->open) [self openWaves:nil];
    [self takeKeys];   /* the window may be key already */
 }
 /* Does not make the window key: the editor takes keys only once its window has the focus. */
-- (void)takeKeys { if (_keys && !_field) [self.window makeFirstResponder:self]; }
+- (void)takeKeys {
+   if (_manager) [_manager takeKeys];
+   else if (_keys && !_field) [self.window makeFirstResponder:self];
+}
 /* A key released while another window has focus never arrives. */
 - (void)windowResigned:(NSNotification *)n {
    (void)n;
+   [_manager resign];
    if (_rhythmScroll >= 0) [self endScroll];
    [self letKeysGo];
    [self closeField:2];
@@ -3004,6 +3043,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 
 /* The window is going away: no trig stays held and no gesture stays open. */
 - (void)closeEditing {
+   [self closeWaves];
    [self closeList];
    [_menu cancelTrackingWithoutAnimation];
    [self closeField:2];
@@ -3194,6 +3234,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 /* A state loaded meanwhile stays as it is: what a pin would put back is the old one's. */
 - (void)loaded {
+   [_manager resign];   /* drop any pending name or drag before the editor rebuild */
    [self closeList];
    if (_rhythmChanged || _rhythmDrag) mt_ui_change_cancel(_p);
    _rhythmChanged = _rhythmDrag = NO;
@@ -3888,6 +3929,7 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
    return -1;
 }
 - (void)keyDown:(NSEvent *)e {
+   if (_manager) { [super keyDown:e]; return; }
    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
    if (e.keyCode == kSpace) {
       /* Only physical trig keys take Space. Repeats and key-up belong to whoever got the press. */
@@ -3917,6 +3959,7 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
 }
 /* A release is taken with any modifier, or a hold would not end. */
 - (void)keyUp:(NSEvent *)e {
+   if (_manager) { [super keyUp:e]; return; }
    if (e.keyCode == kSpace && _tookSpace) { _tookSpace = NO; return; }
    const int k = [self padForKey:e];
    if (k < 0 || (k < UI_PAGE && !(_heldKey >> k & 1))) { [super keyUp:e]; return; }

@@ -194,6 +194,19 @@ void mt_ui_clear_pattern(const clap_plugin_t *p, int k);   /* CLEAR PATTERN, its
 int mt_ui_waves(const clap_plugin_t *p);   /* how many of the 64 DigiPRO places hold a user's waveform */
 uint8_t *mt_ui_sysex_waves(const clap_plugin_t *p, size_t *size);   /* the user's waveforms as their dumps (a buffer to free; NULL with none) */
 void mt_ui_waves_erase(const clap_plugin_t *p);   /* the factory's waveforms again: one undo step */
+/* DigiPRO Manager. Slots are zero based. The editor numbers them 01–64. */
+enum { MT_WAVE_SLOTS = 64, MT_WAVE_CYCLE = 1024, MT_WAVE_DUMP = 19 + 2044 * 3 / 7 * 8 };
+typedef struct { int slot, octave; bool automatic, open; } MtWaveBrowser;
+MtWaveBrowser *mt_ui_wave_browser(const clap_plugin_t *p);   /* main thread, shared by the six editors */
+bool mt_ui_wave_info(const clap_plugin_t *p, int slot, char label[5], float *cycle);   /* true for a user slot */
+bool mt_ui_wave_rename(const clap_plugin_t *p, int slot, const char *name);
+bool mt_ui_wave_move(const clap_plugin_t *p, int from, int to);   /* swap if both hold user waves */
+bool mt_ui_wave_erase(const clap_plugin_t *p, int slot);
+int mt_ui_wave_source(const uint8_t *msg, size_t n, char label[5]);   /* -1 for an invalid dump */
+bool mt_ui_wave_replace(const clap_plugin_t *p, int slot, const uint8_t *msg, size_t n);
+bool mt_ui_wave_dump(const clap_plugin_t *p, int slot, uint8_t out[MT_WAVE_DUMP]);
+bool mt_ui_wave_play(const clap_plugin_t *p, int slot, int octave);   /* C2–C5, slot -1 stops */
+bool mt_ui_wave_playing(const clap_plugin_t *p);
 int mt_ui_sysex_pattern(const clap_plugin_t *p, uint8_t *out);   /* the pattern playing as its dump (MT_UI_SYSEX bytes at most); 0 for a plug-in of one track */
 /* Mono Super's own parameter k (SU_..), from any track's editor; for a plug-in of one track there is none (hi 0). */
 int mt_ui_own_hi(const clap_plugin_t *p, int k);       /* its largest value; they all start at 0 and go by whole steps */

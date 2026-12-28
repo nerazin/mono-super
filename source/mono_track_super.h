@@ -62,7 +62,6 @@ static const unsigned char su_first[SU_TRACKS] = {MT_SAW, MT_PULS, MT_ENS, MT_ST
 enum { SU_PIPE = 18, SU_TRANSFER = 2 * MT_FRAMES };
 typedef struct {
    Voice *voice;
-   Plugin *owner;
    VoiceInit init;
    bool frame_start;
    uint8_t extended;
@@ -110,6 +109,21 @@ typedef struct {
 /* Mono input ownership is per channel and raw key. Remember the destinations
  * of overlapping presses, including the split and mutes at note-on. */
 typedef struct { uint16_t count; uint8_t route[SU_TRACKS]; } SuInput;
+
+/* The manager's monitor is separate from all six voices and their outputs.
+ * The UI sends only a slot and octave. No preview state belongs in a project. */
+enum { SU_WAVE_SIZE = 2048 * 3, SU_PREVIEW_STOP = -1 };
+typedef struct {
+   _Atomic int request;
+   _Atomic bool sounding, offline, clear;
+   int next, age, left, fade, pos;
+   MonoDdrw voice;
+   ms_acc freq;
+   int32_t block[MT_FRAMES];
+   uint8_t words[SU_WAVE_SIZE];
+   const uint8_t *bank[MT_WAVE_SLOTS];
+   Resampler down;   /* shares the output converter's coefficients, with its own history */
+} SuPreview;
 
 typedef struct {
    clap_plugin_t plugin;
@@ -202,11 +216,14 @@ typedef struct {
    _Atomic uint32_t sx_head, sx_tail;
    uint8_t sx_out[SU_SYSEX_OUT];      /* main thread writes, audio thread sends: one message at a time */
    _Atomic uint32_t sx_out_size;      /* 0: none waiting */
-   /* the user's DigiPRO waveforms (the unit's flash 0x10200000), as Mono Extra keeps them: a place's 2048 words as the DSPs get
-      them, or NULL for the factory's; wave_mem is what was ever made room for (a place erased keeps its room, the audio thread
-      may still read it). Main thread writes; the tracks' DDRW and DENS read wave[] */
-   uint8_t *wave[64], *wave_mem[64];
-   char wave_name[64][4];
+   /* Two images per used slot. The main thread writes the image outside
+    * play_wave. Audio takes all changed pointers together between buffers. */
+   const uint8_t *wave[MT_WAVE_SLOTS], *play_wave[MT_WAVE_SLOTS];
+   uint8_t *wave_mem[MT_WAVE_SLOTS];
+   char wave_name[MT_WAVE_SLOTS][4];
+   _Atomic bool wave_busy, wave_pending;
+   MtWaveBrowser browser;    /* transient selection, never in the saved bank */
+   SuPreview preview;
 } Super;
 
 /* Only the controls and allocator change owners. Keep the CPU and DSP state,
@@ -824,6 +841,7 @@ static int su_dump_kit(const Super *u, int k, uint8_t *out) {
  * made: the plug-in computes none, as the unit. */
 enum { MX_WAVE = 0x5d, MX_WAVE_ASK = 0x5e, MX_WAVE_BYTES = 2044 * 3, MX_WAVE_PACKED = MX_WAVE_BYTES / 7 * 8, MX_WAVE_MESSAGE = 14 + MX_WAVE_PACKED + 5 };
 _Static_assert(MX_WAVE_MESSAGE <= SU_SYSEX_OUT, "a waveform's dump goes through the SysEx queues");
+_Static_assert(MX_WAVE_MESSAGE == MT_WAVE_DUMP, "the editor has room for a waveform");
 static bool su_wave_ok(const uint8_t *msg, int n) {
    unsigned sum = 0;
    if (n != MX_WAVE_MESSAGE || msg[7] != 1 || msg[8] != 1 || msg[9] >= 64) return false;
@@ -831,18 +849,50 @@ static bool su_wave_ok(const uint8_t *msg, int n) {
    const uint8_t *end = msg + 14 + MX_WAVE_PACKED;
    return (sum & 0x3fff) == (unsigned)(end[0] << 7 | end[1]) && (end[2] << 7 | end[3]) == 0x1b69;
 }
-static bool su_wave_put(Super *u, int k, const char *name, const uint8_t *words) {   /* a place's words, unpacked */
-   if (!u->wave_mem[k] && !(u->wave_mem[k] = calloc(2048, 3))) return false;   /* the last four words stay zero: no machine reads them */
-   memcpy(u->wave_mem[k], words, MX_WAVE_BYTES);
+static bool su_wave_reserve(Super *u, int k) {
+   if (!u->wave_mem[k]) u->wave_mem[k] = calloc(2, SU_WAVE_SIZE);
+   return u->wave_mem[k] != NULL;
+}
+static void su_wave_enter(Super *u) {
+   while (atomic_exchange_explicit(&u->wave_busy, true, memory_order_acquire)) {}
+}
+static void su_wave_leave(Super *u) {
+   atomic_store_explicit(&u->wave_pending, true, memory_order_release);
+   atomic_store_explicit(&u->wave_busy, false, memory_order_release);
+}
+/* Audio tries once. While the editor is writing, keep the previous bank
+ * for the whole buffer. No allocation, waiting or waveform copies here. */
+static void su_wave_sync(Super *u) {
+   if (!atomic_load_explicit(&u->wave_pending, memory_order_acquire)) return;
+   if (atomic_exchange_explicit(&u->wave_busy, true, memory_order_acquire)) return;
+   memcpy(u->play_wave, u->wave, sizeof u->wave);
+   atomic_store_explicit(&u->wave_pending, false, memory_order_relaxed);
+   atomic_store_explicit(&u->wave_busy, false, memory_order_release);
+}
+/* Between enter and leave. Only the audio view pins an image. An erased
+ * slot keeps both buffers until destruction. The last four words stay zero. */
+static void su_wave_write(Super *u, int k, const char *name, const uint8_t *words) {
+   uint8_t *dst = u->wave_mem[k];
+   if (dst == u->play_wave[k]) dst += SU_WAVE_SIZE;
+   memcpy(dst, words, MX_WAVE_BYTES);
    memcpy(u->wave_name[k], name, 4);
-   u->wave[k] = u->wave_mem[k];
+   u->wave[k] = dst;
+}
+static bool su_wave_put(Super *u, int k, const char *name, const uint8_t *words) {
+   if (!su_wave_reserve(u, k)) return false;
+   su_wave_enter(u);
+   su_wave_write(u, k, name, words);
+   su_wave_leave(u);
    return true;
 }
+static void su_wave_unpack(const uint8_t *msg, uint8_t *w) {
+   for (const uint8_t *r = msg + 14; r < msg + 14 + MX_WAVE_PACKED; r += 8)
+      for (int j = 0; j < 7; ++j) *w++ = (uint8_t)(r[1 + j] | (r[0] << (1 + j) & 0x80));
+}
 static bool su_wave_take(Super *u, const uint8_t *msg, int n) {
-   static uint8_t words[MX_WAVE_BYTES];   /* main thread only */
+   uint8_t words[MX_WAVE_BYTES];
    if (!su_wave_ok(msg, n)) return false;
-   uint8_t *w = words;
-   for (const uint8_t *r = msg + 14; r < msg + 14 + MX_WAVE_PACKED; r += 8) for (int j = 0; j < 7; ++j) *w++ = (uint8_t)(r[1 + j] | (r[0] << (1 + j) & 0x80));
+   su_wave_unpack(msg, words);
    if (!su_wave_put(u, msg[9], (const char *)msg + 10, words)) return false;
    su_refresh_editor(u);   /* the knobs that name the place read its name now */
    return true;
@@ -865,6 +915,8 @@ static int su_wave_dump(const Super *u, int k, uint8_t *out) {
    w[4] = 0xf7;
    return MX_WAVE_MESSAGE;
 }
+
+#include "mono_digipro.h"
 
 /* File and MIDI messages reach this receiver on the main thread. A kit dump updates its slot.
  * The file importer decides which kit to load after the last message. Older patterns are converted
@@ -1413,7 +1465,7 @@ static void su_capture(Super *u) {
       SuTrackBlock *part = &p->track[t];
       part->frame_start = frame_start;
       part->extended = u->frame_ranges;
-      Plugin *s = part->owner = u->track[track];
+      Plugin *s = u->track[track];
       Voice *v = part->voice = &u->track[t]->voice[0];
       if (frame_start) {   /* PORTAMENTO ONLY LEGATO's flag: a note sets it, the frame's slew ends it */
          v->cpu.no_port = u->cpu.no_port[t];
@@ -1454,7 +1506,7 @@ static void su_render(Super *u) {
    for (int t = 0; t < SU_TRACKS; ++t) {
       const SuTrackBlock *part = &p->track[t];
       Voice *v = part->voice;
-      if (part->frame_start) apply_init(part->owner, v, &part->init, w[t]);
+      if (part->frame_start) apply_init(v, &part->init, w[t]);
       v->track.wide = part->extended == XR_ALL;
       if (v->track.wide) {
          memcpy(v->track.tracking,part->tracking,sizeof v->track.tracking);
@@ -1565,6 +1617,8 @@ static void su_ui_flush(Super *u, const clap_output_events_t *out) {
 }
 
 static void su_reset(Super *u) {
+   su_preview_reset(&u->preview);
+   atomic_store(&u->preview.request, 0);
    MonoTrack *at[SU_TRACKS];
    for (int t = 0; t < SU_TRACKS; ++t) {
       set_value(u->track[t], P_POLY, 0);
@@ -1638,7 +1692,9 @@ static bool su_activate(const clap_plugin_t *p, double rate, uint32_t min, uint3
       if (!ok) { su_free(u); return false; }
    }
    for (int t = 0; t < SU_TRACKS; ++t) { u->track[t]->rate = rate; u->track[t]->direct = true; }
+   const int preview = atomic_load(&u->preview.request);
    su_reset(u);
+   if (preview > 0) atomic_store(&u->preview.request, preview);   /* request_process woke a sleeping instance */
    u->active = true;
    /* Reference the stereo path through tracks 1-3. Its two-block transfer
     * stays in m6_block. Keep one report for all machines and routing changes.
@@ -1657,12 +1713,15 @@ static bool su_activate(const clap_plugin_t *p, double rate, uint32_t min, uint3
 }
 static void su_deactivate(const clap_plugin_t *p) {
    Super *u = p->plugin_data;
+   su_preview_reset(&u->preview);
+   atomic_store(&u->preview.request, 0);
    su_free(u);
    u->active = false;
 }
 static void su_plug_reset(const clap_plugin_t *p) { su_reset(p->plugin_data); }
 static void su_clear_play_display(const clap_plugin_t *p) {
    Super *u = p->plugin_data;
+   su_preview_clear(&u->preview);
    for (int t = 0; t < SU_TRACKS; ++t) {
       atomic_store_explicit(&u->track[t]->ui.arp_step, -1, memory_order_relaxed);
       atomic_store_explicit(&u->track[t]->ui.poly_notes, 0, memory_order_relaxed);
@@ -2118,6 +2177,8 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       const clap_audio_buffer_t *o = &pr->audio_outputs[b];
       if (o->channel_count < 2 || (!o->data32 && !o->data64)) return CLAP_PROCESS_ERROR;
    }
+   su_wave_sync(u);
+   su_preview_command(u);
    su_poly_sync(u);
    if (!u->linked && su_value(u, SU_PAT_LINK) >= 0.5) su_pattern_sync(u);
    const clap_input_events_t *ev = pr->in_events;
@@ -2201,6 +2262,7 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
             x[c] = b->data32 && b->data32[c] ? b->data32[c][n] : b->data64 && b->data64[c] ? b->data64[c][n] : 0;
       }
       su_frame(u, x, y);
+      if (u->preview.left) su_preview_sample(u, y[0]);
       for (uint32_t b = 0; b < 3 && b < pr->audio_outputs_count; ++b) {
          clap_audio_buffer_t *o = &pr->audio_outputs[b];
          for (int c = 0; c < 2; ++c)
@@ -3104,6 +3166,8 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
       }
    }
    ok = ok && at == got;
+   for (uint64_t i = waves, j = 0; ok && waves && j < buf[waves - 1]; ++j, i += 5 + MX_WAVE_BYTES)
+      ok = su_wave_reserve(u, buf[i]);
    if (ok) {   /* from here on something is taken: a track's state that does not hold leaves the others loaded */
       su_kit_enter(u);
       atomic_store(&u->changing_ranges, true);
@@ -3119,9 +3183,11 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
          if ((u->pat_raw[buf[i]] = malloc(MX_PATTERN_SIZE))) mx_unpack(buf + i + 3, (int)n, u->pat_raw[buf[i]], MX_PATTERN_SIZE);
          i += 3 + n;
       }
-      for (int k = 0; k < 64; ++k) u->wave[k] = NULL;
+      su_wave_enter(u);
+      for (int k = 0; k < MT_WAVE_SLOTS; ++k) u->wave[k] = NULL;
       for (uint64_t i = waves, j = 0; waves && j < buf[waves - 1]; ++j, i += 5 + MX_WAVE_BYTES)
-         su_wave_put(u, buf[i], (const char *)buf + i + 1, buf + i + 5);
+         su_wave_write(u, buf[i], (const char *)buf + i + 1, buf + i + 5);
+      su_wave_leave(u);
       memcpy(u->kit, kit, sizeof kit);
       memcpy(u->kit_has, has, sizeof has);
       memcpy(u->kit_now, now, sizeof now);
@@ -3809,7 +3875,9 @@ uint8_t *mt_ui_sysex_waves(const clap_plugin_t *p, size_t *size) {
 void mt_ui_waves_erase(const clap_plugin_t *p) {
    Super *u = ((const Plugin *)p->plugin_data)->super;
    if (!mt_ui_waves(p)) return;
-   for (int k = 0; k < 64; ++k) u->wave[k] = NULL;
+   su_wave_enter(u);
+   for (int k = 0; k < MT_WAVE_SLOTS; ++k) u->wave[k] = NULL;
+   su_wave_leave(u);
    su_refresh_editor(u);
    su_state_changed(u, "Erase Waveforms");
 }
@@ -3819,7 +3887,9 @@ static void su_show(Super *u, int t) {
    u->shown = t;
    if (!u->gui) return;
    const uint32_t w = old->gui_w, h = old->gui_h;
+   const bool browser = u->browser.open;
    gui_destroy(&old->plugin);
+   u->browser.open = browser;   /* undo and machine changes replace the underlying editor */
    s->gui_w = w;
    s->gui_h = h;
    u->gui = gui_create(&s->plugin, CLAP_WINDOW_API_COCOA, false);
@@ -3868,6 +3938,7 @@ static const void *su_extension(const clap_plugin_t *p, const char *id) {
    if (!strcmp(id, CLAP_EXT_STATE_CONTEXT)) return &su_state_context;
    if (!strcmp(id, CLAP_EXT_REMOTE_CONTROLS) || !strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT)) return &su_remote;
    if (!strcmp(id, CLAP_EXT_LATENCY)) return &su_latency;
+   if (!strcmp(id, CLAP_EXT_RENDER)) return &su_render_mode;
    if (!strcmp(id, CLAP_EXT_NOTE_PORTS)) return &su_notes;
 #ifndef MT_CHECK
    if (!strcmp(id, CLAP_EXT_GUI)) return &su_gui_ext;
@@ -3886,6 +3957,13 @@ static const clap_plugin_t *su_new(const clap_host_t *host) {
    Super *u = calloc(1, sizeof *u);
    if (!u) return NULL;
    u->host = host;
+   u->browser = (MtWaveBrowser){.slot = -1, .octave = 4};
+   atomic_init(&u->wave_busy, false);
+   atomic_init(&u->wave_pending, false);
+   atomic_init(&u->preview.request, 0);
+   atomic_init(&u->preview.sounding, false);
+   atomic_init(&u->preview.offline, false);
+   atomic_init(&u->preview.clear, false);
    atomic_init(&u->primary, 0);
    atomic_init(&u->idle_info, false);
    atomic_init(&u->pending_bank, false);
@@ -3947,7 +4025,8 @@ static const clap_plugin_t *su_new(const clap_host_t *host) {
       s->super = u;
       s->ranges = &u->extended;
       s->primary = &u->primary;
-      s->waves = (const uint8_t *const *)u->wave;
+      s->waves = u->wave;
+      s->voice[0].track.waves = u->play_wave;
       s->wave_names = (const char (*)[4])u->wave_name;
       set_value(s, P_POLY, 0);
    }

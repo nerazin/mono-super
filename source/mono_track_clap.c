@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.32.3"
+#define MT_VERSION "0.33.0"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -314,7 +314,7 @@ typedef struct Plugin {
    bool host_down[128];               /* the host's keys down, for the editor's chords */
    int host_ndown;
    int seq_nheld;
-   const uint8_t *const *waves;       /* Mono Super: the user's DigiPRO waveforms (64 places, NULL the factory's) and their names; NULL for a track alone */
+   const uint8_t *const *waves;       /* Main-thread Digibank for text and display. Each DSP track keeps the audio snapshot. */
    const char (*wave_names)[4];
    int64_t seq_clock;                 /* the MIDI clock (24 a beat) the playhead is in, SEQ_STOPPED when stopped */
    MtSeq seq;                         /* seq.pat: the pattern playing, published as ui.cur */
@@ -447,14 +447,13 @@ static void machine_start(MonoTrack *t, const VoiceInit *init, const int32_t *sy
 #endif
 }
 
-static void apply_init(Plugin *s, Voice *v, const VoiceInit *init, const int32_t *w) {
+static void apply_init(Voice *v, const VoiceInit *init, const int32_t *w) {
    MonoTrack *t = &v->track;
    const int m = init->machine;
    if (init->start) {
       mt_reset(t, m, init->pitch);
       if (m == MT_GND) t->none = 1;   /* the kernel's machine 0, never assigned */
       if (MT_FX(m) && !init->quick) t->amp.stage = 0;   /* an effect open from the start */
-      t->waves = s->waves;
       md_settle(&t->delay, init->dtim, (uint32_t)init->tick);
       if (!init->quick) machine_start(t, init, w + W_SYN);
    } else if (init->assign) {
@@ -785,7 +784,7 @@ static void native_frame(Plugin *s, const double in[4], double out[2]) {
          if (frame_start) {
             VoiceInit init;
             control_frame(s, v, &init, XR_NORMAL);
-            apply_init(s, v, &init, v->cpu.block);
+            apply_init(v, &init, v->cpu.block);
          }
          if (fx) {
             memcpy(v->track.in, s->in, sizeof s->in);
@@ -1864,6 +1863,19 @@ static const char *const dpro_bank[64] = {"SINE", "HSIN", "TRI", "ZOID", "SQR", 
    "ORG1", "ORG2", "ORG3", "ORG4", "ORG5", "ORG6", "ORG7", "ORG8", "ORG9", "ORGA", "ORGB", "ORGC", "ORGD", "ELP1", "ELP2", "ELP3",
    "STR1", "STR2", "STR3", "STR4", "STR5", "STR6", "STR7", "STR8", "WND1", "WND2", "WND3", "WND4", "WND5", "WND6", "WND7", "WND8",
    "MALA", "MALO", "MALU", "MAL[", "MALE", "MALI", "MAL\\", "MAL]", "FEMA", "FEMO", "FEMU", "FEM[", "FEME", "FEMI", "FEM\\", "FEM]"};
+static void wave_label(const char *raw, char label[5]) {
+   for (int i = 0; i < 4; ++i) {
+      const unsigned char c = (unsigned char)raw[i];
+      label[i] = c >= 0x20 && c < 0x7f ? (char)c : c ? '?' : 0;
+   }
+   label[4] = 0;
+   if (!label[strspn(label, " ")]) memcpy(label, "USER", 5);
+}
+static const char *wave_title(const Plugin *s, int k, char label[5]) {
+   if (!s->waves || !s->waves[k]) return dpro_bank[k];
+   wave_label(s->wave_names[k], label);
+   return label;
+}
 static int syn_list(int m, int id, const char *const **names) {
    if (m == MT_SID && id == P_SYN + 3) { *names = sid_wave; return 5; }
    if (m == MT_SID && id == P_SYN + 4) { *names = sid_mod; return 4; }
@@ -2103,11 +2115,8 @@ static void text_of(const MtKnobs *s, int id, double v, double by, char *out, ui
    else if (syn_list(m, id, &(const char *const *){NULL})) {
       const char *const *names;
       const int n = syn_list(m, id, &names), e = (int)(((int64_t)knob_word(v) * n) >> 23);
-      if (names == dpro_bank && s->owner->waves && s->owner->waves[e]) {   /* a user's waveform in the place: its own four letters */
-         char own[5] = {0};
-         for (int i = 0; i < 4; ++i) { const char c = s->owner->wave_names[e][i]; own[i] = c >= 0x20 && c < 0x7f ? c : c ? '?' : 0; }
-         snprintf(out, cap, "%s", own[0] ? own : "USER");
-      } else snprintf(out, cap, "%s", names[e]);
+      char label[5];
+      snprintf(out, cap, "%s", names == dpro_bank ? wave_title(s->owner, e, label) : names[e]);
    }
    else if (is_cons(m, id)) snprintf(out, cap, "%s", vo6_cons[mv_index(knob_word(v))]);
    else if (is_listed(m, id)) ratio_text(out, cap, mf_listed(knob_word(v),wide_knobs(s)) / 1048576.0, true);
@@ -2218,7 +2227,15 @@ static bool value_of(const MtKnobs *s, int id, const char *text, double by, doub
    }
    {   /* a list's entry: the first knob value of it */
       const char *const *names = NULL;
-      const int n = syn_list(m, id, &names), i = n ? match(text, names, n) : -1;
+      const int n = syn_list(m, id, &names);
+      int i = -1;
+      if (names == dpro_bank && s->owner->waves) {
+         /* A numeric name in a dump must not take away raw knob entry. */
+         char label[5], *end;
+         strtod(text, &end);
+         if (end == text || *end) for (int k = 0; k < n; ++k)
+            if (!strcasecmp(text, wave_title(s->owner, k, label))) { i = k; break; }
+      } else if (n) i = match(text, names, n);
       if (i >= 0) { *v = (128 * i + n - 1) / n; return true; }
    }
    if (is_cons(m, id)) {   /* the first knob value of that consonant */
