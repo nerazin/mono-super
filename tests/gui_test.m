@@ -7526,16 +7526,23 @@ int main(int argc, char **argv) {
          NSFont *font = a[NSFontAttributeName];
          const double weight = [[font.fontDescriptor objectForKey:NSFontTraitsAttribute][NSFontWeightTrait] doubleValue];
          if (font.pointSize == 11 && [t hasSuffix:@" SETUP"]) nn = 0;   /* a setup window's title: the knobs under it are hidden */
-         if (nn < 64 && NSMinY(at) > 15 && font.pointSize == 10 && fabs(weight - NSFontWeightSemibold) < 0.01) names[nn++] = at;   /* drawKnob's name, below the LFO captions */
+         /* A knob name spans the 44-point dial. Shortcut keycaps can use the same font.
+          * AppKit may draw a label twice in one capture. Count each position once. */
+         if (nn < 64 && NSMinY(at) > 15 && NSWidth(at) >= 44 &&
+             font.pointSize == 10 && fabs(weight - NSFontWeightSemibold) < 0.01) {
+            int i = 0;
+            while (i < nn && !NSEqualRects(names[i], at)) ++i;
+            if (i == nn) names[nn++] = at;
+         }
          real(t, @selector(drawInRect:withAttributes:), at, a);
       }));
       BOOL (^same)(const Buf *) = ^BOOL(const Buf *b) { const Buf now = save(); return now.n == b->n && !memcmp(now.d, b->d, now.n); };
-      int probed = 0;
       for (int w = -1; w < 2; ++w) {   /* the editor, then each setup window */
          if (w >= 0) click(setupX(w), SETUP_Y);
          nn = 0;
          rectHash(NSMakeRect(0, 0, MT_GUI_W, MT_GUI_H));
          const int n = nn;
+         CHECK(n == (w < 0 ? 40 : 6), "%s: found %d distinct knob labels", w < 0 ? "editor" : w ? "KEY" : "VEL", n);
          NSRect seen[64];
          memcpy(seen, names, sizeof seen);
          for (int i = 0; i < n; ++i) {
@@ -7557,12 +7564,10 @@ int main(int argc, char **argv) {
                drag(cx, cy + (k ? 21.5 : -21.5), 30);
                CHECK(!same(&before) || !same(&up), "%s: the knob at (%.0f, %.0f) did not turn on its dial's %s row", w < 0 ? "editor" : w ? "KEY" : "VEL", cx, cy, k ? "bottom" : "top");
             }
-            ++probed;
          }
          if (w >= 0) click(setupX(w), SETUP_Y);
       }
       method_setImplementation(m, was);
-      CHECK(probed >= 50, "only %d knobs", probed);
       g->destroy(P);
       [W close];
       P->destroy(P);
