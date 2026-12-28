@@ -2293,11 +2293,6 @@ static BOOL rhythmValue(NSString *input, double *value) {
    const BOOL on = [self switchOn:c], inRow = ![self titled:c];
    const NSRect box = [self boxOf:c];
    if (!inRow) drawText(c->label, NSMakeRect(c->r.origin.x, c->r.origin.y, c->r.size.width, 14), 10, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentLeft);
-   if (c->kind == C_KEYS) {
-      const NSRect key = NSMakeRect(NSMaxX(c->r) - 16, NSMinY(c->r), 16, 13);
-      strokeRound(key, 3, 1, C(MUTED, 0.6));
-      drawText("/", key, 9.5, NSFontWeightSemibold, C([self focused] ? TEXT : MUTED, 1), NSTextAlignmentCenter);
-   }
    const BOOL lit = c->kind == C_KEYS ? [self keysReach] : on, waits = on && !lit;   /* KEYBOARD CAPTURE on while the keys go elsewhere: still plainly on */
    if (lit) fillRound(box, 5, C(VALUE, 1));
    else if (waits) { fillRound(box, 5, C(VALUE, 0.35)); strokeRound(box, 5, 1, C(VALUE, 0.7)); }
@@ -2308,7 +2303,15 @@ static BOOL rhythmValue(NSString *input, double *value) {
       snprintf(percent, sizeof percent, "%d%%", mt_ui_tracking(_p, c->id));
       t = percent;
    }
-   drawText(t, NSMakeRect(box.origin.x, box.origin.y + (box.size.height - 15) / 2, box.size.width, 15), 11, NSFontWeightSemibold,
+   NSRect title = NSMakeRect(NSMinX(box), NSMidY(box) - 7.5, box.size.width, 15);
+   if (c->kind == C_KEYS) {
+      const NSRect key = NSMakeRect(NSMaxX(box) - 22, NSMidY(box) - 7, 16, 14);
+      title.size.width = NSMinX(key) - NSMinX(box);
+      strokeRound(key, 3, 1, lit ? C(DARK, 0.45) : waits ? C(VALUE, 0.60) : C(MUTED, 0.87));
+      drawText("/", NSOffsetRect(key, 0, 0.5), 10, NSFontWeightSemibold,
+               lit ? C(DARK, 0.78) : waits ? C(VALUE, 0.85) : C(TEXT, 0.8), NSTextAlignmentCenter);
+   }
+   drawText(t, title, 11, NSFontWeightSemibold,
             lit ? C(DARK, 1) : waits ? C(VALUE, 1) : C(TEXT, 0.85), NSTextAlignmentCenter);
 }
 /* DEFAULT is lit while KEYBOARD CAPTURE is not as this instance's editor opens: a click makes it so, in the instance's state. */

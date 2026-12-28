@@ -361,9 +361,11 @@ page such as `VOL`. DEST also accepts a position from 1 to 8.
 
 #### Keyboard capture
 
-With Super’s window focused, press **`/`** to switch **KEYBOARD CAPTURE**
-off or on. This works like the ON/OFF button. **DEFAULT** still sets how
-capture starts. The shortcut leaves text fields and modified keys alone.
+Press **`/`** while Super’s window has focus, or click anywhere on the
+**KEYBOARD CAPTURE** button, including the outlined **`/`** keycap.
+A gray **ON** means capture is enabled but the keys are going elsewhere.
+**DEFAULT** sets how capture starts. The shortcut leaves text fields
+and modified keys alone.
 
 To enter C♯ with your DAW’s computer keyboard, press **`/`**, play and
 release C♯, then press **`/`** again and tap a trig key. Super remembers the
@@ -974,6 +976,8 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   CLAP notes and MIDI. Tests placed C♯ after capture was turned off and on,
   including a different input channel, ARP and transpose. They also checked
   key repeat, modifiers, text fields, hidden editors and other windows.
+  The keycap was checked with capture on, off and unfocused at six
+  zoom levels from 50% to 200%.
   These were plug-in tests outside Bitwig. Host focus and keyboard forwarding
   were not tested in a live Bitwig session.
 - **Compatibility.** At 44.1, 48 and 96 kHz, 68 projects exchanged between

@@ -15,6 +15,12 @@ static void testCapture(const clap_plugin_factory_t *f, const char *dir) {
    enum { OWN = 6 * 256, KEY_1 = 18, KEY_2 = 19, KEY_3 = 20 };
    CHECK(P->activate(P, 44100, 1, 256) && P->start_processing(P), "capture playback");
    CHECK(capturing() && W.firstResponder == V, "initial capture");
+   click(1344, 336);   /* the old shortcut beside the heading */
+   CHECK(capturing(), "clicking the heading toggled capture");
+   click(1280, 359);   /* the slash is part of the ON/OFF button */
+   CHECK(!capturing() && W.firstResponder != V, "the keycap did not turn capture off");
+   click(1280, 359);
+   CHECK(capturing() && W.firstResponder == V, "the keycap did not turn capture on");
    CHECK(editorKey(44, NSEventModifierFlagCommand) && editorKey(44, NSEventModifierFlagOption) &&
          editorKey(44, NSEventModifierFlagControl) && editorKey(44, NSEventModifierFlagShift), "modified slash was taken");
    NSWindow *other = [[NSWindow alloc] initWithContentRect:NSMakeRect(-6000,-5000,100,100)

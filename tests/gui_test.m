@@ -8691,7 +8691,7 @@ int main(int argc, char **argv) {
          [V cacheDisplayInRect:r toBitmapImageRep:rep];
          return rep.bitmapData[(rep.pixelsHigh / 2) * rep.bytesPerRow + (rep.pixelsWide / 2) * rep.bitsPerPixel / 8];
       };
-      const NSRect capture = NSMakeRect(1224, 12 + 53 * 6 + 17, 128, 24);
+      const NSRect capture = NSMakeRect(1224, 12 + 53 * 6 + 17, 70, 24);
       for (int k = 0; k < 8; ++k) {
          const BOOL key = k & 1, on = (k & 2) != 0, typing = (k & 4) != 0;
          if (typing && !key) continue;
@@ -8703,8 +8703,15 @@ int main(int argc, char **argv) {
             const int lit = edge(edges[e]);
             CHECK((lit > 80) == key, "key %d, capture %d: edge %d is %d", key, on, e, lit);
          }
-         pixel(NSMidX(capture) - 40, NSMidY(capture), c);
+         pixel(NSMinX(capture) + 6, NSMidY(capture), c);
          CHECK((c[0] > 150) == (key && on) && (on || c[0] < 40) && (!on || c[0] > 60), "key %d, capture %d: ON is %d", key, on, c[0]);   /* on, it is never as dark as off */
+         /* The keycap and its slash contrast with all three button fills. */
+         int rim[3], mark[3];
+         pixel(1272.5, 359, rim);
+         pixel(1280, 359, mark);
+         const int sign = key && on ? -1 : 1;
+         CHECK(sign * (rim[0] - c[0]) > 25 && sign * (mark[0] - c[0]) > 45,
+               "key %d, capture %d: button %d, keycap %d, slash %d", key, on, c[0], rim[0], mark[0]);
          const int letter = brightIn(NSMakeRect(padx(0) - 8, PADY - 8, 16, 16));
          CHECK((letter > 10) == (key && on), "key %d, capture %d: the trig's letter %d", key, on, letter);
          for (int b = 0; b < 2; ++b) {   /* A's and D's: no brighter than the buttons' names, but brighter than without */
@@ -8741,7 +8748,7 @@ int main(int argc, char **argv) {
       [W makeFirstResponder:nil];
       pump();
       CHECK(edge(edges[0]) > 80, "the frame: %d", edge(edges[0]));
-      pixel(NSMidX(capture) - 40, NSMidY(capture), c);
+      pixel(NSMinX(capture) + 6, NSMidY(capture), c);
       CHECK(c[0] > 60 && c[0] < 150, "ON with the keys elsewhere: %d", c[0]);
       keyed = NO;
       P->stop_processing(P);
