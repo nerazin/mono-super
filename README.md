@@ -33,7 +33,14 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
-**Upgrading to 0.34.0.** Open **KIT → Import SysEx…** to choose individual
+**Upgrading to 0.34.1.** Selecting a machine now loads only its SYN
+defaults. Choose **RESET TRACK** for the previous full reset. The display
+button with **⌥** to the left of the machine name opens the main menu.
+ON/OFF dials have two stops. Press `/` to toggle keyboard capture and
+[use your DAW keyboard to set the next trig’s pitch](#keyboard-capture).
+Projects, automation IDs and latency are unchanged.
+
+**Upgrading from before 0.34.0.** Open **KIT → Import SysEx…** to choose individual
 items and their destinations. In **PATTERN**, use the kit button below the
 grid to set or remove a link. File exports warn about changes to the sound
 or sequence before writing. The [file and kit guide](#the-kit-memory-patterns-and-sysex)
@@ -61,16 +68,28 @@ input effects and machine changes can sound different. The plug-in also reports 
 
 ## Controls
 
+- **Main menu.** Click the little display with **⌥** inside it, to the left of
+  the machine selector. It opens the size presets, default size, precise values,
+  Extended Ranges, file and kit commands. Hover over the display to see the
+  current zoom. The version above it is just a label.
+- **ON/OFF dials.** Drag up or scroll up for ON, down for OFF. Double-click
+  the dial to reset it, or double-click the value to type `ON` or `OFF`.
+  This applies to GND NOIS **STON**, SWAVE PULS and SID **PWRS**, VO-6
+  **V-SW** and DPRO WAVE **WPRS**. Edits and new locks use 0 or 127.
+  Existing locks, kit values and host automation keep their original numbers.
+  Values below 64 read OFF and values from 64 up read ON.
 - **Tracks 1-3 and 4-6 are two groups**, as the unit has two DSPs of three tracks.
 - **MACHINE** (per track): GND SIN, GND NOIS, SWAVE SAW, SWAVE PULS, SWAVE ENS, FM+ STAT, FM+ PAR, FM+ DYN, VO-6,
   SID 6581, DPRO WAVE, DPRO BBOX, DPRO DDRW, DPRO DENS, GND GND (since 0.15.0, below), and
   the FX machines THRU, REVERB, CHORUS, DYNAMIX, RINGMOD, PHASER and FLANGER. Click the machine name at the top
   left to open the list. Use Up and Down to highlight a machine. Esc or a click outside closes the list.
-  - **Click a name or press Enter** to reset SYN, AMP, FILT, EFX and all three LFOs. For an effect, AMP DEC
-    and REL both reset to 64.
-  - **Click RESET SYN or press Shift+Enter** to load the selected machine's eight SYN defaults, including
-    hidden knobs. AMP, FILT, EFX and all three LFOs keep their settings and sounding locks. Shift+Return
-    works too. You can also hold down the mouse on the machine name and release on a RESET SYN button.
+  - **Click a name or press Enter** to load the machine's eight SYN defaults,
+    including hidden knobs. AMP, FILT, EFX and all three LFOs keep their settings
+    and sounding locks.
+  - **Click RESET TRACK or press Shift+Enter** to load the machine and reset
+    SYN, AMP, FILT, EFX and all three LFOs. For an effect, AMP DEC and REL
+    both reset to 64. Return works like Enter. You can also press the selector
+    and drag to either the name or RESET TRACK before releasing.
   - Both actions work on the current machine too. They leave LEVEL, KIT ASSIGN and the patterns intact,
     including stored step locks. Only sounding locks on the reset pages are cleared. An effect with no
     input assigned starts on NEIBOR. Switching between effects keeps the input. Leaving FX clears it.
@@ -322,7 +341,7 @@ Windows open over the LFO page, as VEL's and KEY's do, and close by their cross,
 JOY and ARP stay open when you select another track and show its settings.
 Click a list to open it or a switch to toggle it. Drag a dial or a numeric box
 up and down, or scroll over it, to change the value. Hold **Shift** for fine
-adjustments. All dials take the same movement to cover their range. In particular,
+adjustments. All setup dials take the same movement to cover their range. In particular,
 PAGE, DEST and ADD respond the same way in JOY, VEL and KEY.
 
 **Type a setup value.** Double-click either line below a dial in JOY,
@@ -340,6 +359,20 @@ page such as `VOL`. DEST also accepts a position from 1 to 8.
 - Each change sends one gesture to the host for undo and automation in the active range.
   These setup controls take no step locks or host modulation.
 
+#### Keyboard capture
+
+With Super’s window focused, press **`/`** to switch **KEYBOARD CAPTURE**
+off or on. This works like the ON/OFF button. **DEFAULT** still sets how
+capture starts. The shortcut leaves text fields and modified keys alone.
+
+To enter C♯ with your DAW’s computer keyboard, press **`/`**, play and
+release C♯, then press **`/`** again and tap a trig key. Super remembers the
+last incoming note for the track on screen while capture is off, even if the
+DAW sends it on a different channel or an arpeggiator takes it. The original
+pitch is remembered before transpose. MIDI routing stays the same. Super
+must receive the note from the DAW, and its window needs focus for the
+shortcut. If your DAW took focus, click back in Super before pressing **`/`**.
+
 **Keep trigs selected with Space.** With KEYBOARD CAPTURE on, hold one or more trig keys (`1–8` or `Q W E R T Y U I`),
 tap **Space**, then release the keys. A dashed ring marks each selected pad. Use the arrows to transpose the
 group or turn a knob to set parameter locks. **Esc** clears the selection. Right-click a pad to add or remove it.
@@ -351,7 +384,10 @@ even with pads still selected. Modified Space shortcuts also pass through.
 **New trigs remember the pitch you set with the arrows.** Hold a trig and press Up or Down to move it a semitone,
 or Left or Right to move it an octave. Tap another pad to place a trig at that pitch. If you edit several trigs
 together, the last one in pattern order sets the pitch. Each track starts at C4 and remembers its own pitch until
-you use the arrows again or play a MIDI note on that track. This setting lasts for the life of the plug-in instance.
+you use the arrows again, play a MIDI note on that track or set a pitch with capture off.
+This setting lasts for the life of the plug-in instance.
+
+#### LFO displays
 
 **HALF on the LFO tabs.** With INTL off, the ramp keeps its full outline, including the
 drop to zero at the midpoint. In HALF the dot stops at the tip, at the top for RMP and
@@ -396,6 +432,8 @@ Holding or latching trigs shows the assignments being edited. Each field uses th
 lock for that field, or the kit value if none of those steps locks it. The live arc hides
 when the lock being edited differs from the one playing on that dial.
 
+#### Pattern length and navigation
+
 **Switching tracks keeps the current SCALE page.** If you're on page 2 of 4 on track 2, switching to track 1
 keeps steps 17–32 on the pads. In **PER TRACK**, a pattern too short for that page opens on page 1. Super
 remembers your place for the next track that has that page, unless you choose another page first.
@@ -415,7 +453,7 @@ and WAVE (whose list a double-click on the value opens: hold its second press) s
 longer dragged to change it; a scroll still turns it.
 
 **KIT** shows the number of the kit being played. Click it for kit memory, SysEx files and user waveforms.
-The size menu at the top left has the same commands.
+The main menu at the top left has the same commands.
 
 ### The kit memory, patterns and SysEx
 
@@ -440,7 +478,7 @@ across the six tracks. Save the project to keep edits beyond that limit.
 
 #### Import a selection
 
-Open **Import SysEx…** in **KIT** or the size menu. Super starts with all
+Open **Import SysEx…** in **KIT** or the main menu. Super starts with all
 valid dumps selected at their original numbers. The three tabs show how many
 kits, patterns and waves will be imported. A dot in a destination menu marks
 an occupied slot. **Result** shows what will be replaced.
@@ -501,7 +539,7 @@ to keep everything.
 | Missing or unlinked kits and unsaved sounds | A pattern carries a number. Unlinked patterns use the playing kit number. A requested missing kit is exported as a default kit. |
 | DigiPRO user waves | Kits and locks carry slot numbers. Use **Export User Waveforms as SysEx…** separately. The review lists known user slots and warns when modulation could select others. |
 
-**KIT** and the size menu offer the same file commands. For single and
+**KIT** and the main menu offer the same file commands. For single and
 bulk exports that include the playing kit, Super saves it to its slot in
 one undo step after a successful write. If the playing kit changes during
 review, the file still contains the reviewed sound and Super leaves the
@@ -566,8 +604,8 @@ kit memory alone.
 
 ### Extended Ranges (experimental)
 
-Click **DEFAULT SIZE** or **SIZE …%** at the top left, beside the version number.
-Choose **Extended Ranges (experimental)** in the menu with **Import SysEx…**.
+Click the display with **⌥** at the top left, then choose
+**Extended Ranges (experimental)**.
 It starts off and applies to all six tracks in this instance. Precise Values
 shows the new units. You can type a physical value such as `-50%` on DFB.
 
@@ -706,7 +744,7 @@ sound. The experimental mappings are original to Super.
 The knob keeps its original number. The second line shows what the setting
 does. For example, on SID 6581, PW at 32 reads **25.0%**, PWAD at 64 reads
 **1.35 Hz** and MFRQ at its centre reads **523 Hz**. The host shows the same
-detail in parentheses. **Hide Precise Values** in the size menu hides these
+detail in parentheses. **Hide Precise Values** in the main menu hides these
 readouts across instances. A host that supports text entry can still use
 units such as `25%`, `523 Hz`, `-12 st`, `4 hits` or `10 bits`.
 
@@ -756,7 +794,7 @@ name) read as those entries; typed, an entry's name sets it.
 
 ### DigiPRO Manager
 
-Open **KIT → DigiPRO Manager…** or use the size menu. All six tracks and
+Open **KIT → DigiPRO Manager…** or use the main menu. All six tracks and
 both ranges share these 64 slots. DDRW's WAV1 and WAV2 and DENS's WAVE
 play the user wave wherever you see an amber dot. The other slots play
 their factory waves. Select a slot to see one cycle at a larger scale.
@@ -855,7 +893,7 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   Super sends a trig at the next control update, with the same one-block offset
   for tracks 3 and 4 as for notes. An effect needs no note.
 - **An effect starts with an open envelope.** Super's host parameter defaults for FX are DEC and REL 127.
-  The editor's ordinary assignment uses the unit's 64 for both. RESET SYN leaves both values as they were.
+  **RESET TRACK** uses the unit's 64 for both. Selecting a machine by name keeps the existing values.
 - **A machine change can depend on what played earlier.** Since 0.31.0 Super carries the previous
   machine's working values and the right filter's history across a change. Some switches can still
   sound different from the unit. See [Accuracy](#accuracy).
@@ -924,6 +962,24 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 0.34.1
+
+- **Editor.** Offscreen AppKit tests covered all 128 raw positions of each of the
+  five ON/OFF dials in both ranges, modulation, typing, step locks and live
+  recording. Machine selection and RESET TRACK were checked by click, drag,
+  Return and keypad Enter, including undo and redo. The header was inspected
+  from 50% to 200% zoom.
+- **Keyboard.** The editor received slash key events and the plug-in received
+  CLAP notes and MIDI. Tests placed C♯ after capture was turned off and on,
+  including a different input channel, ARP and transpose. They also checked
+  key repeat, modifiers, text fields, hidden editors and other windows.
+  These were plug-in tests outside Bitwig. Host focus and keyboard forwarding
+  were not tested in a live Bitwig session.
+- **Compatibility.** At 44.1, 48 and 96 kHz, 68 projects exchanged between
+  0.34.0 and 0.34.1 matched byte for byte and all 8,996,400 audio samples
+  matched. The six-track host comparison with emulated OS 1.32B matched all
+  25,344,000 output words, including POLY. No physical unit was used.
 
 ### 0.34.0
 
@@ -1268,7 +1324,8 @@ In 0.17.2, arrow edits set the pitch for new trigs. Offscreen editor tests cover
 steps, switching tracks and playing a new MIDI note. This change has not been tested in Bitwig or compared
 with the hardware's editor.
 
-Versions 0.18.0 and 0.18.1 offered KEEP PARAMS in the machine list. In 0.18.2, RESET SYN replaces it.
+Versions 0.18.0 and 0.18.1 offered KEEP PARAMS in the machine list. From 0.18.2 through 0.34.0, RESET SYN took its place.
+In 0.34.1, the machine name takes that action and RESET TRACK resets all seven pages.
 
 In 0.18.1, extending a linked pattern fills new pages on all six tracks. Offscreen tests cover the page buttons,
 LEN drags, existing trigs and locks, swing, slide, undo grouping and PER TRACK. A separate comparison with
@@ -1369,6 +1426,10 @@ all 21 machines with SYN controls. GND GND has none. The audio comparison
 with emulated OS 1.32B matched all 25,344,000 output words in 264,000
 blocks. The displays were checked offscreen in AppKit. These units are
 calculated by the plug-in. They have not been measured on a physical unit.
+
+0.34.1 adds two-stop ON/OFF dials, a dedicated menu button and the
+[keyboard capture shortcut](#keyboard-capture). The machine name keeps
+the other pages. RESET TRACK resets them.
 
 0.34.0 adds [selective SysEx import](#import-a-selection), editable kit
 links in PATTERN and a [compatibility review](#export-and-compatibility)
@@ -1588,6 +1649,8 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
   the sound of slides between imported LFO list values.
 - The editor tests cover the separate MULTI ENV readout, changing one shared field and
   copying locks without losing their original list values.
+- The "capture" and "switches" parts in `tests/editor_gui.h` check keyboard
+  focus, MIDI pitch memory, two-position dials, automation and recorded locks.
 - The "kit" part of `tests/gui_test.m` clicks KIT and selects the menu commands. It fills in the kit number
   field for Save Kit As, Load Kit and Clear Kit, checks slots 1 and 128, and undoes a clear. It exercises
   SysEx import, single kit and pattern export, and user waveform export and erase. It checks cancellation,

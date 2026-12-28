@@ -1822,6 +1822,14 @@ static void su_note(Super *u, int channel, int key, int vel, int src) {
       su_deliver(u, m, m6_note(&u->cpu, channel, key, vel, src, m, 0));
       return;
    }
+   /* A DAW keyboard can play on a fixed channel, or feed an arpeggiator
+    * that takes the key before note_on. With capture off also remember the
+    * original key for the visible track. Never reroute or retrigger it. */
+   if (vel) {
+      MtUi *ui = &u->track[u->cpu.shown]->ui;
+      if (atomic_load_explicit(&ui->learn_input, memory_order_relaxed))
+         atomic_store_explicit(&ui->trig_pitch, (uint8_t)key, memory_order_relaxed);
+   }
    Plugin *s = u->track[u->poly_track];
    uint8_t *origin = &u->poly_channel[key];
    if (!u->poly && *origin == channel + 1) {
@@ -3384,15 +3392,15 @@ void mt_ui_show_track(const clap_plugin_t *p, int t) {
    const Plugin *s = p->plugin_data;
    if (s->super && t >= 0 && t < SU_TRACKS) su_set(s->super, SU_EDIT, t);
 }
-void mt_ui_set_machine(const clap_plugin_t *p, int m, bool syn_only) {
+void mt_ui_set_machine(const clap_plugin_t *p, int m, bool reset_track) {
    const Plugin *s = p->plugin_data;
    Super *u = s->super;
    if (!u || m < 0 || m >= MT_MACHINES) return;
    su_kit_enter(u);
    const int t = s->base / SU_STRIDE, input = SU_PER * t + SU_INPUT;
    const bool was_fx = MT_FX(s->machine);
-   bool edited = su_pick_machine(u, su_slot(u), t, m, syn_only ? MACHINE_SYN : MACHINE_ALL);
-   if (!syn_only) {
+   bool edited = su_pick_machine(u, su_slot(u), t, m, reset_track ? MACHINE_ALL : MACHINE_SYN);
+   if (reset_track) {
       /* Several raw kit bytes select the same LFO list entry. Restore the exact defaults too. */
       uint8_t *raw = u->kit_now + XK_PAGES + XK_PER * t + P_LFO;
       const uint8_t *defaults = (const uint8_t *)&su_kit_pages + P_LFO;
@@ -3417,7 +3425,7 @@ void mt_ui_set_machine(const clap_plugin_t *p, int m, bool syn_only) {
     * assignment as one state change. su_main rescans values and names without a second gesture. */
    if (edited) {
       su_refresh_editor(u);
-      su_state_changed(u, syn_only ? "Change Machine (SYN Only)" : "Change Machine");
+      su_state_changed(u, reset_track ? "Reset Track" : "Change Machine");
    }
 }
 /* SUPER's own parameters from a track's editor. A joystick row's DEST reads as the parameter it is, by its PAGE, as VEL's and KEY's do. */

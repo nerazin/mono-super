@@ -490,7 +490,7 @@ static void testCompatibility(const clap_plugin_factory_t *f, const char *home) 
    change = NO;
    send(kit);
    CHECK(undoSteps == 1 && !strcmp(undoName,"Save Kit"), "successful kit save");
-   click(200,7);
+   clickMenu();
    sxClickItem(shown, @"Extended Ranges (experimental)");
    sxRefresh();
    setp(2048 + OWN + SU_SWING, 0);   /* 20% in Extended, 50% in Normal */

@@ -36,12 +36,12 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_34_0
-#define MTBulkView MonoSuperBulkView_0_34_0
-#define MTWaveView MonoSuperWaveView_0_34_0
-#define MTImportView MonoSuperImportView_0_34_0
+#define MTEditorView MonoSuperEditorView_0_34_1
+#define MTBulkView MonoSuperBulkView_0_34_1
+#define MTWaveView MonoSuperWaveView_0_34_1
+#define MTImportView MonoSuperImportView_0_34_1
 
-enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_SIZE, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
+enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_MENU, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
        C_RHYTHM,   /* the arpeggiator's rhythm and offset track (0.17.0) */
        C_FADER,    /* the LEVEL slider on each track strip */
@@ -65,6 +65,8 @@ static NSTimeInterval keepAt;
 static const CGFloat kCellW = 28, kCellH = 22;   /* the grid's cells */
 static const CGFloat kPadY = 324, kLaneY = 281, kLaneH = 14;   /* the pads, and the AMP, FILT and LFO lanes over them */
 static const CGFloat kDial = 22;   /* a knob's dial, up and down from its centre: the ring of 17, a lock's ring 4 out, 2 wide */
+static const NSRect kVersion = {{16, 1}, {228, 12}}, kMenuBox = {{16, 17}, {32, 24}};
+static const NSRect kMachineBox = {{54, 17}, {170, 24}};   /* room at right for the SYN lock count */
 static const struct { const char *text; CGFloat x, y; } kNames[5] = {{"MIDI TRIGS", 936, 278}, {"LOCKS", 1136, 278}, {"SCALE", 936, 330}, {"LANES", 936, 382}, {"SWING", 1136, 382}};
 static void patternName(int k, char t[4]) { snprintf(t, 4, "%c%02d", 'A' + k / 16, k % 16 + 1); }
 static NSString *patternTitle(int k) { char t[4]; patternName(k, t); return @(t); }
@@ -76,7 +78,7 @@ static const char *const kPadKey[16] = {"1", "2", "3", "4", "5", "6", "7", "8", 
 /* Physical keys, so Shift and non-Latin layouts do not change them. */
 enum { K_REC = 16, K_ERASE, K_CLEAR, K_COUNT };   /* after the trigs: A, S and D, the row under them */
 static const unsigned short kKeyCode[K_COUNT] = {18, 19, 20, 21, 23, 22, 26, 28, 12, 13, 14, 15, 17, 16, 32, 34, 0, 1, 2};
-static const unsigned short kSpace = 49;
+static const unsigned short kSpace = 49, kSlash = 44;
 static const double kTapSeconds = 0.25;   /* shorter is a tap (toggles the trig), longer only shows the step */
 static const double kNoteFade = 0.7;      /* seconds a MIDI note's line takes to fade */
 static const double kScrollPause = 0.25;  /* a wheel idle this long has finished its scroll */
@@ -417,19 +419,19 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    int _grid, _cursor, _gridHover;   /* the grid: its control, the pattern CPY and PST act on, the one under the pointer or -1 */
    uint64_t _has[2];    /* the patterns with something, as last looked at, */
    NSTimeInterval _hasAt;   /* and when to look again */
-   int _hover;          /* the control whose value (or the size sign) is under the mouse, or -1 */
+   int _hover;          /* the control whose value (or the menu button) is under the mouse, or -1 */
    MtLfoRoute _routes[3];
    MtLfoSpan _motion[UI_LOCKS];
    NSPoint _routePoint;
    unsigned _routeHot;
-   NSMenu *_menu;       /* the size sign's, while it is open */
+   NSMenu *_menu;       /* the pop-up menu while it is open */
    MTWaveView *_manager;
    unsigned _recall;    /* ignore an open file or link panel after a state restore */
    int _list, _listId, _listNow, _listRow;   /* a list open on control _list, for parameter _listId: the value shown, the line under the pointer, */
    uint64_t _listSteps; /* or the locks of these steps, held when it opened, */
    NSRect _listBox;     /* where it is */
    NSTextField *_field; /* a value being typed: for control _fieldCtl, parameter _fieldId, */
-   NSString *_setupInitial;   /* unchanged setup fields leave automation and rhythm steps alone */
+   NSString *_fieldInitial;   /* unchanged setup or ON/OFF fields leave the original values alone */
    int _fieldCtl, _fieldId;
    uint64_t _fieldSteps;   /* or the locks of these steps, held when it opened */
    double _lenValue;    /* LEN's drag or scroll, between whole steps */
@@ -450,7 +452,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    int _lfoMode[3];
    int32_t _seenPos[3];
    NSTimeInterval _movedAt[3], _lfoTick;
-   double _scrollValue;
+   double _scrollValue, _switchTravel;   /* finger motion since the last ON/OFF stop */
    NSTimeInterval _scrollUntil;
    NSRect _liveFrame, _liveLast;   /* the window's frame when its live resize began or Option changed, and after its last step */
    int _liveSides, _liveEdges;   /* what the drag moves: 1 the width, 2 the height; 1 the left edge, 2 the top */
@@ -473,7 +475,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    uint64_t _envSeen;   /* the two envelopes in MULTI TRIG */
    int _winSeen;        /* what an open window's headings were drawn by (JOY: its two MIRR) */
    BOOL _listPress;     /* the press that opened the list is still down: let go on a line, it picks it, as a menu */
-   BOOL _listSynOnly;   /* pointer over a machine's RESET SYN button */
+   BOOL _listResetTrack;   /* pointer over a machine's RESET TRACK button */
    NSRect _listFrom;    /* what was pressed to open it: let go there, the list stays open, for a click on a line */
    NSPoint _listAt;     /* and where: let go without a move, it stays open too, though a line may lie under the pointer (an LFO's list opens over its value) */
    int _arpPage, _arpAt, _arpHover;   /* page being edited, step playing, step under the pointer */
@@ -541,7 +543,8 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    static const char *const tabs[3] = {"LFO1", "LFO2", "LFO3"};
    for (int l = 0; l < 3; ++l) [self add:C_TAB id:l section:4 rect:NSMakeRect(976 + 76 * l, 16, 76, 28) label:tabs[l]];
 
-   [self add:C_SIZE id:0 section:0 rect:NSMakeRect(176, 0, 72, 14) label:NULL];   /* beside the version */
+   [self add:C_MENU id:0 section:0 rect:kMenuBox label:NULL];
+   [self addToolTipRect:kMenuBox owner:self userData:NULL];
 
    const CGFloat rx = 1224, rw = 128;
    CGFloat ry = 12;
@@ -772,6 +775,8 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
 }
 - (double)fraction:(int)ident value:(double)v {
    const clap_param_info_t *i = &_info[ident];
+   /* Snap after applying modulation, including a raw base from a kit or lock. */
+   v = mt_ui_snap(_p, ident, v);
    return i->max_value > i->min_value ? (v - i->min_value) / (i->max_value - i->min_value) : 0;
 }
 /* A step's trig byte, as the unit's: AMP 1, FILT 2, LFO 4, NOTE OFF 8, trigless 0x40. */
@@ -820,9 +825,9 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    }
    for (int k = 0; k < (_track >= 0 ? 5 : 3); ++k)   /* the names over groups of buttons; LANES and SWING are Mono Super's */
       drawText(kNames[k].text, NSMakeRect(kNames[k].x, kNames[k].y, 188, 14), 10, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentLeft);
-   char about[64];   /* barely there: the version and the commit it was built from */
+   char about[64];
    snprintf(about, sizeof about, "Mono Super %s (%s)", _p->desc->version, MT_COMMIT);
-   drawText(about, NSMakeRect(16, 2, 300, 12), 9, NSFontWeightRegular, C(MUTED, 0.3), NSTextAlignmentLeft);   /* above SYN, clear of the pads' CPY/PST */
+   drawText(about, kVersion, 9, NSFontWeightRegular, C(MUTED, 0.55), NSTextAlignmentLeft);
    if (_track >= 0) [self drawBand];
    for (int i = 0; i < _n; ++i)
       if (_c[i].section < S_VEL && [self visible:&_c[i]]) [self drawCtl:i context:g];
@@ -837,16 +842,17 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
 - (int)overlaps {
    int n = 0;
    for (int layer = -1; layer < W_COUNT; ++layer) {
-      NSRect r[C_MAX + 9];
+      NSRect r[C_MAX + 10];
       int m = 0;
       if (layer < 0) {
+         r[m++] = kVersion;
          r[m++] = routeDetail;
          for (int l = 0; l < 3; ++l) r[m++] = routeRect(l);
       }
       for (int i = 0; i < _n; ++i) {
          const Ctl *c = &_c[i];
          if (c->section < S_VEL ? layer >= 0 || ![self visible:c] : c->section - S_VEL != layer) continue;
-         if (c->kind == C_TITLE || c->kind == C_LANE || c->kind == C_COPY || c->kind == C_PASTE || c->kind == C_KEEP || c->kind == C_SIZE) continue;   /* a pad's lanes and its CPY and PST are parts of it; DEFAULT stands in KEYBOARD CAPTURE's row */
+         if (c->kind == C_TITLE || c->kind == C_LANE || c->kind == C_COPY || c->kind == C_PASTE || c->kind == C_KEEP) continue;   /* a pad's lanes and its CPY and PST are parts of it; DEFAULT stands in KEYBOARD CAPTURE's row */
          if (c->kind == C_KNOB || c->kind == C_OKNOB) r[m++] = NSMakeRect(c->r.origin.x, c->r.origin.y + 4, c->r.size.width, c->kind == C_KNOB ? 100 : 90);
          else if (c->kind == C_OBOX && c->label) r[m++] = NSMakeRect(c->r.origin.x, c->r.origin.y - 15, c->r.size.width, c->r.size.height + 15);
          else r[m++] = [self titled:c] ? c->r : [self boxOf:c];
@@ -1058,7 +1064,7 @@ static int polyPitch(uint64_t notes, int t) { return (int)((notes >> (8 * t)) & 
       case C_METER: [self drawMeter:c]; break;
       case C_RHYTHM: [self drawRhythm:c]; break;
       case C_SETUP: [self drawSetupButton:c]; break;
-      case C_SIZE: [self drawSize:c]; break;
+      case C_MENU: [self drawMenuButton:c]; break;
       case C_CLOSE:
          drawText("\u00d7", NSMakeRect(c->r.origin.x, c->r.origin.y + 1, c->r.size.width, 18), 15, NSFontWeightRegular, C(MUTED, 1), NSTextAlignmentCenter);
          break;
@@ -1673,20 +1679,19 @@ static NSRect faderRail(const Ctl *c) {
    NSColor *color = n ? C(LOCK, 1) : C(TEXT, 1);
    NSRect text = NSMakeRect(c->r.origin.x, c->r.origin.y + 5, c->r.size.width, 22);
    CGFloat chip = NSMidX(c->r) + 34;
-   if (c->section == 0) {   /* the machine: its icon and name, centred together */
-      const CGFloat w = 9.3 * strlen(c->label), x = NSMidX(c->r) - (26 + 9 + w) / 2;   /* 9.3: the font's advance at 15 points */
-      drawIcon(mt_ui_machine(_p), NSMakePoint(x, c->r.origin.y + 6), color);
-      text = NSMakeRect(x + 35, text.origin.y, w + 8, 22);
-      chip = x + 35 + w + 9;
+   if (c->section == 0) {   /* centre the icon and name in the space before the chevron */
+      const CGFloat w = 9.3 * strlen(c->label), x = round(NSMidX(kMachineBox) - 10 - (35 + w) / 2);
+      drawIcon(mt_ui_machine(_p), NSMakePoint(x, NSMidY(kMachineBox) - 8), color);
+      text = NSMakeRect(x + 35, NSMidY(kMachineBox) - 10, w + 8, 22);
+      chip = NSMaxX(kMachineBox) + 4;
    }
    drawText(c->label, text, 15, NSFontWeightSemibold, color, c->section ? NSTextAlignmentCenter : NSTextAlignmentLeft);
    if (c->kind == C_MACHINE) {   /* a button: outlined, with the mark of a list */
       const NSRect box = [self boxOf:c];
       strokeRound(box, 5, 1, C(MUTED, _list >= 0 && _c[_list].kind == C_MACHINE ? 1 : 0.8));
-      drawText("\u25be", NSMakeRect(NSMaxX(box) - 18, c->r.origin.y + 6, 14, 18), 12, NSFontWeightRegular, C(MUTED, 1), NSTextAlignmentCenter);
-      chip += 24;
+      drawText("\u25be", NSMakeRect(NSMaxX(box) - 20, NSMidY(box) - 9, 14, 18), 12, NSFontWeightRegular, C(MUTED, 1), NSTextAlignmentCenter);
    }
-   if (n) [self drawChip:n at:NSMakePoint(chip, c->r.origin.y + 7)];
+   if (n) [self drawChip:n at:NSMakePoint(chip, c->section ? c->r.origin.y + 7 : NSMidY(kMachineBox) - 7)];
 }
 - (void)drawChip:(int)n at:(NSPoint)o {
    char t[4];
@@ -2015,7 +2020,7 @@ static NSRect faderRail(const Ctl *c) {
    _routePoint = pt;
    const int i = [self hit:pt];
    _arpHover = i >= 0 && _c[i].kind == C_RHYTHM && !_field ? [self rhythmHit:pt in:&_c[i]] : -1;
-   [self setHover:i >= 0 && _c[i].kind == C_SIZE ? i : [self valueHit:pt]];
+   [self setHover:i >= 0 && _c[i].kind == C_MENU ? i : [self valueHit:pt]];
 }
 - (void)mouseMoved:(NSEvent *)e {
    if (_manager) return;
@@ -2068,7 +2073,7 @@ static NSRect faderRail(const Ctl *c) {
    const BOOL center = setup || c->kind == C_KNOB;
    const CGFloat w = rhythm ? 46 : own ? fmax(c->r.size.width, 60) : fmax(box.size.width + 8, center ? c->r.size.width : 64);
    NSTextField *f = [NSTextField textFieldWithString:[NSString stringWithUTF8String:t]];
-   _setupInitial = setup ? f.stringValue : nil;
+   _fieldInitial = setup || (mt_ui_onoff(_p, ident) && !_fieldSteps && ![self turns:ident]) ? f.stringValue : nil;
    f.frame = NSMakeRect(center ? NSMidX(box) - w / 2 : NSMaxX(box) - w, setup ? floor(NSMidY(box) - 8) : box.origin.y, w, 17);
    f.font = mono(rhythm ? 9 : 10, NSFontWeightRegular);
    f.alignment = center ? NSTextAlignmentCenter : NSTextAlignmentRight;
@@ -2097,7 +2102,7 @@ static NSRect faderRail(const Ctl *c) {
 
 /* The LFOs' TRIG and WAVE: a double-click on the value lists every one, the one shown ticked and where the value was. Drawn here,
  * not a menu: a menu jumps to the line a key starts, and the trigs' keys are letters. */
-static const CGFloat kListRow = 18, kSynOnlyWidth = 94;
+static const CGFloat kListRow = 18, kResetTrackWidth = 94;
 - (BOOL)listed:(int)ident { return ident >= P_LFO && ident < P_LEVEL && ((ident - P_LFO) % 8 == 2 || (ident - P_LFO) % 8 == 3); }
 - (void)openList:(int)i {
    const Ctl *c = &_c[i];
@@ -2136,33 +2141,33 @@ static const CGFloat kListRow = 18, kSynOnlyWidth = 94;
    if (_list < 0) return;
    [self setNeedsDisplayInRect:NSInsetRect(_c[_list].r, -3, -3)];
    _list = -1;
-   _listSynOnly = NO;
+   _listResetTrack = NO;
    [self setNeedsDisplayInRect:NSInsetRect(_listBox, -6, -6)];
 }
 /* The lit line one up or down, from the value shown when none is; it stops at the ends. */
 - (void)listBy:(int)by {
    const int last = (int)(_listBox.size.height / kListRow) - 1;
-   _listSynOnly = NO;
+   _listResetTrack = NO;
    _listRow = _listRow < 0 ? _listNow : _listRow + by < 0 ? 0 : _listRow + by > last ? last : _listRow + by;
    [self setNeedsDisplayInRect:NSInsetRect(_listBox, -6, -6)];
 }
 - (int)listRowAt:(NSPoint)pt { return NSPointInRect(pt, _listBox) ? (int)((pt.y - _listBox.origin.y) / kListRow) : -1; }
-- (BOOL)synOnlyAt:(NSPoint)pt row:(int)k {
-   return _listId == -1 && k >= 0 && pt.x >= NSMaxX(_listBox) - kSynOnlyWidth;
+- (BOOL)resetTrackAt:(NSPoint)pt row:(int)k {
+   return _listId == -1 && k >= 0 && pt.x >= NSMaxX(_listBox) - kResetTrackWidth;
 }
 - (void)hoverList:(NSPoint)pt {
    const int k = [self listRowAt:pt];
-   const BOOL synOnly = [self synOnlyAt:pt row:k];
-   if (k == _listRow && synOnly == _listSynOnly) return;
+   const BOOL resetTrack = [self resetTrackAt:pt row:k];
+   if (k == _listRow && resetTrack == _listResetTrack) return;
    _listRow = k;
-   _listSynOnly = synOnly;
+   _listResetTrack = resetTrack;
    [self setNeedsDisplayInRect:NSInsetRect(_listBox, -6, -6)];
 }
-/* Only a machine offers RESET SYN. Other lists edit a parameter or its locks as before. */
-- (void)pick:(int)k synOnly:(BOOL)synOnly {
+/* Only a machine offers RESET TRACK. Other lists edit a parameter or its locks as before. */
+- (void)pick:(int)k resetTrack:(BOOL)resetTrack {
    [self closeList];
    if (_listId <= -2) { mt_ui_own_set(_p, -2 - _listId, k); return; }   /* SUPER's own parameter */
-   if (_listId < 0) { mt_ui_set_machine(_p, k, synOnly); return; }   /* the host brings the editor of the new machine */
+   if (_listId < 0) { mt_ui_set_machine(_p, k, resetTrack); return; }   /* the host brings the editor of the new machine */
    if (_listSteps) [self lock:_listId steps:_listSteps value:k];
    else if ([self turns:_listId]) mt_ui_rec_turn(_p, _listId, k);
    else mt_ui_set(_p, _listId, k);
@@ -2178,13 +2183,13 @@ static const CGFloat kListRow = 18, kSynOnlyWidth = 94;
       const BOOL machine = _listId == -1, hot = k == _listRow;
       if (machine) {
          NSRect button;
-         NSDivideRect(row, &button, &row, kSynOnlyWidth, NSMaxXEdge);
-         const BOOL synOnly = hot && _listSynOnly;
-         fillRound(NSInsetRect(button, 1, 1), 4, synOnly ? C(VALUE, 1) : C(LINE, 0.75));
-         drawText(hot ? "RESET SYN \u21e7 \u21a9" : "RESET SYN", NSInsetRect(button, 1, 3), 9, NSFontWeightSemibold,
-                  synOnly ? C(DARK, 1) : C(TEXT, hot ? 1 : 0.7), NSTextAlignmentCenter);
+         NSDivideRect(row, &button, &row, kResetTrackWidth, NSMaxXEdge);
+         const BOOL resetTrack = hot && _listResetTrack;
+         fillRound(NSInsetRect(button, 1, 1), 4, resetTrack ? C(VALUE, 1) : C(LINE, 0.75));
+         drawText(hot ? "RESET TRACK \u21e7 \u21a9" : "RESET TRACK", NSInsetRect(button, 1, 3), 9, NSFontWeightSemibold,
+                  resetTrack ? C(DARK, 1) : C(TEXT, hot ? 1 : 0.7), NSTextAlignmentCenter);
       }
-      const BOOL lit = hot && !_listSynOnly;
+      const BOOL lit = hot && !_listResetTrack;
       if (lit) fillRound(NSInsetRect(row, 1, 1), 4, C(VALUE, 1));
       NSColor *color = lit ? C(DARK, 1) : C(TEXT, hot || k == _listNow ? 1 : machine ? 0.85 : 0.7);
       char t[CLAP_NAME_SIZE];
@@ -2215,11 +2220,12 @@ static BOOL rhythmValue(NSString *input, double *value) {
 - (void)closeField:(int)how {
    NSTextField *f = _field;
    if (!f) return;
-   const BOOL rhythm = _c[_fieldCtl].kind == C_RHYTHM, setup = _setupInitial != nil;
+   const BOOL rhythm = _c[_fieldCtl].kind == C_RHYTHM, setup = rhythm || ownField(&_c[_fieldCtl]);
    NSString *input = f.stringValue;
-   if (setup) {
+   if (_fieldInitial) {
       input = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-      if ([input isEqualToString:_setupInitial] || (rhythm ? _rhythmPattern != mt_ui_arp_pattern(_p) : [self ownOff:_fieldId])) how = 0;
+      if ([input isEqualToString:_fieldInitial]) how = 0;
+      if (setup && (rhythm ? _rhythmPattern != mt_ui_arp_pattern(_p) : [self ownOff:_fieldId])) how = 0;
    }
    double v = 0;
    int spd = 0, mult = 0;
@@ -2232,7 +2238,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
                                                : mt_ui_value(_p, _fieldId, typed, [self beside:_fieldId step:step], &v)));
    if (how == 1 && !ok) { NSBeep(); [f.currentEditor selectAll:nil]; return; }   /* selectText: would end the editing */
    _field = nil;   /* first: giving up the focus below ends the editing, which calls back here */
-   _setupInitial = nil;
+   _fieldInitial = nil;
    if (ok && rhythm) {
       mt_ui_arp_step_set(_p, _rhythmPattern, _fieldId, (int)v);
    } else if (ok && setup) {
@@ -2278,10 +2284,7 @@ static BOOL rhythmValue(NSString *input, double *value) {
  * the ring a lock adds included: its name and its value line never turn it (the user, 2026-12-04, for every knob to come too). */
 - (BOOL)titled:(const Ctl *)c { return c->kind == C_SETUP || c->kind == C_PATTERN || c->kind == C_KEYS || c->kind == C_TRACK || c->kind == C_KIT || (c->kind == C_SWITCH && c->section != 1); }
 - (NSRect)boxOf:(const Ctl *)c {
-   if (c->kind == C_MACHINE) {   /* around the icon and the name, as drawTitle centres them, and the list's mark */
-      const CGFloat w = 9.3 * strlen(c->label), x = NSMidX(c->r) - (26 + 9 + w) / 2;
-      return NSMakeRect(x - 8, c->r.origin.y + 2, 35 + w + 8 + 30, 26);
-   }
+   if (c->kind == C_MACHINE) return kMachineBox;
    if (c->kind == C_KNOB || c->kind == C_OKNOB) return NSMakeRect(c->r.origin.x, c->r.origin.y + 50 - kDial, c->r.size.width, 2 * kDial);
    if (![self titled:c]) return c->r;
    return NSMakeRect(c->r.origin.x, c->r.origin.y + 17, c->r.size.width - (c->kind == C_KEYS ? 58 : 0), 24);   /* DEFAULT beside KEYBOARD CAPTURE's */
@@ -2290,6 +2293,11 @@ static BOOL rhythmValue(NSString *input, double *value) {
    const BOOL on = [self switchOn:c], inRow = ![self titled:c];
    const NSRect box = [self boxOf:c];
    if (!inRow) drawText(c->label, NSMakeRect(c->r.origin.x, c->r.origin.y, c->r.size.width, 14), 10, NSFontWeightMedium, C(MUTED, 1), NSTextAlignmentLeft);
+   if (c->kind == C_KEYS) {
+      const NSRect key = NSMakeRect(NSMaxX(c->r) - 16, NSMinY(c->r), 16, 13);
+      strokeRound(key, 3, 1, C(MUTED, 0.6));
+      drawText("/", key, 9.5, NSFontWeightSemibold, C([self focused] ? TEXT : MUTED, 1), NSTextAlignmentCenter);
+   }
    const BOOL lit = c->kind == C_KEYS ? [self keysReach] : on, waits = on && !lit;   /* KEYBOARD CAPTURE on while the keys go elsewhere: still plainly on */
    if (lit) fillRound(box, 5, C(VALUE, 1));
    else if (waits) { fillRound(box, 5, C(VALUE, 0.35)); strokeRound(box, 5, 1, C(VALUE, 0.7)); }
@@ -2463,17 +2471,36 @@ static BOOL rhythmValue(NSString *input, double *value) {
    strokeRound(c->r, 5, 1, C(MUTED, 0.8));
    drawText(t, NSMakeRect(c->r.origin.x, c->r.origin.y + 5, c->r.size.width, 15), 11, NSFontWeightSemibold, C(TEXT, 0.85), NSTextAlignmentCenter);
 }
-/* Barely there, until the pointer is on it. A press opens a menu of sizes. */
 static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
 - (BOOL)sizeIsDefault { return percent(self.frame.size.width) == percent(defaultWidth); }   /* to the percent: a host may round the size */
-- (void)drawSize:(const Ctl *)c {
-   char t[32] = "DEFAULT SIZE";
-   const BOOL hot = c - _c == _hover;
-   if (![self sizeIsDefault]) snprintf(t, sizeof t, "SIZE %d%%", percent(self.frame.size.width));
-   drawText(t, NSOffsetRect(c->r, 0, 2), 9, NSFontWeightRegular, C(hot ? TEXT : MUTED, hot ? 0.85 : 0.3), NSTextAlignmentLeft);
+- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data {
+   (void)view; (void)tag; (void)point; (void)data;
+   return [NSString stringWithFormat:@"Menu  ·  %d%%%@", percent(self.frame.size.width), [self sizeIsDefault] ? @" (default)" : @""];
 }
-/* The size's menu. A size resizes this window; the last line makes the present one the default. */
-- (void)openSizes:(const Ctl *)c {
+- (void)drawMenuButton:(const Ctl *)c {
+   const BOOL hot = c - _c == _hover;
+   const CGFloat x = NSMidX(c->r), y = NSMidY(c->r) - 2;
+   NSColor *ink = hot ? C(VALUE, 1) : C(MUTED, 1);
+   if (hot) fillRound(c->r, 5, C(VALUE, 0.13));
+   strokeRound(NSMakeRect(x - 12, y - 8, 24, 16), 3, 1.5, ink);
+   fillRound(NSMakeRect(x - 1, y + 7, 2, 4), 0.5, ink);
+   fillRound(NSMakeRect(x - 6, y + 10, 12, 1.5), 0.75, ink);
+   /* Option key, drawn as two strokes so its weight scales with the screen. */
+   NSBezierPath *key = [NSBezierPath bezierPath];
+   [key moveToPoint:NSMakePoint(x - 6, y - 3.5)];
+   [key lineToPoint:NSMakePoint(x - 2.5, y - 3.5)];
+   [key lineToPoint:NSMakePoint(x + 2, y + 3.5)];
+   [key lineToPoint:NSMakePoint(x + 6, y + 3.5)];
+   [key moveToPoint:NSMakePoint(x + 1.5, y - 3.5)];
+   [key lineToPoint:NSMakePoint(x + 6, y - 3.5)];
+   key.lineWidth = 1.65;
+   key.lineJoinStyle = NSLineJoinStyleRound;
+   key.lineCapStyle = NSLineCapStyleRound;
+   [(hot ? ink : C(TEXT, 1)) setStroke];
+   [key stroke];
+}
+/* The main menu opens under the display button. The first group controls the editor size. */
+- (void)openMenu:(const Ctl *)c {
    static const int sizes[5] = {50, 75, 100, 125, 150};
    MTEditorView *me = self;   /* the host may destroy the editor while the menu is open */
    [self closeField:2];
@@ -2570,7 +2597,7 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
       [failed runModal];
    }
 }
-/* KIT and the size sign share these commands. The manager also opens
+/* KIT and the menu button share these commands. The manager also opens
  * on a factory-only bank, to preview waves and load the first one. */
 - (void)addSysex:(NSMenu *)menu {
    [menu addItemWithTitle:@"Import SysEx…" action:@selector(importSysex:) keyEquivalent:@""].target = self;
@@ -3032,7 +3059,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    }
    case C_REC: return mix(mix(mix(h, [self armed]), [self recLit]), [self keysReach]);
    case C_ERASE: return mix(mix(mix(h, [self armed]), atomic_load_explicit(&_ui->erase, memory_order_relaxed)), [self keysReach]);
-   case C_SIZE: return mix(mix(h, [self sizeIsDefault]), percent(self.frame.size.width));
+   case C_MENU: return h;   /* hover invalidates the button directly */
    case C_LEN: return mix(h, [self length]);
    case C_SPEED: return mix(h, atomic_load_explicit(&[self pat]->speed, memory_order_relaxed));
    case C_PAGE: {
@@ -3109,6 +3136,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 - (void)startRefresh {
    if (_refresh || !self.window) return;
+   atomic_store_explicit(&_ui->learn_input, !_keys, memory_order_relaxed);
    for (int t = 0; t < UI_STEPS; ++t) _noteSeen[t] = atomic_load_explicit(&_ui->notes[t], memory_order_relaxed);   /* notes played while closed are old news */
    __weak MTEditorView *weak = self;
    _escape = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
@@ -3127,24 +3155,31 @@ static uint64_t mixText(uint64_t h, const char *t) {
    }
 }
 - (void)stopRefresh {
+   atomic_store_explicit(&_ui->learn_input, false, memory_order_relaxed);
    [_refresh invalidate];   /* both retain their target and would keep ticking */
    _refresh = nil;
    if (_escape) [NSEvent removeMonitor:_escape];
    _escape = nil;
 }
 /* Up, Down and Return move in a list and pick from it. Esc closes a list, else puts back a pin being dragged, else closes a setup window, else lets go of latched trigs, else of a selected page, else closes the editor. A monitor sees it whatever has the window's keys,
- * so it works with KEYBOARD CAPTURE off; every other key, and Esc in a text field, passes by. */
+ * so Esc and the capture shortcut work with KEYBOARD CAPTURE off too. Leave text entry to the field. */
 - (NSEvent *)escape:(NSEvent *)e {
    if (_manager) return self.window && e.window == self.window && [_manager handleKey:e] ? nil : e;
    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+   if (!(e.modifierFlags & mods) && self.window && e.window == self.window && !_menu && !_field &&
+       (e.keyCode == kSlash || [e.charactersIgnoringModifiers isEqualToString:@"/"]) &&
+       ![self.window.firstResponder isKindOfClass:NSText.class]) {
+      if (!e.isARepeat) { [self setKeys:!_keys]; [self tick:nil]; }
+      return nil;
+   }
    const BOOL enter = e.keyCode == 36 || e.keyCode == 76;
-   const BOOL synOnly = _listId == -1 && enter && (e.modifierFlags & mods) == NSEventModifierFlagShift;
-   if (_list >= 0 && (!(e.modifierFlags & mods) || synOnly) && self.window && e.window == self.window) {
+   const BOOL resetTrack = _listId == -1 && enter && (e.modifierFlags & mods) == NSEventModifierFlagShift;
+   if (_list >= 0 && (!(e.modifierFlags & mods) || resetTrack) && self.window && e.window == self.window) {
       const int by = e.keyCode == 126 ? -1 : e.keyCode == 125 ? 1 : 0;
       if (by) { [self listBy:by]; return nil; }
       if (enter) {
          if (e.isARepeat) return nil;
-         if (_listRow >= 0) [self pick:_listRow synOnly:synOnly]; else [self closeList];
+         if (_listRow >= 0) [self pick:_listRow resetTrack:resetTrack]; else [self closeList];
          return nil;
       }
    }
@@ -3412,7 +3447,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    _rhythmChanged = _rhythmDrag = NO;
    _rhythmScroll = _arpHover = -1;
    if (!mt_ui_expanded(_p)) _arpPage = 0;
-   if (_setupInitial || (_field && _c[_fieldCtl].kind == C_FADER)) [self closeField:0];
+   if (_fieldInitial || (_field && _c[_fieldCtl].kind == C_FADER)) [self closeField:0];
    if (_pin >= 0) [self letGoPin];
 }
 /* A right-click on a pin takes it without a button held. The next one puts it back, anywhere, or takes another pin instead. */
@@ -3509,7 +3544,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 - (BOOL)turns:(int)ident { return ident < UI_LOCKS && ![self held] && [self recording]; }
 /* Taken by a press or a scroll, it locks the steps to come, turned or not, until let go. */
 - (double)take:(int)ident {
-   const double v = [self sounding:ident];
+   const double v = mt_ui_snap(_p, ident, [self sounding:ident]);
    _recValue = (int)lrint(v);
    mt_ui_rec_hold(_p, ident, v);
    return v;
@@ -3620,6 +3655,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 - (void)setKeys:(BOOL)on {
    _keys = on;
+   atomic_store_explicit(&_ui->learn_input, !on && _refresh != nil, memory_order_relaxed);
    if (on) { [self.window makeKeyWindow]; [self.window makeFirstResponder:self]; }
    else {
       [self letKeysGo];
@@ -3647,7 +3683,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    else if (i >= 0 && _c[i].kind == C_PAGE && _dragCtl < 0) [self selectPage:_c[i].id];
    else if (i >= 0 && _c[i].kind == C_GRID) [self moveCursor:[self cellAt:pt]];
    else if (i >= 0 && _c[i].kind == C_LANE && _dragCtl < 0) { [self pressLane:&_c[i] at:pt right:YES]; [self tick:nil]; }
-   else if (i >= 0 && _c[i].kind == C_SIZE && _dragCtl < 0) [self openSizes:&_c[i]];
+   else if (i >= 0 && _c[i].kind == C_MENU && _dragCtl < 0) [self openMenu:&_c[i]];
    else if (i >= 0 && _c[i].kind == C_STRIP && _dragCtl < 0) [self openTrackMenu:&_c[i] at:pt];
 }
 - (void)rightMouseDragged:(NSEvent *)e {   /* not a mouseMoved: the button may still be down */
@@ -3660,7 +3696,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    if (_rhythmScroll >= 0) [self endScroll];
    if (_list >= 0) {   /* a click on a line picks it, anywhere else closes the list */
       const int k = [self listRowAt:pt];
-      if (k >= 0) [self pick:k synOnly:[self synOnlyAt:pt row:k]]; else [self closeList];
+      if (k >= 0) [self pick:k resetTrack:[self resetTrackAt:pt row:k]]; else [self closeList];
       return;
    }
    if (e.clickCount > 1 && _pinPressed) return;
@@ -3792,7 +3828,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    case C_KEEP: if ([self keepable]) mt_ui_keep_keys(_p, _keys); break;
    case C_REC: [self rec:YES by:1]; break;
    case C_ERASE: [self erase:YES by:1]; break;   /* until mouseUp */
-   case C_SIZE: [self openSizes:c]; return;   /* the editor may be gone */
+   case C_MENU: [self openMenu:c]; return;   /* the editor may be gone */
    case C_SWITCH:
       if ((c->id == P_HPKEY || c->id == P_LPKEY) && mt_ui_expanded(_p) && [self switchOn:c]) {
          _trackingId = c->id;
@@ -3833,8 +3869,9 @@ static uint64_t mixText(uint64_t h, const char *t) {
       if (!NSPointInRect(pt, [self boxOf:c])) return;
       if (c->kind == C_FADER && NSPointInRect(pt, [self valueArea:c])) return;   /* the number is for typing */
       if (e.clickCount == 2 && !lockEdit) {
-         if (rec) mt_ui_rec_turn(_p, ident, _info[ident].default_value);
-         else mt_ui_set(target, ident, _info[ident].default_value);
+         const double reset = mt_ui_snap(target, ident, _info[ident].default_value);
+         if (rec) mt_ui_rec_turn(_p, ident, reset);
+         else mt_ui_set(target, ident, reset);
          return;
       }
       _dragValue = c->kind == C_FADER ? [self levelOf:c] : rec ? [self take:ident] : [self shown:ident];
@@ -3854,8 +3891,8 @@ static uint64_t mixText(uint64_t h, const char *t) {
    [self hoverAt:e];   /* a tab or a window may have put another control here */
    [self tick:nil];
 }
-/* All dials sweep their actual range, including the short PAGE and DEST ranges.
- * Only boxes with a few choices keep the quicker response. */
+/* Continuous dials sweep their actual range, including the short PAGE and DEST
+ * ranges. For ON/OFF dials the direction alone picks the stop. */
 static double controlDelta(const Ctl *c, NSEvent *e, double distance, double range, double span) {
    if (c->kind == C_OBOX) range = fmax(range, 20);
    return distance * range / span * (e.modifierFlags & NSEventModifierFlagShift ? 0.1 : 1);
@@ -3916,10 +3953,16 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
    const Ctl *c = &_c[_dragCtl];
    const double span = c->kind == C_KNOB ? kDragSpan : c->kind == C_FADER ? faderRail(c).size.width : c->r.size.width;
    const double delta = controlDelta(c, e, c->kind == C_KNOB ? _dragLast.y - pt.y : pt.x - _dragLast.x, range, span);
-   _dragLast = pt;
    if (delta == 0) return;
+   const BOOL binary = mt_ui_onoff(_dragTarget, _dragId);
+   if (binary && fabs(_dragLast.y - pt.y) < 4) return;   /* a little play on reversal */
+   _dragLast = pt;
    _dragMoved = YES;
-   _dragValue = fmin(fmax(_dragValue + delta, info->min_value), info->max_value);   /* the float keeps slow drags moving through steps */
+   if (binary) {
+      const double next = delta > 0 ? info->max_value : info->min_value;
+      if (_dragValue == next && (_dragGesture || _dragRec)) return;
+      _dragValue = next;
+   } else _dragValue = fmin(fmax(_dragValue + delta, info->min_value), info->max_value);   /* the float keeps slow drags moving through steps */
    if (_dragGesture) mt_ui_set(_dragTarget, _dragId, _dragValue);
    else if (_dragRec) [self turn:_dragId value:_dragValue];
    else [self writeLock:_dragId value:_dragValue];
@@ -3931,9 +3974,9 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
       const BOOL still = hypot(at.x - _listAt.x, at.y - _listAt.y) < 3;   /* a click: the list stays, whatever lies under the pointer */
       const int k = _list >= 0 && !still ? [self listRowAt:at] : -1;
       _listPress = NO;
-      if (k >= 0) { [self pick:k synOnly:[self synOnlyAt:at row:k]]; return; }   /* the editor may be made anew */
+      if (k >= 0) { [self pick:k resetTrack:[self resetTrackAt:at row:k]]; return; }   /* the editor may be made anew */
       if (_list >= 0 && !still && !NSPointInRect(at, _listFrom)) [self closeList];
-      else if (_list >= 0) { _listRow = _listNow; _listSynOnly = NO; [self setNeedsDisplayInRect:NSInsetRect(_listBox, -6, -6)]; }
+      else if (_list >= 0) { _listRow = _listNow; _listResetTrack = NO; [self setNeedsDisplayInRect:NSInsetRect(_listBox, -6, -6)]; }
       [self tick:nil];
       return;
    }
@@ -3969,7 +4012,8 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
       if (_dragGesture) mt_ui_end(_dragTarget, _dragId);
       else if (_dragRec) mt_ui_rec_hold(_p, -1, 0);
       else if (!_dragMoved) {   /* click a knob while holding a trig: the unit's lock / unlock */
-         const int x = [self heldLock:_dragId] >= 0 ? -1 : (int)lrint([self clampTo:_dragId value:[self base:_dragId]]);
+         const double base = [self clampTo:_dragId value:[self base:_dragId]];
+         const int x = [self heldLock:_dragId] >= 0 ? -1 : (int)lrint(mt_ui_snap(_p, _dragId, base));
          _edited |= [self held];
          [self lock:_dragId steps:[self heldSteps] value:x];
       }
@@ -4072,6 +4116,8 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
    const clap_plugin_t *target = [self targetOf:&_c[i]];
    if (mt_ui_unused(target, ident)) return;
    if (ident == P_LEVEL && (_dragId == P_LEVEL || (e.momentumPhase && (_scrollId != ident || _scrollTarget != target)))) return;
+   const BOOL binary = mt_ui_onoff(target, ident);
+   if (binary && (e.momentumPhase || (e.phase & NSEventPhaseCancelled))) return;
    const clap_param_info_t *info = &_info[ident];
    const double delta = controlDelta(&_c[i], e, px, info->max_value - info->min_value, kScrollSpan);
    if (delta == 0) return;         /* a gesture's begin and end events carry none */
@@ -4082,12 +4128,21 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
       _scrollTarget = target;
       _scrollIsLock = lockEdit;
       _scrollRec = [self turns:ident];
+      _switchTravel = 0;
       _scrollValue = _c[i].kind == C_FADER ? [self levelOf:&_c[i]] : _scrollRec ? [self take:ident] : [self shown:ident];
       if (lockEdit) mt_ui_change_begin(_p);   /* ended by endScroll */
       else if (!_scrollRec) mt_ui_begin(target, ident);
    }
    _scrollUntil = now + kScrollPause;
-   _scrollValue = fmin(fmax(_scrollValue + delta, info->min_value), info->max_value);   /* the float keeps small trackpad moves adding up */
+   if (binary) {
+      if (_switchTravel * px < 0) _switchTravel = 0;
+      _switchTravel += px;
+      if (e.hasPreciseScrollingDeltas && fabs(_switchTravel) < 8) return;
+      _switchTravel = 0;
+      const double next = px > 0 ? info->max_value : info->min_value;
+      if (_scrollValue == next && !lockEdit) return;
+      _scrollValue = next;
+   } else _scrollValue = fmin(fmax(_scrollValue + delta, info->min_value), info->max_value);   /* the float keeps small trackpad moves adding up */
    if (lockEdit) [self writeLock:ident value:_scrollValue];
    else if (_scrollRec) [self turn:ident value:_scrollValue];
    else mt_ui_set(target, ident, _scrollValue);

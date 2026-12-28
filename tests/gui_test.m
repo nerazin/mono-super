@@ -47,7 +47,7 @@
  *  - the size: saved in the state but not in a preset, not moved by a load once the editor was
  *    opened, marked dirty once when a resize has paused and never by opening; the default size
  *    is what new instances and old states open at, and a bad settings file is the design size
- *  - the size sign: faint until the pointer is on it; a press, left, right or ctrl, opens its menu, with a tick at the
+ *  - the display button lights up on hover; a press, left, right or ctrl, opens its menu, with a tick at the
  *    present size and those that do not fit the screen gray; a size asks the host for it, and the window is moved onto its
  *    screen; a refusal beeps; the last line makes the present size the default; the keys held are let go, and
  *    closing or destroying the editor closes the menu
@@ -421,6 +421,8 @@ static void stroke(BOOL r, NSEventModifierFlags m, int n, const CGFloat *xy) {
    pump();
 }
 static void click(CGFloat x, CGFloat y) { mouse(NSEventTypeLeftMouseDown, x, y, 0, 1); mouse(NSEventTypeLeftMouseUp, x, y, 0, 1); pump(); }
+static const CGFloat menuX = 32, menuY = 29;
+static void clickMenu(void) { click(menuX, menuY); }
 static void dbl(CGFloat x, CGFloat y) { click(x, y); mouse(NSEventTypeLeftMouseDown, x, y, 0, 2); mouse(NSEventTypeLeftMouseUp, x, y, 0, 2); pump(); }
 /* A list open in the editor (an LFO's TRIG or WAVE): the control it is on, or -1; where it is; the line lit and the one ticked; a click on line k. */
 static int listOn(void) { return [[V valueForKey:@"_list"] intValue]; }
@@ -558,11 +560,14 @@ static double noteLine(int i) {
    const double b = (q[2] - 24.0) / (255 - 24.0);   /* the window's blue is 0x18 */
    return q[2] > q[0] + 8 && b > 0.01 ? b : 0;
 }
-/* The colour at a point of the view: red, green, blue. */
+/* Sample at a fixed four pixels per point. At display resolution a pixel
+ * can straddle the one-point features being checked on a 1x screen. */
 static void pixel(CGFloat x, CGFloat y, int c[3]) {
    const NSRect r = NSMakeRect(x - 1, y - 1, 2, 2);
    [V setNeedsDisplay:YES];
-   NSBitmapImageRep *rep = [V bitmapImageRepForCachingDisplayInRect:r];
+   NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:8 pixelsHigh:8
+      bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:32];
+   rep.size = r.size;
    [V cacheDisplayInRect:r toBitmapImageRep:rep];
    const unsigned char *q = rep.bitmapData + (rep.pixelsHigh / 2) * rep.bytesPerRow + (rep.pixelsWide / 2) * rep.bitsPerPixel / 8;
    for (int i = 0; i < 3; ++i) c[i] = q[i];
@@ -613,8 +618,12 @@ static int brightIn(NSRect r) {
 static BOOL ghost(int s, int k, double v) {
    int c[3];
    const double a = (135 + 270 * v / 127) * M_PI / 180;
-   pixel(kx(s, k) + 8 * cos(a) - 1.5 * sin(a), ky(k) + 8 * sin(a) + 1.5 * cos(a), c);
-   return c[0] > 80 && c[0] < 180 && abs(c[0] - c[2]) < 30;   /* half of the needle's white, on the panel */
+   /* A nearby lock can cover either edge of the dot with its amber needle. */
+   for (int side = -1; side <= 1; side += 2) {
+      pixel(kx(s, k) + 8 * cos(a) - 1.5 * side * sin(a), ky(k) + 8 * sin(a) + 1.5 * side * cos(a), c);
+      if (c[0] > 80 && c[0] < 180 && abs(c[0] - c[2]) < 30) return YES;
+   }
+   return NO;
 }
 static NSRect padButton(int i, BOOL paste) { return NSMakeRect(padx(i) + (paste ? 1 : -26), 408, 25, 20); }
 static void clickButton(int i, BOOL paste) { const NSRect b = padButton(i, paste); click(NSMidX(b), NSMidY(b)); }
@@ -765,6 +774,7 @@ static void checkMeters(const double peaks[SU_TRACKS][2], int width, double fall
 }
 
 #include "sysex_gui.h"
+#include "editor_gui.h"
 
 /* The parts, each in a process of its own, side by side; the long one in several. Alone: gui_test bundle dir-or-"-" "pin". */
 static const struct { const char *name; int shares; } parts[] = {
@@ -776,6 +786,8 @@ static const struct { const char *name; int shares; } parts[] = {
    {"waves", 1},
    {"meters", 1},
    {"bulk", 1},
+   {"capture", 1},
+   {"switches", 1},
    {"library", 1},
    {"links", 1},
    {"compatibility", 1},
@@ -2078,11 +2090,10 @@ int main(int argc, char **argv) {
    CHECK(gui->set_size(P, 1600, 454) && gui->hide(P) && dirties == 2, "hide in a resize: dirty %d", dirties);
    CHECK(gui->show(P) && gui->set_size(P, 1710, 690) && gui->hide(P) && gui->show(P) && dirties == 3, "back");
 
-   /* the size sign and its menu: "open" runs while the menu is */
-   const CGFloat sizeX = 200, sizeY = 7;
+   /* the display button and its menu: "open" runs while the menu is */
    char settings[1200], line[64] = "";
    snprintf(settings, sizeof settings, "%s/Library/Application Support/Mono Super.settings", home);
-   const NSRect strip = NSMakeRect(176, 0, 72, 14);
+   const NSRect strip = NSMakeRect(16, 17, 32, 24);
    __block NSMenu *menu = nil;
    __block int menus = 0, cancels = 0;
    __block NSPoint menuAt = NSZeroPoint;
@@ -2104,26 +2115,31 @@ int main(int argc, char **argv) {
    const NSRect parked = W.frame;
    void (^pick)(int) = ^(int k) {
       open = ^{ NSMenuItem *it = menu.itemArray[k]; CHECK(it.enabled, "%s is gray", it.title.UTF8String); [NSApp sendAction:it.action to:it.target from:it]; };
-      click(sizeX, sizeY);
+      click(menuX, menuY);
       open = nil;
    };
    void (^hover)(CGFloat, CGFloat) = ^(CGFloat x, CGFloat y) { [V mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:at(x, y) modifierFlags:0 timestamp:0 windowNumber:W.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]]; };
    hover(600, 3);
-   CHECK(!brightIn(strip), "the sign stands out");
-   shot(dir, "17_size_sign");
+   const uint64_t idleMenu = rectHash(strip);
+   CHECK(brightIn(strip) > 10, "missing display icon");
+   click(200, 7);
+   right(200, 7);
+   CHECK(!menus && listOn() < 0, "the old size label still opens a menu");
+   shot(dir, "17_display_button");
    ndirty = 0;
-   hover(sizeX, sizeY);
-   CHECK(redrawn(sizeX, sizeY) && brightIn(strip) > 10, "the sign does not show that it can be pressed");
+   hover(menuX, menuY);
+   const uint64_t hotMenu = rectHash(strip);
+   CHECK(redrawn(menuX, menuY) && hotMenu != idleMenu, "the display button does not light up");
    ndirty = 0;
    hover(600, 3);
-   CHECK(redrawn(sizeX, sizeY) && !brightIn(strip), "the sign stays lit");
-   hover(sizeX, sizeY);
-   open = ^{ CHECK(brightIn(strip), "the sign is faint while its menu is open"); };
-   mouse(NSEventTypeLeftMouseDown, sizeX, sizeY, 0, 1);   /* the menu takes the mouseUp */
+   CHECK(redrawn(menuX, menuY) && rectHash(strip) == idleMenu, "the display button stays lit");
+   hover(menuX, menuY);
+   open = ^{ CHECK(rectHash(strip) == hotMenu, "the display button dimmed while open"); };
+   mouse(NSEventTypeLeftMouseDown, menuX, menuY, 0, 1);   /* the menu takes the mouseUp */
    open = nil;
-   CHECK(!brightIn(strip), "the sign stays lit when its menu closes");
+   CHECK(rectHash(strip) == idleMenu, "the display button stays lit when its menu closes");
    CHECK(menus == 1 && menu.numberOfItems == 9 && !menu.autoenablesItems && menu.itemArray[5].isSeparatorItem, "%d menus, %ld lines", menus, (long)menu.numberOfItems);
-   CHECK(fabs(menuAt.x - 176) < 1 && menuAt.y >= 14 && menuAt.y < 20, "the menu at %g, %g", menuAt.x, menuAt.y);
+   CHECK(fabs(menuAt.x - 16) < 1 && menuAt.y >= 41 && menuAt.y < 45, "the menu at %g, %g", menuAt.x, menuAt.y);
    static const int pct[5] = {50, 75, 100, 125, 150};
    for (int k = 0; k < 5; ++k) {
       NSMenuItem *it = menu.itemArray[k];
@@ -2134,12 +2150,12 @@ int main(int argc, char **argv) {
    }
    CHECK(!strcmp(menu.itemArray[6].title.UTF8String, "Set 125% as Default Size") && menu.itemArray[6].enabled, "the last line: %s", menu.itemArray[6].title.UTF8String);
    /* right- and ctrl-click too; not in the middle of a drag, nor under a setup window */
-   right(sizeX, sizeY);
-   mouse(NSEventTypeLeftMouseDown, sizeX, sizeY, NSEventModifierFlagControl, 1);
-   mouse(NSEventTypeLeftMouseUp, sizeX, sizeY, 0, 1);
+   right(menuX, menuY);
+   mouse(NSEventTypeLeftMouseDown, menuX, menuY, NSEventModifierFlagControl, 1);
+   mouse(NSEventTypeLeftMouseUp, menuX, menuY, 0, 1);
    CHECK(menus == 3, "right- and ctrl-click: %d menus", menus);
    mouse(NSEventTypeLeftMouseDown, kx(0, 0), ky(0), 0, 1);
-   right(sizeX, sizeY);
+   right(menuX, menuY);
    mouse(NSEventTypeLeftMouseUp, kx(0, 0), ky(0), 0, 1);
    CHECK(menus == 3, "a menu in the middle of a drag");
    /* a size: the host refuses, accepts and leaves it to the editor, or does it itself */
@@ -2157,7 +2173,7 @@ int main(int argc, char **argv) {
    CHECK(resizeW == 2052 && resizeH == 828 && width() == 2052, "150%%: %ux%u", resizeW, resizeH);
    pick(2);
    CHECK(resizeW == 1368 && resizeH == 552 && width() == 1368, "100%%: %ux%u", resizeW, resizeH);
-   click(sizeX, sizeY);
+   click(menuX, menuY);
    CHECK(menu.itemArray[2].state && !menu.itemArray[3].state && !menu.itemArray[6].enabled && !strcmp(menu.itemArray[6].title.UTF8String, "Set 100% as Default Size"), "at the default: %s", menu.itemArray[6].title.UTF8String);
    CHECK(NSMinX(W.frame) == NSMinX(parked) && NSMaxY(W.frame) == NSMaxY(parked), "a window on no screen was moved to %s", NSStringFromRect(W.frame).UTF8String);
    pick(3);
@@ -2189,14 +2205,14 @@ int main(int argc, char **argv) {
       [W setFrameOrigin:NSMakePoint(x0, y0)];
       pick(large - 1);
       CHECK(NSMinX(W.frame) == x0 && NSMaxY(W.frame) == NSMaxY(v) - 20, "moved without need to %s", NSStringFromRect(W.frame).UTF8String);
-      click(sizeX, sizeY);
+      click(menuX, menuY);
       for (int k = 0; k < 5; ++k)
          CHECK(menu.itemArray[k].enabled == (MT_GUI_W * pct[k] / 100 <= v.size.width && MT_GUI_H * pct[k] / 100 + chrome <= v.size.height), "%d%% on a screen of %g", pct[k], v.size.width);
       /* a low screen grays by the height */
       Method mv = class_getInstanceMethod(NSScreen.class, @selector(visibleFrame));
       const NSRect low = NSMakeRect(NSMinX(v), NSMinY(v), 4000, MT_GUI_H * 5 / 4 + chrome - 1);
       IMP was_mv = method_setImplementation(mv, imp_implementationWithBlock(^NSRect(id sc) { (void)sc; return low; }));
-      click(sizeX, sizeY);
+      click(menuX, menuY);
       for (int k = 0; k < 5; ++k) CHECK(menu.itemArray[k].enabled == (k < 3), "%d%% on a low screen", pct[k]);
       method_setImplementation(mv, was_mv);
       /* a size refused moves nothing */
@@ -2217,13 +2233,13 @@ int main(int argc, char **argv) {
    key(NSEventTypeKeyDown, 18);
    CHECK([[V valueForKey:@"_heldKey"] intValue] == 1, "a key holds its trig");
    open = ^{ CHECK(![[V valueForKey:@"_heldKey"] intValue], "a trig is held while the menu is open"); };
-   click(sizeX, sizeY);
+   click(menuX, menuY);
    open = nil;
    key(NSEventTypeKeyUp, 18);
    click(1288, 12 + 53 * 6 + 29);
    /* closing the editor closes it */
    open = ^{ cancels = 0; gui->hide(P); CHECK(cancels == 1, "hiding leaves the menu open"); };
-   click(sizeX, sizeY);
+   click(menuX, menuY);
    open = nil;
    CHECK(gui->show(P), "show");
    cancels = 0;
@@ -2239,7 +2255,8 @@ int main(int argc, char **argv) {
    CHECK(!system(logs), "the folder");
    ndirty = 0;
    pick(6);
-   CHECK(redrawn(sizeX, sizeY), "the sign does not say that it is the default");
+   clickMenu();
+   CHECK(!menu.itemArray[6].enabled && [menu.itemArray[6].title isEqualToString:@"Set 125% as Default Size"], "default size missing in the main menu");
    shot(dir, "18_size_default");
    FILE *sf = fopen(settings, "r");
    CHECK(sf && fgets(line, sizeof line, sf) && !strcmp(line, "editor_width 1710\n"), "settings: %s", line);
@@ -2299,7 +2316,7 @@ int main(int argc, char **argv) {
    gui->destroy(P);
    CHECK(W.contentView.subviews.count == 0, "removed");
    V = nil;
-   /* destroyed while the size menu is open: a fresh editor, so nothing of this test still holds it */
+   /* destroyed while the main menu is open: a fresh editor, so nothing of this test still holds it */
    __weak NSView *gone = nil;
    __unsafe_unretained NSView *view = nil;
    @autoreleasepool {
@@ -2308,7 +2325,7 @@ int main(int argc, char **argv) {
       gone = view;
    }
    @autoreleasepool {
-      NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:[view convertPoint:NSMakePoint(sizeX, sizeY) toView:nil] modifierFlags:0 timestamp:0 windowNumber:W.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+      NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:[view convertPoint:NSMakePoint(menuX, menuY) toView:nil] modifierFlags:0 timestamp:0 windowNumber:W.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
       const int was = menus;
       open = ^{ cancels = 0; gui->destroy(P); CHECK(cancels && gone, "destroyed under its menu: cancelled %d times, %s", cancels, gone ? "alive" : "gone"); };
       [view mouseDown:e];
@@ -2675,7 +2692,7 @@ int main(int argc, char **argv) {
       CHECK(![manager() valueForKey:@"field"] && !save.runs && !prompts, "factory edit enabled");
       waveKey(53);
       CHECK(!manager(), "Esc left manager open");
-      click(200, 7);
+      clickMenu();
       waveMouse(NSEventTypeLeftMouseDown, 153,110,2);
       waveMouse(NSEventTypeLeftMouseUp, 153,110,2);
       CHECK(P->activate(P,48000,1,256) && P->start_processing(P), "preview activation");
@@ -2798,7 +2815,7 @@ int main(int argc, char **argv) {
       CHECK(slot() == 63 && PA->text_to_value(P, 0, "0010", &raw) && raw == 10, "numeric name took over raw entry");
       waveClick(1247,48);
       CHECK(!manager() && [saveSuper() isEqualToData:superMade], "close changed bank");
-      click(200, 7);
+      clickMenu();
       CHECK(slot() == 63 && ![[manager() valueForKey:@"playing"] boolValue], "reopen lost selection or played");
       CHECK(g->hide(P) && g->show(P) && !manager(), "manager stayed after host hide");
       method_setImplementation(sp, wasSave);
@@ -2985,6 +3002,8 @@ int main(int argc, char **argv) {
       closeSuper(g);
    }
 
+   if (part("capture")) testCapture(f, dir);
+   if (part("switches")) testSwitches(f, dir);
    if (part("library")) testLibrary(f, home);
    if (part("links")) testLinks(f);
    if (part("compatibility")) testCompatibility(f, home);
@@ -3010,7 +3029,7 @@ int main(int argc, char **argv) {
       IMP wasSave = method_setImplementation(save, imp_implementationWithBlock(^id(id cls) { return panel; }));
       NSData *(^send)(int,int,int) = ^NSData *(int what, int lo, int hi) {
          shown = nil;
-         if (what == MT_SX_KITS) click(200, 7); else click(1288, 12 + 53 * 5 + 29);
+         if (what == MT_SX_KITS) clickMenu(); else click(1288, 12 + 53 * 5 + 29);
          NSMenuItem *item = [shown itemWithTitle:@"Export Bulk SysEx…"];
          CHECK(item.enabled && item.target == V && [shown itemWithTitle:@"Export Kit as SysEx…"] && [shown itemWithTitle:@"Export Pattern as SysEx…"], "SysEx menu");
          panel.kind = what; panel.lo = lo; panel.hi = hi;
@@ -3354,15 +3373,15 @@ int main(int argc, char **argv) {
             if (pick < 2) {
                mouse(NSEventTypeLeftMouseDown, 130, 27, 0, 1);
                const NSRect b = listBox();
-               const CGFloat x = NSMaxX(b) - 30, y = NSMinY(b) + 18 * machine + 9;
+               const CGFloat x = NSMidX(b), y = NSMinY(b) + 18 * machine + 9;
                if (!pick) {
                   mouse(NSEventTypeLeftMouseUp, 130, 27, 0, 1);
                   click(x, y);
                } else {
-                  mouse(NSEventTypeLeftMouseDragged, NSMidX(b), y, 0, 1);
-                  const uint64_t name = rectHash(b);
+                  mouse(NSEventTypeLeftMouseDragged, NSMaxX(b) - 30, y, 0, 1);
+                  const uint64_t reset = rectHash(b);
                   mouse(NSEventTypeLeftMouseDragged, x, y, 0, 1);
-                  CHECK(listRow() == machine && rectHash(b) != name, "RESET SYN and the machine name light up alike");
+                  CHECK(listRow() == machine && rectHash(b) != reset, "RESET TRACK and the machine name light up alike");
                   shot(dir, "32_super_syn_only");
                   mouse(NSEventTypeLeftMouseUp, x, y, 0, 1);
                }
@@ -3372,12 +3391,12 @@ int main(int argc, char **argv) {
                for (int step = 0; step < abs(by); ++step) CHECK(!pressArrow(by > 0 ? 125 : 126), "arrow passed through");
                CHECK(listRow() == machine, "move to machine %d", machine);
                CHECK(editorKey(36, NSEventModifierFlagShift | NSEventModifierFlagCommand) && listOn() >= 0, "Cmd-Shift-Return picked");
-               CHECK(!editorKey(pick % 2 ? 76 : 36, NSEventModifierFlagShift), "Shift-Return or Shift-Enter passed through");
+               CHECK(!editorKey(pick % 2 ? 76 : 36, 0), "Return or Enter passed through");
             }
             flush();
             P->on_main_thread(P);
             V = W.contentView.subviews.firstObject;
-            CHECK(listOn() < 0 && val(MACHINE) == machine && undoSteps == pick + 1 && !strcmp(undoName, "Change Machine (SYN Only)") &&
+            CHECK(listOn() < 0 && val(MACHINE) == machine && undoSteps == pick + 1 && !strcmp(undoName, "Change Machine") &&
                   !begins && !values && !ends, "machine %g, history %d", val(MACHINE), undoSteps);
             for (int id = 0; id < P_LEVEL; ++id) {
                CHECK(PA->get_info(P, 2 * NPARAM + id, &pi), "parameter %d", id);
@@ -3392,26 +3411,40 @@ int main(int argc, char **argv) {
             restoreSuper(now);
             CHECK(val(MACHINE) == machine && val(BASE + P_AMP) == kept[P_AMP], "redo SYN ONLY");
          }
-         /* Plain Return, first on the current FX machine and then a different one. */
-         for (int pick = 0; pick < 3; ++pick) {
+         /* RESET TRACK via click, drag, Shift+Return and Shift+keypad Enter. */
+         for (int pick = 0; pick < 5; ++pick) {
             const int machine = pick == 1 ? 12 : 13;
             setp(input, 3);
             setp(BASE, 22.25);
             setp(BASE + P_FILT, 100);
             atomic_store(&ui_of()->active[P_FILT], 87);
             NSData *was = saveSuper();
-            click(130, 27);
-            if (pick) pressArrow(pick == 1 ? 126 : 125);
-            CHECK(!editorKey(36, 0), "plain Return");
+            if (pick < 2) {
+               mouse(NSEventTypeLeftMouseDown, 130, 27, 0, 1);
+               const NSRect b = listBox();
+               const CGFloat x = NSMaxX(b) - 30, y = NSMinY(b) + 18 * machine + 9;
+               if (!pick) {
+                  mouse(NSEventTypeLeftMouseUp, 130, 27, 0, 1);
+                  click(x, y);
+               } else {
+                  mouse(NSEventTypeLeftMouseDragged, x, y, 0, 1);
+                  shot(dir, "32_super_reset_track");
+                  mouse(NSEventTypeLeftMouseUp, x, y, 0, 1);
+               }
+            } else {
+               click(130, 27);
+               if (pick == 2) pressArrow(125);
+               CHECK(!editorKey(pick % 2 ? 76 : 36, NSEventModifierFlagShift), "Shift-Return or Shift-Enter passed through");
+            }
             flush();
             P->on_main_thread(P);
             V = W.contentView.subviews.firstObject;
-            CHECK(undoSteps == 7 + pick && val(MACHINE) == machine && val(input) == 3 && val(BASE + P_LEVEL) == 87 &&
-                  atomic_load(&ui_of()->active[P_FILT]) == -1, "plain assignment, routing and history");
+            CHECK(undoSteps == 7 + pick && !strcmp(undoName, "Reset Track") && val(MACHINE) == machine && val(input) == 3 && val(BASE + P_LEVEL) == 87 &&
+                  atomic_load(&ui_of()->active[P_FILT]) == -1, "RESET TRACK, routing and history");
             for (int id = 0; id < P_LEVEL; ++id) {
                CHECK(PA->get_info(P, 2 * NPARAM + id, &pi), "parameter %d", id);
                const double want = id == P_AMP + 2 || id == P_AMP + 3 ? 64 : pi.default_value;
-               CHECK(val(BASE + id) == want, "plain assignment left parameter %d at %g, expected %g", id, val(BASE + id), want);
+               CHECK(val(BASE + id) == want, "RESET TRACK left parameter %d at %g, expected %g", id, val(BASE + id), want);
             }
             NSData *now = superMade;
             restoreSuper(was);
@@ -3990,7 +4023,7 @@ int main(int argc, char **argv) {
       setp(OWN + 5, 9);   /* another track's machine: the editor shown is replaced all the same, and nothing breaks */
       P->on_main_thread(P);
       CHECK(W.contentView.subviews.count == 1, "one editor still");
-      {  /* the unit's memory through the editor (the size sign's menu): the kit being played as a SysEx file, changed and
+      {  /* the unit's memory through the editor (the main menu): the kit being played as a SysEx file, changed and
             given back: it is played, and the editor is made anew a moment later, not under the call */
          NSView *old = V = W.contentView.subviews.firstObject;
          superState = true;
@@ -4105,13 +4138,13 @@ int main(int argc, char **argv) {
             V = W.contentView.subviews.firstObject;
             for (int full = 0; full <= 1; ++full) {
                click(130, 27);
-               CHECK(!editorKey(36, full ? 0 : NSEventModifierFlagShift), "reselect current machine");
+               CHECK(!editorKey(36, full ? NSEventModifierFlagShift : 0), "reselect current machine");
                P->on_main_thread(P);
                V = W.contentView.subviews.firstObject;
                kit = [V valueForKey:@"kitSysex"];
                CHECK(mx_open(kit.bytes, (int)kit.length, &version, &number, image, MX_KIT_SIZE) == MX_KIT_SIZE, "kit after reselect");
                for (int l = 0; l < 3; ++l)
-                  CHECK(image[mult + 8 * l] == (full ? 1 : 7 + l), "LFO %d raw MULT after %s", l + 1, full ? "Return" : "Shift+Return");
+                  CHECK(image[mult + 8 * l] == (full ? 1 : 7 + l), "LFO %d raw MULT after %s", l + 1, full ? "Shift+Return" : "Return");
             }
          }
          {  /* SCALE follows the editor across tracks, including ARP and host selections. */
@@ -4361,8 +4394,8 @@ int main(int argc, char **argv) {
             click(1288, PATTERN_Y);
             /* Clear Kit: in both menus; a cleared kit is not loaded */
             shown = nil;
-            click(200, 7);
-            CHECK([shown itemWithTitle:@"Clear Kit…"].enabled, "the size sign's menu has Clear Kit…");
+            clickMenu();
+            CHECK([shown itemWithTitle:@"Clear Kit…"].enabled, "the main menu has Clear Kit…");
             shown = nil;
             click(1288, 12 + 53 * 5 + 29);
             CHECK([shown itemWithTitle:@"Clear Kit…"].enabled, "KIT's menu has Clear Kit…");
@@ -4379,10 +4412,10 @@ int main(int argc, char **argv) {
                   BOOL on[2];
                   for (int k = 0; k < 2; ++k) {
                      shown = nil;
-                     if (k) click(1288, 12 + 53 * 5 + 29); else click(200, 7);
+                     if (k) click(1288, 12 + 53 * 5 + 29); else clickMenu();
                      NSMenuItem *it = nil;
                      for (NSMenuItem *e in shown.itemArray) if ([e.title hasPrefix:title]) it = e;
-                     CHECK(it, "no %s in the %s menu", title.UTF8String, k ? "KIT" : "size sign's");
+                     CHECK(it, "no %s in the %s menu", title.UTF8String, k ? "KIT" : "main");
                      on[k] = it.enabled;
                   }
                   CHECK(on[0] == on[1], "%s lit in one menu alone", title.UTF8String);
@@ -4409,12 +4442,12 @@ int main(int argc, char **argv) {
                V = W.contentView.subviews.firstObject;
                CHECK(![wav1() isEqualToString:@"MINE"] && !lit(@"Export User Waveforms") && ![V valueForKey:@"wavesSysex"], "erased: %s", wav1().UTF8String);
             }
-            {  /* 0.27.0: the size/SysEx menu, the per-instance switch and the FB default. */
+            {  /* 0.27.0: the main menu, the per-instance switch and the FB default. */
                NSMenuItem *(^rangeItem)(void) = ^NSMenuItem *{
                   shown = nil;
-                  click(200, 7);
+                  clickMenu();
                   NSMenuItem *item = [shown itemWithTitle:@"Extended Ranges (experimental)"];
-                  CHECK(item.enabled && [shown itemWithTitle:@"Import SysEx…"], "extended ranges missing from the size menu");
+                  CHECK(item.enabled && [shown itemWithTitle:@"Import SysEx…"], "extended ranges missing from the main menu");
                   return item;
                };
                show(0);
@@ -5288,7 +5321,7 @@ int main(int argc, char **argv) {
          flush();
       }
 
-      /* Hide Precise Values: a line in the size sign's menu */
+      /* Hide Precise Values: a line in the main menu */
       __block NSMenu *menu = nil;
       __block BOOL hidesNow = NO;
       Method mp = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
@@ -5297,7 +5330,7 @@ int main(int argc, char **argv) {
          if (hidesNow) { NSMenuItem *h = n.itemArray.lastObject; [NSApp sendAction:h.action to:h.target from:h]; }
          return YES;
       }));
-      void (^toggle)(void) = ^{ hidesNow = YES; click(200, 7); hidesNow = NO; };
+      void (^toggle)(void) = ^{ hidesNow = YES; clickMenu(); hidesNow = NO; };
       static char settings[1200], folder[1200], file[512];
       snprintf(settings, sizeof settings, "%s/Library/Application Support/Mono Super.settings", home);
       snprintf(folder, sizeof folder, "mkdir -p '%s/Library/Application Support'", home);
@@ -5315,7 +5348,7 @@ int main(int argc, char **argv) {
       wait();
       const clap_plugin_t *other = f->create_plugin(f, &host, "works.reconstruction.monosuper.ens");   /* no editor open */
       CHECK(other && other->init(other), "create another");
-      click(200, 7);
+      clickMenu();
       CHECK(menu.numberOfItems == 9 && menu.itemArray[7].isSeparatorItem && !strcmp(menu.itemArray[8].title.UTF8String, "Hide Precise Values") && menu.itemArray[8].enabled && !menu.itemArray[8].state, "the line: %s", menu.itemArray.lastObject.title.UTF8String);
       draw();
       CHECK(sized(8.5) == 34 && sized(7.5) == 3, "before: %d second lines, %d cycles", sized(8.5), sized(7.5));
@@ -5333,7 +5366,7 @@ int main(int argc, char **argv) {
       char t[CLAP_NAME_SIZE];
       CHECK(PA->value_to_text(P, 2, 64, t, sizeof t) && !strcmp(t, "64.0"), "the host's text: %s", t);
       shot(dir, "30_hidden");
-      click(200, 7);
+      clickMenu();
       CHECK(menu.itemArray[8].state, "no tick");
       type(2, "1 Hz", enter);   /* typing a unit still works */
       CHECK(fabs(val(2) - 90.5) < 0.2, "typed 1 Hz: %g", val(2));
@@ -5352,7 +5385,7 @@ int main(int argc, char **argv) {
       /* the default size keeps it, and the other lines */
       CHECK(g->set_size(P, 1710, 690), "125%%");
       resizeMode = 1;
-      click(200, 7);
+      clickMenu();
       CHECK(!strncmp(menu.itemArray[6].title.UTF8String, "Set 125%", 8), "%s", menu.itemArray[6].title.UTF8String);
       [NSApp sendAction:menu.itemArray[6].action to:menu.itemArray[6].target from:menu.itemArray[6]];
       CHECK(!strcmp(read(), "editor_width 1710\nhide_precisely 7\nno\xe9l and the rest\nhide_precise 1\n"), "the file after a size: %s", file);
@@ -7441,13 +7474,13 @@ int main(int argc, char **argv) {
          CHECK(g->set_parent(P, &pw) && g->show(P), "parent/show %d", m);
          V = W.contentView.subviews.firstObject;
          const char *name = P->desc->name + strlen("Mono Track ");
-         const CGFloat tw = 9.3 * strlen(name), x = 130 - (35 + tw) / 2;   /* the icon, 26 wide, then the name, centred over the panel */
-         const NSRect ri = NSMakeRect(x - 1, 17, 28, 18), rn = NSMakeRect(x + 35, 17, tw, 22), rc = NSMakeRect(x + 35 + tw + 9, 19, 16, 15);
+         const CGFloat tw = 9.3 * strlen(name), x = round(129 - (35 + tw) / 2);
+         const NSRect ri = NSMakeRect(x - 1, 20, 28, 18), rn = NSMakeRect(x + 35, 19, tw, 22), rc = NSMakeRect(228, 22, 16, 15);
          CHECK(brightIn(ri) > 20 && brightIn(rn) > 100 && !amber(NSMakeRect(16, 12, 228, 30)), "%s's title", name);
          icon[m] = rectHash(ri);
          for (int k = 0; k < m; ++k) CHECK(icon[k] != icon[m], "machines %d and %d have the same icon", k, m);
          /* a held step's locks: amber, with their count after the name and inside the panel's width */
-         CHECK(!brightIn(rc) && NSMaxX(rc) < 244, "%s: no room for the count", name);
+         CHECK(!brightIn(rc) && NSMaxX(rc) <= 244, "%s: no room for the count", name);
          if (m == 18 || m == 21) { g->destroy(P); [W close]; P->destroy(P); continue; }   /* BBOX and GND GND have no eighth knob to lock */
          right(padx(3), PADY);
          drag(kx(0, 7), ky(7), -20);   /* TUNE or INP, which the others have */
@@ -8400,7 +8433,7 @@ int main(int argc, char **argv) {
             Method mp = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
             __block int state = -1;
             IMP was = method_setImplementation(mp, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *it, NSPoint o, NSView *v) { (void)m; (void)it; (void)o; (void)v; state = erasing(); return YES; }));
-            click(200, 7);
+            clickMenu();
             method_setImplementation(mp, was);
             CHECK(!state, "ERASE while the menu is open: %d", state);
          }
@@ -8502,7 +8535,7 @@ int main(int argc, char **argv) {
             if (k == 4) {
                Method mp = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
                IMP was = method_setImplementation(mp, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *it, NSPoint o, NSView *v) { (void)m; (void)it; (void)o; (void)v; return YES; }));
-               click(200, 7);
+               clickMenu();
                method_setImplementation(mp, was);
             }
             CHECK(armed() == (tapped && k != 3), "case %d, %s: REC is %d", k, tapped ? "a tap" : "held", armed());

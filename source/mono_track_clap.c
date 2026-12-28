@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.34.0"
+#define MT_VERSION "0.34.1"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -1808,9 +1808,18 @@ MtLfoRoute mt_ui_lfo_route(const clap_plugin_t *p, int l, const int edit[3]) {
    else snprintf(r.name, sizeof r.name, "%s %s", group, dest_name(s->machine, page, dest));
    return r;
 }
+/* SYN switch descriptors (0x258f58). Only the editor snaps ON/OFF dials.
+ * A SYN slot can be continuous on another machine. Keep raw kit,
+ * automation and modulation values intact. */
+static bool is_onoff(int m, int id) {
+   return ((m == MT_NOIS || m == MT_SID) && id == P_SYN + 2) || (m == MT_PULS && id == P_SYN + 6) ||
+          (m == MT_VO6 && id == P_SYN + MV_VSW) || (m == MT_WAVE && id == P_SYN + 3);
+}
+static int onoff_value(int32_t w) { return w >= 0x400000 ? 127 : 0; }
 /* List knobs have one position per entry, although their backing words are
  * continuous. Use the same selection thresholds as mt_lfo_evaluate. */
-static uint16_t motion_pos(int id, int32_t w) {
+static uint16_t motion_pos(int m, int id, int32_t w) {
+   if (is_onoff(m, id)) return (uint16_t)(100 * onoff_value(w));
    if (id >= P_LFO) {
       const int field = (id - P_LFO) % 8, n = lfo_size[field];
       if (n) {
@@ -1830,7 +1839,7 @@ void mt_ui_lfo_spans(const clap_plugin_t *p, const MtLfoRoute routes[3], MtLfoSp
       const unsigned sources = (v >> 46) & 7;
       const unsigned visible = sources & mt_lfo_sources(routes, 1 + id / 8, id % 8);
       if (!visible) continue;
-      out[id] = (MtLfoSpan){motion_pos(id, (v >> 23) & 0x7fffff), motion_pos(id, v & 0x7fffff), visible};
+      out[id] = (MtLfoSpan){motion_pos(s->machine, id, (v >> 23) & 0x7fffff), motion_pos(s->machine, id, v & 0x7fffff), visible};
    }
 }
 static bool bipolar(const MtKnobs *s, int id) {
@@ -1849,12 +1858,6 @@ static int ens_step(double v) {
 }
 static double ens_semitones(int s) {
    return ms_ens_steps[s].num ? 12 * log2((double)ms_ens_steps[s].num / ms_ens_steps[s].den) : ms_ens_steps[s].semi;
-}
-/* SYN knobs the unit shows as words or ratios (the main OS's knob descriptors at
- * 0x258f58): STON and PWRS as OFF/ON; FM+ STAT's and PAR's xFRQ as one of the 24
- * listed ratios, DYN's 1FRQ (2 x knob) and 2FRQ (4 x knob^2) as the ratio. */
-static bool is_onoff(int m, int id) {
-   return (m == MT_NOIS && id == P_SYN + 2) || (m == MT_PULS && id == P_SYN + 6) || (m == MT_VO6 && id == P_SYN + MV_VSW) || (m == MT_SID && id == P_SYN + 2) || (m == MT_WAVE && id == P_SYN + 3);
 }
 /* The lists of SID's and the DigiPRO machines' knobs, as the OS's machine records name them (0x259360..); an entry is
  * the knob's share of the list, which is also where the DSP's own thresholds lie. The Digibank's names are the factory waves', from
@@ -2115,7 +2118,7 @@ static void text_of(const MtKnobs *s, int id, double v, double by, char *out, ui
       if (ms_ens_steps[st].num) snprintf(out, cap, "%+.2f st (%d/%d)", ens_semitones(st), ms_ens_steps[st].num, ms_ens_steps[st].den);
       else if (ms_ens_steps[st].semi) snprintf(out, cap, "%+d st", ms_ens_steps[st].semi);
       else snprintf(out, cap, "OFF");
-   } else if (is_onoff(m, id)) snprintf(out, cap, "%s", knob_word(v) >= 0x400000 ? "ON" : "OFF");
+   } else if (is_onoff(m, id)) snprintf(out, cap, "%s", onoff_value(knob_word(v)) ? "ON" : "OFF");
    else if (syn_list(m, id, &(const char *const *){NULL})) {
       const char *const *names;
       const int n = syn_list(m, id, &names), e = (int)(((int64_t)knob_word(v) * n) >> 23);
@@ -2634,7 +2637,11 @@ void mt_ui_cycle(const clap_plugin_t *p, int spd, int mult, char *out, uint32_t 
 bool mt_ui_precise(const clap_plugin_t *p, int id) { return precise(((const Plugin *)p->plugin_data)->machine, id); }
 int mt_ui_beside(const clap_plugin_t *p, int id) { return beside(((const Plugin *)p->plugin_data)->machine, id); }
 void mt_ui_text(const clap_plugin_t *p, int id, double v, double by, char *out, uint32_t cap) { text_of(knobs(p->plugin_data), id, v, by, out, cap); }
-bool mt_ui_value(const clap_plugin_t *p, int id, const char *text, double by, double *v) { return value_of(knobs(p->plugin_data), id, text, by, v); }
+bool mt_ui_value(const clap_plugin_t *p, int id, const char *text, double by, double *v) {
+   if (!value_of(knobs(p->plugin_data), id, text, by, v)) return false;
+   *v = mt_ui_snap(p, id, *v);
+   return true;
+}
 void mt_ui_hide_precise(bool hide) {
    if (atomic_exchange_explicit(&precise_hidden, hide, memory_order_relaxed) == hide) return;
    for (const Plugin *s = instances; s; s = s->next) rescan(s, CLAP_PARAM_RESCAN_TEXT);
@@ -2826,6 +2833,10 @@ void mt_ui_paste_pattern(const clap_plugin_t *p, int k) {
 }
 int mt_ui_bipolar(const clap_plugin_t *p, int id) { return bipolar(knobs(p->plugin_data), id); }
 int mt_ui_machine(const clap_plugin_t *p) { return ((const Plugin *)p->plugin_data)->machine; }
+bool mt_ui_onoff(const clap_plugin_t *p, int id) { return is_onoff(mt_ui_machine(p), id); }
+double mt_ui_snap(const clap_plugin_t *p, int id, double v) {
+   return mt_ui_onoff(p, id) ? onoff_value(knob_word(v)) : v;
+}
 int mt_ui_unused(const clap_plugin_t *p, int id) { return hidden(((const Plugin *)p->plugin_data)->machine, id); }
 
 static bool gui_supported(const clap_plugin_t *p, const char *api, bool floating) { (void)p; return api && !strcmp(api, CLAP_WINDOW_API_COCOA) && !floating; }
@@ -2969,6 +2980,7 @@ static Plugin *plugin_new(const clap_host_t *host, int m) {
    atomic_init(&s->ui.arp_step, -1);
    atomic_init(&s->ui.poly_notes, 0);
    atomic_init(&s->ui.trig_pitch, 60);
+   atomic_init(&s->ui.learn_input, false);
    atomic_init(&s->ui.rec, false);
    atomic_init(&s->ui.erase, false);
    atomic_init(&s->ui.rec_step, 0);

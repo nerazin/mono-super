@@ -62,6 +62,7 @@ typedef struct {
    _Atomic uint32_t keys_in[8];               /* the last host notes, the newest at keys_count - 1 (mod 8): the key | the host's keys */
    _Atomic uint32_t keys_count;               /* held before it << 8, so a key played while another is down is a chord's */
    _Atomic uint8_t trig_pitch;                /* next trig on this track: last host note or arrow edit, initially C4 */
+   _Atomic bool learn_input;                  /* open editor, capture off: remember host keys before MIDI routing */
    /* each LFO as it runs, on the track (POLY: the newest voice) */
    _Atomic int32_t lfo_pos[3];                /* place in the cycle, 0..0x800000 */
    _Atomic uint32_t lfo_route[3];             /* provenance and destination together, see control_frame */
@@ -156,6 +157,8 @@ void mt_ui_copy_page(const clap_plugin_t *p, int page);
 void mt_ui_paste_page(const clap_plugin_t *p, int page, bool locks_only);   /* locks_only: the trigs stay */
 int mt_ui_bipolar(const clap_plugin_t *p, int id);
 int mt_ui_unused(const clap_plugin_t *p, int id);
+bool mt_ui_onoff(const clap_plugin_t *p, int id);
+double mt_ui_snap(const clap_plugin_t *p, int id, double value);   /* two stops on SYN's ON/OFF dials */
 int mt_ui_machine(const clap_plugin_t *p);   /* MT_SIN.. of mono_track.h */
 const char *mt_ui_machine_name(int machine);   /* "SWAVE SAW"; NULL past the last */
 /* Mono Track SUPER: an editor is one track's. */
@@ -172,7 +175,7 @@ double mt_ui_level_mod(const clap_plugin_t *p);
 int mt_ui_scale_page(const clap_plugin_t *p);             /* the window's SCALE page, 0-3 */
 void mt_ui_set_scale_page(const clap_plugin_t *p, int page);
 void mt_ui_show_track(const clap_plugin_t *p, int track);  /* asks for that track's editor in this one's place: this one is destroyed soon after */
-void mt_ui_set_machine(const clap_plugin_t *p, int machine, bool syn_only);   /* reset SYN only, or all seven data pages */
+void mt_ui_set_machine(const clap_plugin_t *p, int machine, bool reset_track);   /* SYN by default, all seven data pages on request */
 #define MT_UI_SYSEX 16384   /* room for a kit's or a pattern's dump */
 int mt_ui_sysex_import(const clap_plugin_t *p, const uint8_t *bytes, size_t n);   /* a .syx file's kits, patterns and DigiPRO waveforms into the unit's memory; how many were taken. One kit alone is loaded too; the editor is made anew soon after */
 enum { MT_SX_ALL, MT_SX_KITS, MT_SX_PAT_KITS, MT_SX_PATTERNS };
