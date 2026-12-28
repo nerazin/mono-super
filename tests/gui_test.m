@@ -2121,7 +2121,14 @@ int main(int argc, char **argv) {
    void (^hover)(CGFloat, CGFloat) = ^(CGFloat x, CGFloat y) { [V mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:at(x, y) modifierFlags:0 timestamp:0 windowNumber:W.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]]; };
    hover(600, 3);
    const uint64_t idleMenu = rectHash(strip);
-   CHECK(brightIn(strip) > 10, "missing display icon");
+   /* The face, display, Option mark and arrow must be visible even before hover. */
+   {
+      int rim[3], face[3], screen[3], key[3], arrow[3];
+      pixel(16.5, 29, rim); pixel(18, 29, face);
+      pixel(22, 27, screen); pixel(28, 27.5, key); pixel(41, 29, arrow);
+      CHECK(rim[0] > face[0] + 30 && arrow[0] > face[0] + 50, "missing button outline or dropdown arrow");
+      CHECK(screen[0] > face[0] + 100 && screen[0] > key[0] + 100, "missing display or Option mark");
+   }
    click(200, 7);
    right(200, 7);
    CHECK(!menus && listOn() < 0, "the old size label still opens a menu");
@@ -2133,9 +2140,10 @@ int main(int argc, char **argv) {
    ndirty = 0;
    hover(600, 3);
    CHECK(redrawn(menuX, menuY) && rectHash(strip) == idleMenu, "the display button stays lit");
-   hover(menuX, menuY);
+   hover(41, 29);   /* the arrow and display are one button */
+   CHECK(rectHash(strip) == hotMenu, "hovering the arrow does not light the whole button");
    open = ^{ CHECK(rectHash(strip) == hotMenu, "the display button dimmed while open"); };
-   mouse(NSEventTypeLeftMouseDown, menuX, menuY, 0, 1);   /* the menu takes the mouseUp */
+   mouse(NSEventTypeLeftMouseDown, 41, 29, 0, 1);   /* the menu takes the mouseUp */
    open = nil;
    CHECK(rectHash(strip) == idleMenu, "the display button stays lit when its menu closes");
    CHECK(menus == 1 && menu.numberOfItems == 9 && !menu.autoenablesItems && menu.itemArray[5].isSeparatorItem, "%d menus, %ld lines", menus, (long)menu.numberOfItems);

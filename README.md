@@ -68,9 +68,9 @@ input effects and machine changes can sound different. The plug-in also reports 
 
 ## Controls
 
-- **Main menu.** Click the little display with **⌥** inside it, to the left of
-  the machine selector. It opens the size presets, default size, precise values,
-  Extended Ranges, file and kit commands. Hover over the display to see the
+- **Main menu.** Click the **⌥** display or its dropdown arrow to the left of
+  the machine selector. Both open the size presets, default size, precise values,
+  Extended Ranges, file and kit commands. Hover over the button to see the
   current zoom. The version above it is just a label.
 - **ON/OFF dials.** Drag up or scroll up for ON, down for OFF. Double-click
   the dial to reset it, or double-click the value to type `ON` or `OFF`.

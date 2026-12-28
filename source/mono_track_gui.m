@@ -2479,25 +2479,37 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
 }
 - (void)drawMenuButton:(const Ctl *)c {
    const BOOL hot = c - _c == _hover;
-   const CGFloat x = NSMidX(c->r), y = NSMidY(c->r) - 2;
-   NSColor *ink = hot ? C(VALUE, 1) : C(MUTED, 1);
-   if (hot) fillRound(c->r, 5, C(VALUE, 0.13));
-   strokeRound(NSMakeRect(x - 12, y - 8, 24, 16), 3, 1.5, ink);
-   fillRound(NSMakeRect(x - 1, y + 7, 2, 4), 0.5, ink);
-   fillRound(NSMakeRect(x - 6, y + 10, 12, 1.5), 0.75, ink);
-   /* Option key, drawn as two strokes so its weight scales with the screen. */
+   fillRound(c->r, 5, C(VALUE, hot ? 0.20 : 0.07));
+   strokeRound(c->r, 5, 1, hot ? C(VALUE, 0.9) : C(MUTED, 0.8));
+
+   const CGFloat x = NSMidX(c->r) - 4, y = NSMidY(c->r) - 1.5;
+   NSColor *ink = C(VALUE, hot ? 1 : 0.87);
+   fillRound(NSMakeRect(x - 8, y - 5.5, 16, 11), 2, ink);
+   fillRound(NSMakeRect(x - 1, y + 5, 2, 3), 0.5, ink);
+   fillRound(NSMakeRect(x - 4.5, y + 7.25, 9, 1.25), 0.625, ink);
+
+   /* Centre a seven-point Option mark inside the display. */
+   const CGFloat s = 7.0 / 8.0;
    NSBezierPath *key = [NSBezierPath bezierPath];
-   [key moveToPoint:NSMakePoint(x - 6, y - 3.5)];
-   [key lineToPoint:NSMakePoint(x - 2.5, y - 3.5)];
-   [key lineToPoint:NSMakePoint(x + 2, y + 3.5)];
-   [key lineToPoint:NSMakePoint(x + 6, y + 3.5)];
-   [key moveToPoint:NSMakePoint(x + 1.5, y - 3.5)];
-   [key lineToPoint:NSMakePoint(x + 6, y - 3.5)];
-   key.lineWidth = 1.65;
+   [key moveToPoint:NSMakePoint(x - 4 * s, y - 2.25 * s)];
+   [key lineToPoint:NSMakePoint(x - 1.75 * s, y - 2.25 * s)];
+   [key lineToPoint:NSMakePoint(x + 1.5 * s, y + 2.25 * s)];
+   [key lineToPoint:NSMakePoint(x + 4 * s, y + 2.25 * s)];
+   [key moveToPoint:NSMakePoint(x + s, y - 2.25 * s)];
+   [key lineToPoint:NSMakePoint(x + 4 * s, y - 2.25 * s)];
+   key.lineWidth = 1.25;
    key.lineJoinStyle = NSLineJoinStyleRound;
    key.lineCapStyle = NSLineCapStyleRound;
-   [(hot ? ink : C(TEXT, 1)) setStroke];
+   [C(DARK, 1) setStroke];
    [key stroke];
+
+   NSBezierPath *arrow = [NSBezierPath bezierPath];
+   [arrow moveToPoint:NSMakePoint(x + 10, y)];
+   [arrow lineToPoint:NSMakePoint(x + 15.5, y)];
+   [arrow lineToPoint:NSMakePoint(x + 12.75, y + 4)];
+   [arrow closePath];
+   [(hot ? ink : C(MUTED, 1)) setFill];
+   [arrow fill];
 }
 /* The main menu opens under the display button. The first group controls the editor size. */
 - (void)openMenu:(const Ctl *)c {
