@@ -48,11 +48,17 @@ static bool from_utf16(char dst[512], const TChar *src) {
    return false;
 }
 
+#include "units.h"
+
 static bool index_controls(Instrument *s) {
+   s->unit_count = 1;
+   s->units[0] = (Group){-1,MT_NAME};
+   s->selected = 0;
    s->controls = (int)s->params->count(s->p);
    for (int i = 0; i < s->controls; ++i) {
       clap_param_info_t info;
       if (!s->params->get_info(s->p, i, &info) || info.id >= V_MIDI || info.max_value <= info.min_value) return false;
+      if (unit_path(s,info.module,true) < 0) return false;
       Control *c = &s->control[info.id];
       c->lo = info.min_value;
       c->hi = info.max_value;
@@ -81,7 +87,7 @@ static Result VCALL param_info(void *self, int32_t i, ParameterInfo *out) {
       out->id = V_MIDI + j;
       out->stepCount = (int)s->control[out->id].hi;
       out->defaultNormalizedValue = j < 16 ? 8192.0 / 16383 : 0;
-      out->flags = V_PARAM(IsHidden);
+      out->flags = V_PARAM(IsHidden) | V_PARAM(IsReadOnly);
       char name[64];
       static const char *const kind[] = {"Pitch Bend", "CC 1", "CC 2", "CC 3"};
       snprintf(name, sizeof name, "MIDI %d %s", 1 + j % 16, kind[j / 16]);
@@ -90,12 +96,15 @@ static Result VCALL param_info(void *self, int32_t i, ParameterInfo *out) {
       clap_param_info_t info;
       if (!s->params->get_info(s->p, i, &info)) return NO;
       out->id = info.id;
+      /* Older projects can put Extended Ranges on the first ID bank. */
+      out->unitId = unit_path(s,info.module,false);
+      if (out->unitId < 0) return NO;
       Control *c = &s->control[info.id];
       to_utf16(out->title, info.name);
       out->stepCount = c->stepped ? (int)(c->hi - c->lo) : 0;
       out->defaultNormalizedValue = normalize(c, info.default_value);
-      if (info.flags & CLAP_PARAM_IS_AUTOMATABLE) out->flags |= V_PARAM(CanAutomate);
-      if (info.flags & CLAP_PARAM_IS_HIDDEN) out->flags |= V_PARAM(IsHidden);
+      if (info.flags & CLAP_PARAM_IS_HIDDEN) out->flags |= V_PARAM(IsHidden) | V_PARAM(IsReadOnly);
+      else if (info.flags & CLAP_PARAM_IS_AUTOMATABLE) out->flags |= V_PARAM(CanAutomate);
       if (info.flags & CLAP_PARAM_IS_ENUM) out->flags |= V_PARAM(IsList);
    }
    memcpy(out->shortTitle, out->title, sizeof out->title);

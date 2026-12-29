@@ -22,6 +22,8 @@ void mt_vst3_edits(const clap_plugin_t *, const clap_output_events_t *);
  * lanes carry pitch wheel and CC 1/2 on all channels, CC 3 on 1..6.
  * MIDI controller events arrive in parameter queues in VST3. */
 enum { V_MIDI = 4096, V_CC_COUNT = 16 * 3 + 6, V_IDS = V_MIDI + V_CC_COUNT };
+enum { V_UNITS = 256 };
+typedef struct { int32_t parent; char name[32]; } Group;
 typedef struct {
    double lo, hi;
    int index;                   /* one-based, zero means no such parameter */
@@ -75,6 +77,7 @@ struct Instrument {
    IAudioProcessor processor;
    IEditController controller;
    IMidiMapping mapping;
+   IUnitInfo groups;
    IProcessContextRequirements requirements;
    _Atomic uint32_t refs;
    clap_host_t host;
@@ -83,6 +86,8 @@ struct Instrument {
    const clap_plugin_state_t *state;
    const clap_plugin_params_t *params;
    int controls;
+   Group units[V_UNITS];
+   int unit_count, selected;
    Control control[V_IDS];
    _Atomic int midi[V_CC_COUNT];
    IComponentHandler *handler;

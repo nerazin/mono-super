@@ -149,6 +149,7 @@ static Result VCALL query(void *self, const UID iid, void **out) {
    else if (VST_IS(iid, IAudioProcessor)) *out = &s->processor;
    else if (VST_IS(iid, IEditController)) *out = &s->controller;
    else if (VST_IS(iid, IMidiMapping)) *out = &s->mapping;
+   else if (VST_IS(iid, IUnitInfo)) *out = &s->groups;
    else if (VST_IS(iid, IProcessContextRequirements)) *out = &s->requirements;
    else return UNSUPPORTED;
    retain(self);
@@ -161,6 +162,7 @@ static Result VCALL query(void *self, const UID iid, void **out) {
 INTERFACE(processor)
 INTERFACE(controller)
 INTERFACE(mapping)
+INTERFACE(groups)
 INTERFACE(requirements)
 #undef INTERFACE
 
@@ -174,6 +176,8 @@ static Result VCALL create_instance(void *self, const char *cid, const char *iid
       component_state, no_state, no_state, param_count, param_info, get_text, parse_text, to_plain, to_normal,
       get_normal, set_normal, handler_set, create_view};
    static Steinberg_Vst_IMidiMappingVtbl mapping = {mapping_query, mapping_retain, mapping_drop, cc_map};
+   static Steinberg_Vst_IUnitInfoVtbl units = {groups_query,groups_retain,groups_drop,group_count,group_info,
+      no_programs,no_list,no_program,no_attribute,no_pitches,no_pitch,selected_group,select_group,bus_group,no_unit_data};
    static Steinberg_Vst_IProcessContextRequirementsVtbl context = {requirements_query, requirements_retain, requirements_drop, requirements};
    if (!out) return INVALID;
    *out = NULL;
@@ -184,6 +188,7 @@ static Result VCALL create_instance(void *self, const char *cid, const char *iid
    s->processor.lpVtbl = &audio;
    s->controller.lpVtbl = &edit;
    s->mapping.lpVtbl = &mapping;
+   s->groups.lpVtbl = &units;
    s->requirements.lpVtbl = &context;
    atomic_init(&s->refs, 1);
    Result result = query(&s->component, iid, out);

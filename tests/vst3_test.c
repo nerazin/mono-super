@@ -51,6 +51,27 @@ static void compare_state(Pair *t) {
 }
 static void check_contract(Pair *t) {
    IEditController *e = t->edit;
+   IUnitInfo *groups = NULL;
+   CHECK(!e->lpVtbl->queryInterface(e,Steinberg_Vst_IUnitInfo_iid,(void **)&groups) && groups,"automation groups");
+   int n = groups->lpVtbl->getUnitCount(groups);
+   CHECK(n > 1 && n <= 256,"unit count %d",n);
+   char paths[256][128] = {{0}};
+   for (int i = 0; i < n; ++i) {
+      UnitInfo g;
+      CHECK(!groups->lpVtbl->getUnitInfo(groups,i,&g) && g.id == i && g.name[0] &&
+            (i ? g.parentUnitId >= 0 && g.parentUnitId < i : g.parentUnitId == -1),"unit %d",i);
+      if (!i) continue;
+      size_t used = strlen(paths[g.parentUnitId]);
+      if (used) {
+         memcpy(paths[i],paths[g.parentUnitId],used);
+         paths[i][used++] = '/';
+      }
+      for (int j = 0; g.name[j]; ++j) {
+         CHECK(used < sizeof paths[i]-1 && g.name[j] < 128,"unit path %d",i);
+         paths[i][used++] = (char)g.name[j];
+      }
+   }
+   groups->lpVtbl->release(groups);
    const double invalid[] = {-1, 0, 999.99, 1536001, INFINITY, NAN};
    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
       ProcessSetup setup = {0, V_F32, BLOCK, invalid[i]};
@@ -63,6 +84,9 @@ static void check_contract(Pair *t) {
       clap_param_info_t ci;
       ParameterInfo vi;
       CHECK(t->params->get_info(t->p, i, &ci) && !e->lpVtbl->getParameterInfo(e, (int)i, &vi) && vi.id == ci.id, "id %u", i);
+      CHECK(vi.unitId > 0 && vi.unitId < n && !strcmp(paths[vi.unitId],ci.module),"unit of id %u",vi.id);
+      if (vi.flags & V_PARAM(IsHidden))
+         CHECK((vi.flags & V_PARAM(IsReadOnly)) && !(vi.flags & V_PARAM(CanAutomate)),"hidden id %u",vi.id);
       CHECK(e->lpVtbl->normalizedParamToPlain(e, vi.id, 0) == ci.min_value &&
             e->lpVtbl->normalizedParamToPlain(e, vi.id, 1) == ci.max_value, "bounds id %u", vi.id);
       double v = e->lpVtbl->getParamNormalized(e, vi.id), plain;
