@@ -6,6 +6,9 @@
 #include "settings.h"
 #include "../source/vst3/api.h"
 #include "../source/mono_version.h"
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "%s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
 typedef struct {
    const clap_plugin_entry_t *entry;
@@ -18,6 +21,9 @@ typedef struct {
    IAudioProcessor *proc;
    IMidiMapping *map;
    bool (*leave)(void);
+#if defined(__APPLE__)
+   CFBundleRef bundle;
+#endif
 } Pair;
 static void idle(const clap_host_t *h) { (void)h; }
 static const void *no_extension(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }
@@ -40,14 +46,17 @@ static Pair open_pair_with_context(const char *clap, const char *vst3, FUnknown 
    bool (*enter)(void) = module_symbol(b, "InitDll");
    t.leave = module_symbol(b, "ExitDll");
    CHECK(enter && enter() && t.leave, "DLL entry");
-#else
-#if defined(__APPLE__)
-   bool (*enter)(void *) = module_symbol(b, "bundleEntry");
+#elif defined(__APPLE__)
+   bool (*enter)(CFBundleRef) = module_symbol(b, "bundleEntry");
    t.leave = module_symbol(b, "bundleExit");
+   CFURLRef path = CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8 *)vst3,(CFIndex)strlen(vst3),true);
+   CHECK(path,"VST3 bundle path");
+   t.bundle = CFBundleCreate(NULL,path);
+   CFRelease(path);
+   CHECK(enter && t.bundle && enter(t.bundle) && t.leave, "VST3 bundle entry");
 #else
    bool (*enter)(void *) = module_symbol(b, "ModuleEntry");
    t.leave = module_symbol(b, "ModuleExit");
-#endif
    CHECK(enter && enter(b) && t.leave, "VST3 entry");
 #endif
    IPluginFactory *(VCALL *factory)(void) = module_symbol(b, "GetPluginFactory");
@@ -86,4 +95,7 @@ static void close_pair(Pair *t) {
    CHECK(!t->c->lpVtbl->terminate(t->c) && !t->c->lpVtbl->release(t->c), "terminate");
    t->f->lpVtbl->release(t->f);
    CHECK(t->leave(), "VST3 module exit");
+#if defined(__APPLE__)
+   CFRelease(t->bundle);
+#endif
 }

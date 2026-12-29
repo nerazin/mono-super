@@ -103,10 +103,13 @@ jobs:
             mkdir -p build/verify-screens
             MONO_CAPTURE_DIR=build/verify-screens xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' build/ci/tests/editor_test "${modules[@]}"
             cmp build/verify-screens/clap-125.png build/verify-screens/vst3-125.png
+            cmp build/verify-screens/clap-125-compact.png build/verify-screens/vst3-125-compact.png
           elif [[ "$RUNNER_OS" == Windows ]]; then
             mkdir -p build/verify-screens
             MONO_CAPTURE_DIR=build/verify-screens build/ci/tests/editor_test "${modules[@]}"
             build/ci/tests/win_display_test build/verify-screens/{clap,vst3}-125.bmp
+            python -c 'import filecmp, sys; sys.exit(not filecmp.cmp(*sys.argv[1:], shallow=False))' \
+              build/verify-screens/{clap,vst3}-125-compact.bmp
           else
             build/ci/tests/editor_test "${modules[@]}"
           fi
@@ -120,6 +123,13 @@ jobs:
             arch -x86_64 build/ci/tests/editor_test "${modules[@]}"
             MONO_GUI_JOBS=2 sh tests/check.sh "${modules[0]}"
           fi
+
+      - name: Test Intel host interfaces with ASan and UBSan
+        if: runner.os == 'macOS'
+        run: |
+          cmake -S . -B build/intel -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DMONO_SANITIZE=ON
+          cmake --build build/intel --parallel 3 --target clap vst3 vst3_test editor_test
+          ctest --test-dir build/intel --output-on-failure --parallel 2 -R '^(vst3_test|editor_test)$'
 
       - name: Run clap-validator, Steinberg VST3 tests and pluginval
         shell: bash
