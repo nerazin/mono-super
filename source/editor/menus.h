@@ -146,7 +146,7 @@ static void drawPopup(View *v) {
       return;
    }
    if (d->mode == D_MENU) {
-      const int now = percent(v->width);
+      const int now = percent(mt_ui_logical_width(v->p));
       for (int k = 50; k <= 150; k += 25) {
          snprintf(line,sizeof line,"%d%%",k);
          menuItem(v,&p,line,A_SIZE,k,now == k);

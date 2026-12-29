@@ -12,13 +12,34 @@ int main(int argc, char **argv) { return editor_test(argc,argv); }
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static HWND parent;
+static DPI_AWARENESS_CONTEXT caller;
 void *parent_open(void) {
+   /* Some DAWs ask for a per-monitor child from a 96-DPI thread. */
+   caller = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+   DPI_AWARENESS_CONTEXT prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
    parent = CreateWindowExW(0,L"STATIC",L"",WS_POPUP,-6000,-6000,1368,552,NULL,NULL,NULL,NULL);
    if (parent) ShowWindow(parent,SW_SHOWNOACTIVATE);
+   if (!caller || !prior || !SetThreadDpiAwarenessContext(prior)) abort();
    return parent;
 }
-void parent_close(void) { DestroyWindow(parent); parent = NULL; }
+void parent_close(void) {
+   DestroyWindow(parent);
+   parent = NULL;
+   if (!SetThreadDpiAwarenessContext(caller)) abort();
+}
 static HWND child(void) { return GetWindow(parent,GW_CHILD); }
+void parent_size(int w, int h) {
+   DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
+   if (!SetWindowPos(parent,NULL,0,0,w,h,SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) abort();
+   SetThreadDpiAwarenessContext(prev);
+}
+bool child_size(int w, int h) {
+   HWND hwin = child();
+   RECT r;
+   return hwin && AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwin),GetWindowDpiAwarenessContext(parent))
+          && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),DPI_AWARENESS_CONTEXT_UNAWARE)
+          && GetClientRect(hwin,&r) && r.right == w && r.bottom == h;
+}
 int child_count(void) {
    int n = 0;
    for (HWND h = child(); h; h = GetWindow(h,GW_HWNDNEXT)) ++n;
@@ -111,6 +132,11 @@ void *parent_open(void) {
    return (void *)(uintptr_t)parent;
 }
 void parent_close(void) { XDestroyWindow(display,parent); XCloseDisplay(display); }
+void parent_size(int w, int h) { XResizeWindow(display,parent,w,h); XSync(display,False); }
+bool child_size(int w, int h) {
+   XWindowAttributes attr;
+   return child_count() == 1 && XGetWindowAttributes(display,current,&attr) && attr.width == w && attr.height == h;
+}
 int child_count(void) {
    unsigned n = 0;
    Window root, par, *list = NULL;

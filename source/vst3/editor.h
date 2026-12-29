@@ -104,6 +104,19 @@ static Result VCALL handler_set(void *self, IComponentHandler *h) {
 
 static uint32_t VCALL view_retain(void *self) { return atomic_fetch_add(&((Editor *)self)->refs, 1) + 1; }
 static Result VCALL frame_set(void *self, IPlugFrame *frame);
+static bool ensure_gui(Editor *e) {
+   Instrument *s = e->s;
+   if (!s->p) return false;
+   if (e->created) return true;
+   bool floating = false;
+   const char *api = NULL;
+   if (!s->gui->get_preferred_api(s->p,&api,&floating) || floating || !s->gui->create(s->p,api,false)) return false;
+   e->created = true;
+#if !defined(__APPLE__)
+   if (e->scale) s->gui->set_scale(s->p,e->scale);
+#endif
+   return true;
+}
 static uint32_t VCALL view_drop(void *self) {
    Editor *e = self;
    uint32_t refs = atomic_fetch_sub(&e->refs, 1) - 1;
@@ -111,7 +124,7 @@ static uint32_t VCALL view_drop(void *self) {
       Instrument *s = e->s;
       if (e->attached) detach(e);
       frame_set(e, NULL);
-      if (s->p && s->editor == e) s->gui->destroy(s->p);
+      if (e->created && s->p && s->editor == e) s->gui->destroy(s->p);
       s->editor = NULL;
       drop(&s->component);
       free(e);
@@ -121,11 +134,28 @@ static uint32_t VCALL view_drop(void *self) {
 static Result VCALL view_query(void *self, const UID iid, void **out) {
    if (!out) return INVALID;
    *out = NULL;
-   if (!iid || (!UID_IS(iid, FUnknown) && !UID_IS(iid, IPlugView))) return UNSUPPORTED;
+   if (!iid) return UNSUPPORTED;
+   if (UID_IS(iid, FUnknown) || UID_IS(iid, IPlugView)) *out = self;
+#if !defined(__APPLE__)
+   else if (UID_IS(iid,IPlugViewContentScaleSupport)) *out = &((Editor *)self)->density;
+#endif
+   else return UNSUPPORTED;
    view_retain(self);
-   *out = self;
    return OK;
 }
+#if !defined(__APPLE__)
+static uint32_t VCALL density_add(void *ptr) { return view_retain(OWNER(Editor,ptr,density)); }
+static uint32_t VCALL density_drop(void *ptr) { return view_drop(OWNER(Editor,ptr,density)); }
+static Result VCALL density_query(void *ptr, const UID iid, void **out) {
+   return view_query(OWNER(Editor,ptr,density),iid,out);
+}
+static Result VCALL density_set(void *ptr, float factor) {
+   Editor *e = OWNER(Editor,ptr,density);
+   if (!ensure_gui(e) || !e->s->gui->set_scale(e->s->p,factor)) return NO;
+   e->scale = factor;
+   return OK;
+}
+#endif
 
 /* The audio thread only sets flags. Rebuilds and host gestures are
  * dispatched by the UI run loop. Windows timers use a private message
@@ -228,7 +258,7 @@ static Result VCALL platform(void *self, const char *type) { (void)self; return 
 static Result VCALL attach(void *self, void *parent, const char *type) {
    Editor *e = self;
    Instrument *s = e->s;
-   if (!s->p || e->attached || !parent || platform(self, type) != OK) return NO;
+   if (e->attached || !parent || platform(self, type) != OK || !ensure_gui(e)) return NO;
    const char *api = NULL;
    bool floating = false;
    if (!s->gui->get_preferred_api(s->p, &api, &floating)) return NO;
@@ -239,7 +269,12 @@ static Result VCALL attach(void *self, void *parent, const char *type) {
    w.ptr = parent;
 #endif
    if (!start_clock(s)) return NO;
-   if (!s->gui->set_parent(s->p, &w) || !s->gui->show(s->p)) { stop_clock(s); return NO; }
+   if (!s->gui->set_parent(s->p, &w) || !s->gui->show(s->p)) {
+      stop_clock(s);
+      s->gui->destroy(s->p);
+      e->created = false;
+      return NO;
+   }
    e->attached = true;
    return OK;
 }
@@ -250,24 +285,22 @@ static Result VCALL detach(void *self) {
    e->attached = false;
    stop_clock(s);
    s->gui->hide(s->p);
-   /* Hosts may reattach the same view to a different native parent. */
+   /* Recreate lazily if the host reuses this view with another parent. */
    s->gui->destroy(s->p);
+   e->created = false;
    dispatch(s);
-   const char *api = NULL;
-   bool floating = false;
-   if (!s->gui->get_preferred_api(s->p, &api, &floating) || !s->gui->create(s->p, api, false)) return NO;
    return OK;
 }
 static Result VCALL size_get(void *self, ViewRect *r) {
    Instrument *s = ((Editor *)self)->s;
    uint32_t w, h;
-   if (!r || !s->p || !s->gui->get_size(s->p, &w, &h)) return NO;
+   if (!r || !ensure_gui(self) || !s->gui->get_size(s->p, &w, &h)) return NO;
    *r = (ViewRect){0, 0, (int32_t)w, (int32_t)h};
    return OK;
 }
 static Result VCALL size_check(void *self, ViewRect *r) {
    Instrument *s = ((Editor *)self)->s;
-   if (!r || !s->p || r->right <= r->left || r->bottom <= r->top) return INVALID;
+   if (!r || r->right <= r->left || r->bottom <= r->top || !ensure_gui(self)) return INVALID;
    uint32_t w = (uint32_t)r->right - (uint32_t)r->left, h = (uint32_t)r->bottom - (uint32_t)r->top;
    if (!s->gui->adjust_size(s->p, &w, &h) || r->left > INT32_MAX - (int32_t)w || r->top > INT32_MAX - (int32_t)h) return NO;
    r->right = r->left + (int32_t)w;
@@ -276,7 +309,7 @@ static Result VCALL size_check(void *self, ViewRect *r) {
 }
 static Result VCALL size_set(void *self, ViewRect *r) {
    Instrument *s = ((Editor *)self)->s;
-   if (!r || !s->p || r->right <= r->left || r->bottom <= r->top) return INVALID;
+   if (!r || r->right <= r->left || r->bottom <= r->top || !ensure_gui(self)) return INVALID;
    return s->gui->set_size(s->p, (uint32_t)r->right - (uint32_t)r->left, (uint32_t)r->bottom - (uint32_t)r->top) ? OK : NO;
 }
 static Result VCALL can_resize(void *self) { (void)self; return OK; }
@@ -291,16 +324,18 @@ static IPlugView *VCALL create_view(void *self, const char *name) {
                                          size_get, size_set, focus_view, frame_set, can_resize, size_check};
    Instrument *s = CONTROLLER(self);
    if (!s->p || s->editor || !name || strcmp(name, "editor")) return NULL;
-   bool floating = false;
-   const char *api = NULL;
    Editor *e = calloc(1, sizeof *e);
    if (!e) return NULL;
-   dispatch(s);
-   if (!s->gui->get_preferred_api(s->p, &api, &floating) || floating || !s->gui->create(s->p, api, false)) { free(e); return NULL; }
    e->view.lpVtbl = &vt;
+#if !defined(__APPLE__)
+   static Steinberg_IPlugViewContentScaleSupportVtbl scale = {density_query, density_add, density_drop, density_set};
+   e->density.lpVtbl = &scale;
+#endif
    atomic_init(&e->refs, 1);
    e->s = s;
    s->editor = e;
    retain(&s->component);
+   dispatch(s);
+   if (!ensure_gui(e)) { view_drop(e); return NULL; }
    return &e->view;
 }

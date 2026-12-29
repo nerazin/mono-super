@@ -2,6 +2,7 @@
  * to this view and are released before the module unloads.
  * SPDX-License-Identifier: GPL-3.0-only */
 #include <objidl.h>
+#include "win_surface.h"
 #define Rect GdiRect
 #define Point GdiPoint
 #include <gdiplus/gdiplus.h>
@@ -19,6 +20,10 @@ struct Platform {
    GpStringFormat *format[3];
    bool tracking;
    WCHAR surrogate;
+   UINT dpi;
+   PixelBuffer buffer;
+   Presenter presenter;
+   double checkMonitor, retry;
 };
 static double seconds(void) {
    LARGE_INTEGER ticks, hz;
@@ -97,28 +102,52 @@ static void drawText(Canvas *c, const char *s, Rect r, double size, Weight w, In
    GdipDrawString(p->graphics,text,count-1,*font,&box,p->format[align],brush);
    GdipDeleteBrush(brush);
 }
-static void repaint(View *v, HDC dest) {
+static bool paintBuffer(View *v, PixelExtent size) {
    Platform *p = v->platform;
-   HDC mem = CreateCompatibleDC(dest);
-   HBITMAP buffer = CreateCompatibleBitmap(dest,v->width,v->height);
-   if (mem && buffer) {
-      HGDIOBJ last = SelectObject(mem,buffer);
-      if (GdipCreateFromHDC(mem,&p->graphics) == Ok) {
-         GdipSetPageUnit(p->graphics,UnitPixel);
-         GdipSetSmoothingMode(p->graphics,SmoothingModeAntiAlias);
-         GdipSetTextRenderingHint(p->graphics,TextRenderingHintAntiAlias);
-         GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeHalf);
-         GdipScaleWorldTransform(p->graphics,(REAL)v->width/MT_GUI_W,(REAL)v->height/MT_GUI_H,MatrixOrderPrepend);
-         Canvas c = {.native = p};
-         drawEditor(v,&c);
-         GdipDeleteGraphics(p->graphics);
-         p->graphics = NULL;
-         BitBlt(dest,0,0,v->width,v->height,mem,0,0,SRCCOPY);
+   if (!prepareBuffer(&p->buffer,size) || GdipCreateFromHDC(p->buffer.dc,&p->graphics) != Ok) return false;
+   GdipSetPageUnit(p->graphics,UnitPixel);
+   GdipSetSmoothingMode(p->graphics,SmoothingModeAntiAlias);
+   GdipSetTextRenderingHint(p->graphics,TextRenderingHintAntiAliasGridFit);
+   GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeHalf);
+   GdipScaleWorldTransform(p->graphics,(REAL)size.w/MT_GUI_W,(REAL)size.h/MT_GUI_H,MatrixOrderPrepend);
+   Canvas c = {.native = p};
+   drawEditor(v,&c);
+   GdipDeleteGraphics(p->graphics);
+   p->graphics = NULL;
+   return true;
+}
+static void repaint(View *v, HDC dest, bool print) {
+   Platform *p = v->platform;
+   PixelExtent client = {v->width,v->height};
+   if (!print) {
+      PixelExtent size = measureDisplay(p->window,client);
+      if (samePixels(client,size)) {
+         if (p->presenter.device) closePresenter(&p->presenter);
+         p->retry = 0;
+      } else if (seconds() >= p->retry) {
+         bool ready = p->presenter.device ||
+                      openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_HARDWARE) ||
+                      openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_WARP);
+         if (ready && paintBuffer(v,size) && uploadPixels(&p->presenter,client,&p->buffer)) return;
+         closePresenter(&p->presenter);
+         p->retry = seconds() + 5;
       }
-      SelectObject(mem,last);
    }
-   if (buffer) DeleteObject(buffer);
-   if (mem) DeleteDC(mem);
+   if (paintBuffer(v,client)) BitBlt(dest,0,0,client.w,client.h,p->buffer.dc,0,0,SRCCOPY);
+}
+static void checkMonitor(View *v) {
+   Platform *p = v->platform;
+   double now = seconds();
+   if (now < p->checkMonitor) return;
+   p->checkMonitor = now + 0.25;
+   UINT dpi = GetDpiForWindow(p->window);
+   if (dpi && dpi != p->dpi) {
+      p->dpi = dpi;
+      mt_ui_monitor_scale(v->p,dpi/96.0);
+   }
+   /* A DPI-unaware child can move between monitors and remain at 96. */
+   PixelExtent size = measureDisplay(p->window,(PixelExtent){v->width,v->height});
+   if (!samePixels(size,p->buffer.pixels) && now >= p->retry) v->dirty = true;
 }
 static unsigned modifiers(void) {
    return (GetKeyState(VK_CONTROL) < 0 ? KEY_CTRL : 0) | (GetKeyState(VK_SHIFT) < 0 ? KEY_SHIFT : 0) |
@@ -171,13 +200,18 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
    case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd,&ps);
-      if (v->visible) repaint(v,dc);
+      if (v->visible) repaint(v,dc,false);
       EndPaint(hwnd,&ps);
       return 0;
    }
-   case WM_PRINTCLIENT: if (v->visible && w) repaint(v,(HDC)w); return 0;
+   case WM_PRINTCLIENT: if (v->visible && w) repaint(v,(HDC)w,true); return 0;
+   case WM_DPICHANGED: case WM_DPICHANGED_AFTERPARENT: case WM_DISPLAYCHANGE:
+      p->checkMonitor = p->retry = 0;
+      v->dirty = true;
+      break;
    case WM_TIMER:
       if (!v->visible || w != 1) return 0;
+      checkMonitor(v);
       ui_tick(v);
       break;
    case WM_SETFOCUS: case WM_KILLFOCUS: focusChanged(v,msg == WM_SETFOCUS); break;
@@ -224,7 +258,11 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 }
 static void platformResize(View *v) {
    HWND h = v->platform->window;
-   if (h) SetWindowPos(h,NULL,0,0,(int)v->width,(int)v->height,SWP_NOACTIVATE | SWP_NOZORDER);
+   if (!h) return;
+   DPI_AWARENESS_CONTEXT previous = enterWindowDpi(h);
+   SetWindowPos(h,NULL,0,0,(int)v->width,(int)v->height,SWP_NOACTIVATE | SWP_NOZORDER);
+   InvalidateRect(h,NULL,FALSE);
+   leaveWindowDpi(previous);
 }
 static void platformVisible(View *v, bool show) {
    HWND h = v->platform->window;
@@ -235,6 +273,8 @@ static void platformVisible(View *v, bool show) {
 static void platformClose(View *v) {
    Platform *p = v->platform;
    if (!p) return;
+   closePresenter(&p->presenter);
+   discardBuffer(&p->buffer);
    if (p->window) {
       KillTimer(p->window,1);
       SetWindowLongPtrW(p->window,GWLP_USERDATA,0);
@@ -275,8 +315,12 @@ bool mt_gui_set_parent(void *gui, void *parent) {
    WNDCLASSEXW wc = {.cbSize = sizeof wc, .style = CS_DBLCLKS, .lpfnWndProc = editorProc,
                      .hInstance = p->module, .hCursor = LoadCursorW(NULL,IDC_ARROW), .lpszClassName = p->className};
    p->atom = RegisterClassExW(&wc);
-   if (!p->atom || !CreateWindowExW(0,p->className,title,WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                                     0,0,v->width,v->height,parent,NULL,p->module,v)) goto fail;
+   if (!p->atom) goto fail;
+   DPI_AWARENESS_CONTEXT previous = enterWindowDpi((HWND)parent);
+   HWND child = CreateWindowExW(0,p->className,title,WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                 0,0,v->width,v->height,parent,NULL,p->module,v);
+   leaveWindowDpi(previous);
+   if (!child) goto fail;
    if (!SetTimer(p->window,1,16,NULL)) goto fail;
    if (v->visible) platformVisible(v,true);
    return true;

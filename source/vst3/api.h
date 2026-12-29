@@ -31,6 +31,7 @@ BASE_TYPE(PFactoryInfo);
 BASE_TYPE(IPluginFactory);
 BASE_TYPE(IPluginFactory2);
 BASE_TYPE(IPlugView);
+BASE_TYPE(IPlugViewContentScaleSupport);
 BASE_TYPE(IPlugFrame);
 BASE_TYPE(ViewRect);
 BASE_TYPE(Linux_ITimerHandler);

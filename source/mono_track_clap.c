@@ -299,6 +299,8 @@ typedef struct Plugin {
    MtUi ui;
    void *gui;
    uint32_t gui_w, gui_h;             /* 0 until the editor is sized: it then opens at the default size */
+   double gui_scale;                  /* host pixels per logical pixel, zero before the first scale call */
+   bool gui_parented, host_scale, scaling;
    bool gui_opened;                   /* a state loaded from now on leaves the size alone */
    bool keys_off;                     /* KEYBOARD CAPTURE starts off in the editor, as DEFAULT kept it */
    /* audio thread */
@@ -2343,6 +2345,11 @@ static void gui_fit(double width, uint32_t *w, uint32_t *h) {
    *w = (uint32_t)lround(clamp(width, MT_GUI_W * 0.5, MT_GUI_W * 2.0));
    *h = *w * MT_GUI_H / MT_GUI_W;
 }
+static double gui_factor(const Plugin *s) { return s->gui_scale > 0 ? s->gui_scale : 1; }
+uint32_t mt_ui_logical_width(const clap_plugin_t *p) {
+   const Plugin *s = p->plugin_data;
+   return (uint32_t)lround(s->gui_w / gui_factor(s));
+}
 /* Whether versions before 11 hold it: trigs as theirs were (FILT, LFO and trigless together), no AMP, NOTE OFF, pitch or chord. */
 static bool pat_old(const MtPattern *q) {
    const uint64_t f = pat_mask(q, UI_FILT);
@@ -2452,7 +2459,7 @@ static bool state_write(const Plugin *s, const clap_ostream_t *st, uint32_t cont
    uint8_t *tail = buf + (many ? STATE_V10 - 4 : STATE_V6 - 2);
    if (s->gui_w && context != CLAP_STATE_CONTEXT_FOR_PRESET) {
       uint32_t w, h;
-      gui_fit(s->gui_w, &w, &h);
+      gui_fit(mt_ui_logical_width(&s->plugin), &w, &h);
       tail[0] = (uint8_t)w;
       tail[1] = (uint8_t)(w >> 8);
    }
@@ -2859,8 +2866,56 @@ static void gui_destroy(const clap_plugin_t *p) {
    Plugin *s = p->plugin_data;
    if (s->gui) mt_gui_destroy(s->gui);
    s->gui = NULL;
+   s->gui_parented = false;
+   if (s->gui_scale && s->gui_w) gui_fit(mt_ui_logical_width(p), &s->gui_w, &s->gui_h);
+   s->gui_scale = 0;
+   s->host_scale = false;
 }
-static bool gui_set_scale(const clap_plugin_t *p, double scale) { (void)p; (void)scale; return false; }   /* Cocoa works in points */
+/* Zoom belongs to the project. Display density belongs to the host window.
+ * Compute each new extent from the logical width, so moving back and forth
+ * between screens never compounds a previous display scale. */
+static void gui_fit_pixels(const Plugin *s, double width, uint32_t *w, uint32_t *h) {
+   const double f = gui_factor(s);
+   if (f == 1) { gui_fit(width, w, h); return; }
+   *w = (uint32_t)lround(clamp(width, MT_GUI_W * 0.5 * f, MT_GUI_W * 2.0 * f));
+   *h = (uint32_t)lround((double)*w * MT_GUI_H / MT_GUI_W);
+}
+static bool gui_apply_scale(const clap_plugin_t *p, double scale, bool host) {
+   Plugin *s = p->plugin_data;
+   if (!s->gui || s->scaling || !isfinite(scale) || scale < 0.5 || scale > 5) return false;
+   if (!host && s->host_scale) return false;
+   if (host) s->host_scale = true;
+   if (scale == gui_factor(s)) return true;
+   const double previous = s->gui_scale;
+   const uint32_t width = mt_ui_logical_width(p), old_w = s->gui_w, old_h = s->gui_h;
+   s->gui_scale = scale;
+   uint32_t w, h;
+   gui_fit_pixels(s, width * scale, &w, &h);
+   const clap_host_gui_t *hg = s->host->get_extension ? s->host->get_extension(s->host, CLAP_EXT_GUI) : NULL;
+   s->scaling = true;
+   /* Before attachment the host learns the new size through get_size.
+    * An attached host can call set_size synchronously with a constrained size. */
+   const bool ok = !s->gui_parented || (hg && hg->request_resize && hg->request_resize(s->host,w,h));
+   if (!ok) s->gui_scale = previous;
+   else if (s->gui && old_w == s->gui_w && old_h == s->gui_h) {
+      s->gui_w = w;
+      s->gui_h = h;
+      mt_gui_set_size(s->gui,w,h);
+   }
+   s->scaling = false;
+   return ok;
+}
+static bool gui_set_scale(const clap_plugin_t *p, double scale) {
+#if defined(__APPLE__)
+   (void)p; (void)scale;
+   return false;   /* Cocoa works in points. */
+#else
+   return gui_apply_scale(p,scale,true);
+#endif
+}
+#if defined(_WIN32)
+void mt_ui_monitor_scale(const clap_plugin_t *p, double scale) { gui_apply_scale(p,scale,false); }
+#endif
 static bool gui_get_size(const clap_plugin_t *p, uint32_t *w, uint32_t *h) { const Plugin *s = p->plugin_data; *w = s->gui_w; *h = s->gui_h; return s->gui_w > 0; }
 static bool gui_can_resize(const clap_plugin_t *p) { (void)p; return true; }
 static bool gui_hints(const clap_plugin_t *p, clap_gui_resize_hints_t *r) {
@@ -2873,22 +2928,22 @@ static bool gui_hints(const clap_plugin_t *p, clap_gui_resize_hints_t *r) {
 static bool gui_adjust(const clap_plugin_t *p, uint32_t *w, uint32_t *h) {
    Plugin *s = p->plugin_data;
    uint32_t fw, fh;
-   gui_fit(*w, &fw, &fh);
+   gui_fit_pixels(s, *w, &fw, &fh);
    if (fw == *w && fh == *h) return true;   /* Bitwig asks about each answer again, until one stays as it is */
    const int moved = s->gui ? mt_gui_dragged(s->gui, *w != s->gui_w, *h != s->gui_h) : 0;
    const double by_h = ceil((double)*h * MT_GUI_W / MT_GUI_H);   /* the width whose height is h exactly */
-   gui_fit(moved == 1 ? *w : moved == 2 ? by_h :
+   gui_fit_pixels(s, moved == 1 ? *w : moved == 2 ? by_h :
            moved == 3 ? ((double)*w * MT_GUI_W + (double)*h * MT_GUI_H) * MT_GUI_W / (MT_GUI_W * MT_GUI_W + MT_GUI_H * MT_GUI_H) : fmin(*w, by_h), w, h);
    return true;
 }
 static bool gui_set_size(const clap_plugin_t *p, uint32_t w, uint32_t h) {
    Plugin *s = p->plugin_data;
-   if (!s->gui) return false;
+   if (!s->gui || !w || !h || w > 16384 || h > 16384 || (uint64_t)w*h > 67108864) return false;
    const bool changed = w != s->gui_w || h != s->gui_h;
    s->gui_w = w;
    s->gui_h = h;
    mt_gui_set_size(s->gui, w, h);
-   if (changed) mt_gui_resized(s->gui);
+   if (changed && !s->scaling) mt_gui_resized(s->gui);
    return true;
 }
 bool mt_ui_resize(const clap_plugin_t *p, int percent) {
@@ -2896,7 +2951,7 @@ bool mt_ui_resize(const clap_plugin_t *p, int percent) {
    const clap_host_gui_t *hg = s->host->get_extension ? s->host->get_extension(s->host, CLAP_EXT_GUI) : NULL;
    const uint32_t w0 = s->gui_w, h0 = s->gui_h;
    uint32_t w, h;
-   gui_fit(MT_GUI_W * percent / 100.0, &w, &h);
+   gui_fit_pixels(s, MT_GUI_W * gui_factor(s) * percent / 100.0, &w, &h);
    if (!hg || !hg->request_resize || !hg->request_resize(s->host, w, h)) return false;
    if (s->gui_w == w0 && s->gui_h == h0) gui_set_size(p, w, h);   /* a host that accepts need not call set_size */
    return true;
@@ -2914,7 +2969,9 @@ static void *gui_parent(const clap_window_t *w) {
 static bool gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
    Plugin *s = p->plugin_data;
    void *parent = gui_parent(w);
-   return s->gui && parent && mt_gui_set_parent(s->gui, parent);
+   if (!s->gui || !parent || !mt_gui_set_parent(s->gui, parent)) return false;
+   s->gui_parented = true;
+   return true;
 }
 static bool gui_set_transient(const clap_plugin_t *p, const clap_window_t *w) { (void)p; (void)w; return false; }
 static void gui_suggest_title(const clap_plugin_t *p, const char *t) { (void)p; (void)t; }

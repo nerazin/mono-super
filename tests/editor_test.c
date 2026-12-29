@@ -9,7 +9,17 @@ static int refs, started, moved, ended, restarts;
 static uint32_t VCALL add(void *self) { (void)self; return ++refs; }
 static uint32_t VCALL drop(void *self) { (void)self; CHECK(refs > 0,"unbalanced host release"); return --refs; }
 static Result VCALL query(void *,const UID,void **);
-static Result VCALL resize(void *self, IPlugView *v, ViewRect *r) { (void)self; return v->lpVtbl->onSize(v,r); }
+static int resizes;
+static bool decline;
+static Result VCALL resize(void *self, IPlugView *v, ViewRect *r) {
+   (void)self;
+   ++resizes;
+   if (decline) return NO;
+#if !defined(__APPLE__)
+   parent_size(r->right,r->bottom);
+#endif
+   return v->lpVtbl->onSize(v,r);
+}
 static Result VCALL begin(void *self, ParamID id) { (void)self; if (id == LEVEL_ID) ++started; return OK; }
 static Result VCALL end(void *self, ParamID id) { (void)self; if (id == LEVEL_ID) ++ended; return OK; }
 static Result VCALL perform(void *self, ParamID id, double value) {
@@ -53,10 +63,26 @@ static bool kill_timer(const clap_host_t *h, clap_id id) {
    has_timer = false;
    return true;
 }
+#endif
+#ifndef __APPLE__
+static bool clap_resize(const clap_host_t *h, uint32_t w, uint32_t height) {
+   (void)h;
+   ++resizes;
+   if (decline) return false;
+   parent_size((int)w,(int)height);
+   /* Exercise both valid CLAP host responses. */
+   const clap_plugin_gui_t *g = pair.p->get_extension(pair.p,CLAP_EXT_GUI);
+   return resizes % 2 || g->set_size(pair.p,w,height);
+}
 static const void *extensions(const clap_host_t *h, const char *name) {
    (void)h;
+   static const clap_host_gui_t gui = {.request_resize = clap_resize};
+   if (!strcmp(name,CLAP_EXT_GUI)) return &gui;
+#ifdef __linux__
    static const clap_host_timer_support_t timers = {set_timer,kill_timer};
-   return !strcmp(name,CLAP_EXT_TIMER_SUPPORT) ? &timers : NULL;
+   if (!strcmp(name,CLAP_EXT_TIMER_SUPPORT)) return &timers;
+#endif
+   return NULL;
 }
 #endif
 static Result VCALL query(void *self, const UID id, void **out) {
@@ -91,6 +117,15 @@ static double read_value(ParamID id) {
    return val;
 }
 static void click(int x, int y) { parent_input(DOWN,x,y); parent_input(UP,x,y); pump(); }
+static void select_and_wait(int x, int y) {
+   /* The value changes on mouse-down. The new editor arrives later,
+    * with the VST3 parameter rescan, on the host's UI event loop. */
+   const int before = restarts;
+   click(x,y);
+   if (!vst) return;
+   for (int i = 0; i < 50 && restarts == before; ++i) pump();
+   CHECK(restarts > before,"no VST3 callback after selection at %d,%d",x,y);
+}
 static void capture(const char *stage) {
    char path[4096];
    const char *dir = getenv("MONO_CAPTURE_DIR");
@@ -98,6 +133,68 @@ static void capture(const char *stage) {
    parent_capture(dir ? path : NULL);
 }
 #ifndef __APPLE__
+static bool apply_scale(IPlugView *v, float scale) {
+   if (!v) {
+      const clap_plugin_gui_t *g = pair.p->get_extension(pair.p,CLAP_EXT_GUI);
+      return g->set_scale(pair.p,scale);
+   }
+   IPlugViewContentScaleSupport *dpi = NULL;
+   CHECK(!v->lpVtbl->queryInterface(v,Steinberg_IPlugViewContentScaleSupport_iid,(void **)&dpi) && dpi,"scale interface");
+   IPlugView *view = NULL;
+   CHECK(!dpi->lpVtbl->queryInterface(dpi,Steinberg_IPlugView_iid,(void **)&view) && view == v,"scale interface identity");
+   view->lpVtbl->release(view);
+   bool ok = dpi->lpVtbl->setContentScaleFactor(dpi,scale) == OK;
+   dpi->lpVtbl->release(dpi);
+   return ok;
+}
+static void check_size(IPlugView *v, int w, int h, bool attached) {
+   if (!v) {
+      const clap_plugin_gui_t *g = pair.p->get_extension(pair.p,CLAP_EXT_GUI);
+      uint32_t x = 0, y = 0;
+      CHECK(g->get_size(pair.p,&x,&y) && (int)x == w && (int)y == h,"CLAP size %u x %u expected %d x %d",x,y,w,h);
+      CHECK(g->adjust_size(pair.p,&x,&y) && (int)x == w && (int)y == h,"CLAP adjusted a valid size");
+   } else {
+      ViewRect r = {0};
+      CHECK(!v->lpVtbl->getSize(v,&r) && r.right == w && r.bottom == h,"VST3 size %d x %d expected %d x %d",r.right,r.bottom,w,h);
+      CHECK(!v->lpVtbl->checkSizeConstraint(v,&r) && r.right == w && r.bottom == h,"VST3 adjusted a valid size");
+   }
+   if (attached) {
+      pump();
+      CHECK(child_size(w,h),"native child size or DPI context mismatch at %d x %d",w,h);
+   }
+}
+static void initial_density(IPlugView *v) {
+   int before = resizes;
+   CHECK(!apply_scale(v,0) && !apply_scale(v,NAN) && !apply_scale(v,INFINITY),"invalid display density");
+   CHECK(apply_scale(v,1.25f),"125%% before attachment");
+   check_size(v,1710,690,false);
+   CHECK(resizes == before,"resize request without a parent");
+   parent_size(1710,690);
+}
+static void check_density(IPlugView *v) {
+   check_size(v,1710,690,true);
+   capture("125");
+   const int before = resizes;
+   CHECK(apply_scale(v,1.25f) && resizes == before,"redundant host resize");
+   decline = true;
+   CHECK(!apply_scale(v,2),"host declined a scale change");
+   decline = false;
+   check_size(v,1710,690,true);
+   const int factors[] = {100,150,175,200,125,100};
+   for (size_t i = 0; i < sizeof factors / sizeof *factors; ++i) {
+      const int percent = factors[i], n = resizes;
+      CHECK(apply_scale(v,percent/100.f) && resizes == n + 1,"change to %d%%",percent);
+      check_size(v,1368*percent/100,552*percent/100,true);
+      if (percent == 125) {
+         select_and_wait(236,453);
+         CHECK(read_value(EDIT_ID) == 1,"scaled track 2 click");
+         check_size(v,1710,690,true);
+         select_and_wait(55,453);
+         CHECK(read_value(EDIT_ID) == 0,"scaled track 1 click");
+         check_size(v,1710,690,true);
+      }
+   }
+}
 static void file_round_trip(void) {
    char path[4352];
    snprintf(path,sizeof path,"%s/Mono Super Kit.syx",test_home);
@@ -124,7 +221,10 @@ static void exercise(void) {
    parent_input(UP,1256,37);
    pump();
    CHECK(read_value(LEVEL_ID) < before,"level drag, %g -> %g",before,read_value(LEVEL_ID));
-   if (vst) CHECK(started == 1 && moved >= 1 && ended == 1,"host gesture %d/%d/%d",started,moved,ended);
+   if (vst) {
+      for (int i = 0; i < 50 && !ended; ++i) pump();
+      CHECK(started == 1 && moved >= 1 && ended == 1,"host gesture %d/%d/%d",started,moved,ended);
+   }
    parent_input(KEY_DOWN,'1',0); parent_input(KEY_UP,'1',0); pump();
    click(97,363);
    click(1270,147); capture("patterns"); click(1270,147);
@@ -132,12 +232,12 @@ static void exercise(void) {
    file_round_trip();
 #endif
    click(115,28); capture("machine");
-   click(91,55);
+   select_and_wait(91,55);
    CHECK(read_value(MACHINE_ID) == 0,"choose GND SIN, got %g",read_value(MACHINE_ID));
-   click(236,453);
+   select_and_wait(236,453);
    CHECK(read_value(EDIT_ID) == 1,"switch to track 2, got %g",read_value(EDIT_ID));
    capture("track");
-   click(55,453);
+   select_and_wait(55,453);
    CHECK(read_value(EDIT_ID) == 0,"switch to track 1");
 }
 static void test_clap(void) {
@@ -155,7 +255,14 @@ static void test_clap(void) {
 #else
    w.ptr = parent;
 #endif
-   CHECK(g->create(p,api,false) && g->set_parent(p,&w) && g->show(p),"CLAP editor");
+   CHECK(g->create(p,api,false),"create CLAP view");
+#ifndef __APPLE__
+   initial_density(NULL);
+#endif
+   CHECK(g->set_parent(p,&w) && g->show(p),"CLAP editor");
+#ifndef __APPLE__
+   check_density(NULL);
+#endif
    exercise();
    uint32_t width = 1026, height = 414;
    CHECK(g->can_resize(p) && g->adjust_size(p,&width,&height) && g->set_size(p,width,height),"CLAP resize");
@@ -176,10 +283,16 @@ static void test_vst3(void) {
    CHECK(v && !v->lpVtbl->isPlatformTypeSupported(v,VIEW_API) && v->lpVtbl->isPlatformTypeSupported(v,"invalid"),"view platform");
    for (int pass = 0; pass <= 1; ++pass) {
       void *parent = parent_open();
+#ifndef __APPLE__
+      if (!pass) initial_density(v);
+#endif
       CHECK(parent && !v->lpVtbl->setFrame(v,&frame) && !v->lpVtbl->attached(v,parent,VIEW_API),"VST3 attach");
       ViewRect r;
       CHECK(!v->lpVtbl->getSize(v,&r) && !v->lpVtbl->canResize(v),"VST3 editor size");
       if (!pass) {
+#ifndef __APPLE__
+         check_density(v);
+#endif
          exercise();
          r = (ViewRect){0,0,1026,414};
          CHECK(!v->lpVtbl->checkSizeConstraint(v,&r) && !v->lpVtbl->onSize(v,&r),"VST3 resize");
@@ -199,7 +312,8 @@ int editor_test(int argc, char **argv) {
    CHECK(argc == 3 && temporary_settings(),"usage: editor_test CLAP VST3");
 #ifdef _WIN32
    CHECK(!_putenv_s("USERPROFILE",test_home),"test profile");
-#elif defined(__linux__)
+#endif
+#ifndef __APPLE__
    host.get_extension = extensions;
 #endif
    pair = open_pair(argv[1],argv[2]);

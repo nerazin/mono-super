@@ -59,7 +59,11 @@ typedef struct {
    _Atomic uint32_t refs;
    Instrument *s;
    IPlugFrame *frame;
-   bool attached;
+   bool created, attached;
+#if !defined(__APPLE__)
+   IPlugViewContentScaleSupport density;
+   double scale;
+#endif
 #if defined(__linux__)
    Linux_ITimerHandler timer;
    Linux_IRunLoop *loop;

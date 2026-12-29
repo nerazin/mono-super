@@ -132,6 +132,10 @@ void mt_ui_rec(const clap_plugin_t *p, bool on);   /* off ends the pass: one und
 void mt_ui_rec_turn(const clap_plugin_t *p, int id, double value);   /* sounds, and locks the nearest step */
 void mt_ui_rec_hold(const clap_plugin_t *p, int id, double value);   /* locks every step the playhead comes to, until id -1 */
 bool mt_ui_resize(const clap_plugin_t *p, int percent);   /* asks the host for the editor at this size; false if it won't */
+uint32_t mt_ui_logical_width(const clap_plugin_t *p);
+#if defined(_WIN32)
+void mt_ui_monitor_scale(const clap_plugin_t *p, double scale);
+#endif
 void mt_ui_resized(const clap_plugin_t *p);   /* the editor's new size has settled: the host should save it */
 bool mt_ui_keys_off(const clap_plugin_t *p);   /* KEYBOARD CAPTURE starts off in this instance's editor */
 void mt_ui_keep_keys(const clap_plugin_t *p, bool on);   /* DEFAULT: it starts so from now on; the host should save it */

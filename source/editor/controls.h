@@ -391,7 +391,7 @@ static void ui_drawScale(View *view, const Ctl *c) {
    drawText(view->canvas, t, rect(c->r.origin.x, c->r.origin.y + 5, c->r.size.width, 15), 11, SEMI, C(LABEL, 0.85), CENTER);
 }
 static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
-static bool ui_sizeIsDefault(View *view) { return percent(view->width) == percent(defaultWidth); }   /* to the percent: a host may round the size */
+static bool ui_sizeIsDefault(View *view) { return percent(mt_ui_logical_width(view->p)) == percent(defaultWidth); }
 static void ui_drawMenuButton(View *view, const Ctl *c) {
    const bool hot = c - view->c == view->hover;
    fillRound(view->canvas, c->r, 5, C(VALUE, hot ? 0.20 : 0.07));

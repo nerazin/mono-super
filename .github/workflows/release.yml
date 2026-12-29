@@ -59,7 +59,7 @@ jobs:
           ctest --test-dir build/ci --output-on-failure --parallel 2
           for plugin in "build/ci/plugins/Mono Super.clap" "build/ci/plugins/Mono Super.vst3/Contents/x86_64-win/Mono Super.vst3"; do
             objdump -p "$plugin" | grep 'DLL Name' | tee build/dependencies.txt
-            if grep -Eiv 'DLL Name: (api-ms-win-.*|kernel32|gdi32|gdiplus|user32|shell32|comdlg32|ole32|ucrtbase|msvcrt|advapi32)\.dll$' build/dependencies.txt; then
+            if grep -Eiv 'DLL Name: (api-ms-win-.*|kernel32|gdi32|gdiplus|dcomp|d3d11|user32|shell32|comdlg32|ole32|ucrtbase|msvcrt|advapi32)\.dll$' build/dependencies.txt; then
               echo "Unexpected Windows dependency"
               exit 1
             fi
@@ -74,7 +74,7 @@ jobs:
           mkdir -p build/screens
           export MONO_CAPTURE_DIR="$PWD/build/screens"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1600x1000x24' ctest --test-dir build/ci --output-on-failure --parallel 2
+            xvfb-run -a -s '-screen 0 3200x1400x24' ctest --test-dir build/ci --output-on-failure --parallel 2
             ldd -r "build/ci/plugins/Mono Super.clap"
             ldd -r "build/ci/plugins/Mono Super.vst3/Contents/x86_64-linux/Mono Super.so"
           else
@@ -100,7 +100,13 @@ jobs:
           modules=("build/unpacked/Mono Super.clap" "build/unpacked/Mono Super.vst3")
           build/ci/tests/vst3_test "${modules[@]}"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1600x1000x24' build/ci/tests/editor_test "${modules[@]}"
+            mkdir -p build/verify-screens
+            MONO_CAPTURE_DIR=build/verify-screens xvfb-run -a -s '-screen 0 3200x1400x24' build/ci/tests/editor_test "${modules[@]}"
+            cmp build/verify-screens/clap-125.png build/verify-screens/vst3-125.png
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            mkdir -p build/verify-screens
+            MONO_CAPTURE_DIR=build/verify-screens build/ci/tests/editor_test "${modules[@]}"
+            build/ci/tests/win_display_test build/verify-screens/{clap,vst3}-125.bmp
           else
             build/ci/tests/editor_test "${modules[@]}"
           fi
@@ -146,7 +152,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth
           cmake -S . -B build/san -DMONO_SANITIZE=ON -DCMAKE_C_COMPILER=clang
           cmake --build build/san --parallel 3
-          xvfb-run -a -s '-screen 0 1600x1000x24' ctest --test-dir build/san --output-on-failure --parallel 2
+          xvfb-run -a -s '-screen 0 3200x1400x24' ctest --test-dir build/san --output-on-failure --parallel 2
         env:
           # Fontconfig and the display server keep process-wide caches.
           ASAN_OPTIONS: detect_leaks=0

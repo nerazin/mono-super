@@ -3359,6 +3359,7 @@ static void su_gui_destroy(const clap_plugin_t *p) {
    u->parent = NULL;
 }
 static bool su_gui_get_size(const clap_plugin_t *p, uint32_t *w, uint32_t *h) { return gui_get_size(su_shown(p), w, h); }
+static bool su_gui_set_scale(const clap_plugin_t *p, double scale) { return gui_set_scale(su_shown(p), scale); }
 static bool su_gui_adjust(const clap_plugin_t *p, uint32_t *w, uint32_t *h) { return gui_adjust(su_shown(p), w, h); }
 static bool su_gui_set_size(const clap_plugin_t *p, uint32_t w, uint32_t h) { return gui_set_size(su_shown(p), w, h); }
 static bool su_gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
@@ -3370,7 +3371,7 @@ static bool su_gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
 static bool su_gui_show(const clap_plugin_t *p) { Super *u = p->plugin_data; u->hidden = false; return gui_show(su_shown(p)); }
 static bool su_gui_hide(const clap_plugin_t *p) { Super *u = p->plugin_data; u->hidden = true; return gui_hide(su_shown(p)); }
 static const clap_plugin_gui_t su_gui_ext = {
-   gui_supported, gui_preferred, su_gui_create, su_gui_destroy, gui_set_scale, su_gui_get_size, gui_can_resize, gui_hints,
+   gui_supported, gui_preferred, su_gui_create, su_gui_destroy, su_gui_set_scale, su_gui_get_size, gui_can_resize, gui_hints,
    su_gui_adjust, su_gui_set_size, su_gui_set_parent, gui_set_transient, gui_suggest_title, su_gui_show, su_gui_hide,
 };
 bool mt_ui_expanded(const clap_plugin_t *p) { return expanded(p->plugin_data); }
@@ -3984,14 +3985,19 @@ static void su_show(Super *u, int t) {
    u->shown = t;
    if (!u->gui) return;
    const uint32_t w = old->gui_w, h = old->gui_h;
+   const double scale = old->gui_scale;
+   const bool host_scale = old->host_scale;
    const bool browser = u->browser.open;
    gui_destroy(&old->plugin);
    u->browser.open = browser;   /* undo and machine changes replace the underlying editor */
    s->gui_w = w;
    s->gui_h = h;
+   s->gui_scale = scale;
+   s->host_scale = host_scale;
    u->gui = gui_create(&s->plugin, MT_WINDOW_API, false);
    if (!u->gui) return;
    if (u->parent && !mt_gui_set_parent(s->gui, u->parent)) { gui_destroy(&s->plugin); u->gui = false; return; }
+   s->gui_parented = u->parent != NULL;
    if (u->hidden) mt_gui_hide(s->gui);
 #if !defined(__APPLE__)
    else if (u->parent) mt_gui_show(s->gui);

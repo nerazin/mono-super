@@ -16,7 +16,7 @@ static void drawEditor(View *v, Canvas *g) {
       drawText(g,s,inset(r,2,0),10.5,SEMI,C(v->selected ? DARK : VALUE,1),CENTER);
    } else if (v->hover >= 0 && v->c[v->hover].kind == C_MENU && v->list < 0 && !v->panel.mode) {
       char text[64];
-      snprintf(text,sizeof text,"Menu  %d%%%s",percent(v->width),ui_sizeIsDefault(v) ? " (default)" : "");
+      snprintf(text,sizeof text,"Menu  %d%%%s",percent(mt_ui_logical_width(v->p)),ui_sizeIsDefault(v) ? " (default)" : "");
       fillRound(g,rect(16,44,154,22),4,C(DARK,1));
       labelAt(v,text,23,48,140,11,LABEL);
    }

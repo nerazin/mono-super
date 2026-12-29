@@ -260,7 +260,7 @@ static void panelAction(View *v, int action, int arg, bool twice) {
       return;
    case A_DEFAULT: case A_PRECISE:
       ui_closePanel(v);
-      if (!savePreferences(action == A_DEFAULT ? v->width : defaultWidth, mt_ui_precise_hidden() != (action == A_PRECISE)))
+      if (!savePreferences(action == A_DEFAULT ? mt_ui_logical_width(v->p) : defaultWidth, mt_ui_precise_hidden() != (action == A_PRECISE)))
          message(v,"Could not save your editor preferences.");
       return;
    case A_EXTENDED:
