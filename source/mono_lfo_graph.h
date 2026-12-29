@@ -69,8 +69,6 @@ static double lfoShape(int wave, double x, const int8_t *rnd) {
    }
 }
 
-typedef CGPoint (^LfoPoint)(double);
-
 /* Preserve ONE and HALF endpoints instead of wrapping a finished wave. */
 static double lfoLevel(LfoGate gate, int wave, double x, const int8_t *rnd) {
    if (!gate.part) return lfoShape(wave, x, rnd);
@@ -86,6 +84,13 @@ static double lfoLevel(LfoGate gate, int wave, double x, const int8_t *rnd) {
    } else p -= floor(p);
    return lfoShape(wave, p, rnd);
 }
+
+static bool lfoRampStop(int mode, int wave, int32_t pos) {
+   return mode == 4 && (wave == 8 || wave == 9) && pos == 0x400000;
+}
+
+#ifdef __OBJC__
+typedef CGPoint (^LfoPoint)(double);
 
 /* Draw just the gated contour. Cut it vertically at the timer edges,
  * including edges between two of the 104 samples of the shape. */
@@ -134,10 +139,6 @@ static void drawLfoWave(CGContextRef ctx, NSRect g, LfoPoint at, LfoGate gate, d
    CGPathRelease(path);
 }
 
-static bool lfoRampStop(int mode, int wave, int32_t pos) {
-   return mode == 4 && (wave == 8 || wave == 9) && pos == 0x400000;
-}
-
 /* The outline drops to zero at halfway. HALF stops on the tip just
  * before that drop, so take the left limit only for the dot and trail. */
 static void drawLfoDot(CGContextRef ctx, LfoPoint at, double x, double hz, double trail, unsigned face, bool rampStop) {
@@ -169,4 +170,5 @@ static void drawLfoDot(CGContextRef ctx, LfoPoint at, double x, double hz, doubl
    CGContextSetFillColorWithColor(ctx, C(VALUE, 1).CGColor);
    CGContextFillEllipseInRect(ctx, CGRectMake(p.x - 2.5, p.y - 2.5, 5, 5));
 }
+#endif
 #endif

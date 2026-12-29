@@ -44,8 +44,15 @@ static void st_frame(MtHost *h, long f) {
       if (st_rnd(6) == 0) { const int l = (int)st_rnd(3), k = (int)st_rnd(8); h->raw[l][k] = (int32_t)st_rnd(128); }
       if (st_rnd(60) == 0) h->level = (int32_t)st_rnd(128) << 16;
       if (st_rnd(90) == 0) { h->word[W_TICK] = 720 + (int32_t)st_rnd(6481); h->word[W_RECIP] = 0x800000 / h->word[W_TICK]; }
-      if (st_rnd(40) == 0) h->bend = mf_bend((int)st_rnd(256), (int)st_rnd(8));
-      if (st_rnd(120) == 0) h->word[W_ROUTE] = (h->word[W_ROUTE] & MT_INP_AB) | 1 | (st_rnd(2) ? MT_LP_KEY : 0) | (st_rnd(2) ? MT_HP_KEY : 0);
+      /* Draw in the reference order, independent of argument evaluation. */
+      if (st_rnd(40) == 0) {
+         const int bend = (int)st_rnd(256);
+         h->bend = mf_bend(bend, (int)st_rnd(8));
+      }
+      if (st_rnd(120) == 0) {
+         const int low = st_rnd(2) ? MT_LP_KEY : 0;
+         h->word[W_ROUTE] = (h->word[W_ROUTE] & MT_INP_AB) | 1 | low | (st_rnd(2) ? MT_HP_KEY : 0);
+      }
       if (st_rnd(120) == 0) h->word[W_MTUNE] = mf_master_tune(4000 + (int)st_rnd(1000));
       const uint32_t n = st_rnd(16);
       if (n == 0) { h->word[W_NOTE] = 0x81; h->word[W_FTRIG] = 1; h->word[W_PITCH] = (int32_t)((12 + st_rnd(97)) << 11) / 12; h->lfo_trig = 1; }

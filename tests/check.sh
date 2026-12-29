@@ -1,9 +1,10 @@
 #!/bin/sh
 # Every check on the bundle in build/, at once: test_core, clap_test and gui_test, each native, on Intel (Rosetta) and with the
 # sanitizers, and clap-trap if it is installed. Prints each one's last line, and exits 1 if any failed.
-# usage: tests/check.sh   (after ./build_macos.sh; gui_test needs the window server)
+# usage: tests/check.sh [bundle path]  (gui_test needs the window server)
 cd "$(dirname "$0")/.." || exit 1
-B="build/Mono Super.clap"
+B="$1"
+if [ -z "$B" ]; then B="build/Mono Super.clap"; fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/mt_check.XXXXXX") || exit 1
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W"   # what a failing test leaves goes too

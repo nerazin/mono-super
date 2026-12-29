@@ -104,7 +104,7 @@ static const char *const features[MT_MACHINES][4] = {
 #undef SYNTH
 #undef FX
 };
-#define MT_VERSION "0.34.1"
+#include "mono_version.h"
 #define DESCRIPTOR(m) { .clap_version = CLAP_VERSION_INIT, .id = machines[m].id, .name = machines[m].name, \
    .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION, \
    .description = MT_FX(m) ? "A whole Monomachine track around an FX machine: machine, EQ, filter, AMP, SRR, delay, LFOs, ported from its code" \
@@ -2168,9 +2168,10 @@ static bool value_of(const MtKnobs *s, int id, const char *text, double by, doub
       if (!strcasecmp(text, "at end") || !strcasecmp(text, "end")) { *v = 0; return true; }
       if (!strcasecmp(text, "now")) { *v = 1; return true; }
    }
-   if (list_field(id) >= 0) {
+   const int field = list_field(id);
+   if (field >= 0) {
       const char *const *list[8] = {lfo_page, NULL, lfo_trig, lfo_wave, lfo_mult, NULL, NULL, NULL};
-      const int f = list_field(id);
+      const int f = field;
       if (f == L_DPTH && wide_knobs(s) && !strcasecmp(text, "off")) { *v = 0; return true; }
       if (list[f]) {
          const int i = match(text, list[f], lfo_size[f]);
@@ -2839,8 +2840,11 @@ double mt_ui_snap(const clap_plugin_t *p, int id, double v) {
 }
 int mt_ui_unused(const clap_plugin_t *p, int id) { return hidden(((const Plugin *)p->plugin_data)->machine, id); }
 
-static bool gui_supported(const clap_plugin_t *p, const char *api, bool floating) { (void)p; return api && !strcmp(api, CLAP_WINDOW_API_COCOA) && !floating; }
-static bool gui_preferred(const clap_plugin_t *p, const char **api, bool *floating) { (void)p; *api = CLAP_WINDOW_API_COCOA; *floating = false; return true; }
+#if defined(__linux__)
+const clap_host_t *mt_ui_host(const clap_plugin_t *p) { return ((const Plugin *)p->plugin_data)->host; }
+#endif
+static bool gui_supported(const clap_plugin_t *p, const char *api, bool floating) { (void)p; return api && !strcmp(api, MT_WINDOW_API) && !floating; }
+static bool gui_preferred(const clap_plugin_t *p, const char **api, bool *floating) { (void)p; *api = MT_WINDOW_API; *floating = false; return true; }
 static bool gui_create(const clap_plugin_t *p, const char *api, bool floating) {
    Plugin *s = p->plugin_data;
    if (s->gui || !gui_supported(p, api, floating)) return false;
@@ -2897,11 +2901,20 @@ bool mt_ui_resize(const clap_plugin_t *p, int percent) {
    if (s->gui_w == w0 && s->gui_h == h0) gui_set_size(p, w, h);   /* a host that accepts need not call set_size */
    return true;
 }
+static void *gui_parent(const clap_window_t *w) {
+   if (!w || !w->api || strcmp(w->api, MT_WINDOW_API)) return NULL;
+#if defined(__APPLE__)
+   return w->cocoa;
+#elif defined(_WIN32)
+   return w->win32;
+#else
+   return (void *)(uintptr_t)w->x11;
+#endif
+}
 static bool gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
    Plugin *s = p->plugin_data;
-   if (!s->gui || !w || !w->cocoa) return false;
-   mt_gui_set_parent(s->gui, w->cocoa);
-   return true;
+   void *parent = gui_parent(w);
+   return s->gui && parent && mt_gui_set_parent(s->gui, parent);
 }
 static bool gui_set_transient(const clap_plugin_t *p, const clap_window_t *w) { (void)p; (void)w; return false; }
 static void gui_suggest_title(const clap_plugin_t *p, const char *t) { (void)p; (void)t; }
@@ -3036,7 +3049,18 @@ static const clap_plugin_t *listed_create(const clap_plugin_factory_t *f, const 
 }
 static const clap_plugin_factory_t listed = {listed_count, listed_desc, listed_create};
 
-static bool entry_init(const char *path) { (void)path; mt_tables(); return true; }   /* read-only from here on */
+/* More than one host wrapper can enter the same loaded image. Never
+ * rebuild tables underneath an already running instance. */
+static bool entry_init(const char *path) {
+   (void)path;
+   static atomic_flag building = ATOMIC_FLAG_INIT;
+   static atomic_bool ready;
+   if (!atomic_flag_test_and_set(&building)) {
+      mt_tables();
+      atomic_store(&ready, true);
+   } else while (!atomic_load(&ready)) {}
+   return true;
+}
 static void entry_deinit(void) {}
 static const void *entry_factory(const char *id) {
    return !id ? NULL : !strcmp(id, CLAP_PLUGIN_FACTORY_ID) ? &listed : !strcmp(id, SINGLES) ? &factory : NULL;

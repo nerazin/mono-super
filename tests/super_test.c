@@ -26,7 +26,7 @@
  *  - fractional swing with MIDI clock present, pitch transfers across reset and RINGMOD assignment timing
  *  - its own parameters' texts round trip */
 #include <clap/clap.h>
-#include <dlfcn.h>
+#include "settings.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1220,11 +1220,10 @@ static void transport_changes(void) {
 
 int main(int argc, char **argv) {
    CHECK(argc > 1, "usage: super_test bundle");
-   char path[4096];
-   snprintf(path, sizeof path, "%s/Contents/MacOS/Mono Super", argv[1]);
-   void *lib = dlopen(path, RTLD_NOW);
-   CHECK(lib, "dlopen: %s", dlerror());
-   const clap_plugin_entry_t *entry = dlsym(lib, "clap_entry");
+   CHECK(temporary_settings(), "temporary settings directory");
+   void *lib = module_open(argv[1]);
+   CHECK(lib, "load module");
+   const clap_plugin_entry_t *entry = module_symbol(lib, "clap_entry");
    CHECK(entry && entry->init(argv[1]), "entry");
    factory = entry->get_factory("works.reconstruction.monosuper.tracks");
    CHECK(factory && factory->get_plugin_count(factory) == 23, "twenty-three plug-ins");
@@ -3215,6 +3214,8 @@ int main(int argc, char **argv) {
       CHECK(loud() == 3, "48 kHz: outputs %x", loud());
       done(p);
    }
+   entry->deinit();
+   CHECK(clean_settings(), "clean temporary settings");
    puts("PASS: the parameters, channels, outputs, NEIBOR, input, machines, MULTI TRIG, MULTI ENV, TRIG POS, KIT > TRIG, the pattern, TRANSPOSE, the joystick, swing, slide, the arpeggiators, the mutes, POLY, the kit memory, kit and pattern SysEx, user DigiPRO waveforms, state and rates");
    return 0;
 }

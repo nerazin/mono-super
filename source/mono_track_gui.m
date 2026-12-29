@@ -36,10 +36,17 @@
 #endif
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
-#define MTEditorView MonoSuperEditorView_0_34_1
-#define MTBulkView MonoSuperBulkView_0_34_1
-#define MTWaveView MonoSuperWaveView_0_34_1
-#define MTImportView MonoSuperImportView_0_34_1
+#ifdef MT_VST3
+#define MTEditorView MonoSuperVST3EditorView_1_0_0
+#define MTBulkView MonoSuperVST3BulkView_1_0_0
+#define MTWaveView MonoSuperVST3WaveView_1_0_0
+#define MTImportView MonoSuperVST3ImportView_1_0_0
+#else
+#define MTEditorView MonoSuperEditorView_1_0_0
+#define MTBulkView MonoSuperBulkView_1_0_0
+#define MTWaveView MonoSuperWaveView_1_0_0
+#define MTImportView MonoSuperImportView_1_0_0
+#endif
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_MENU, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
        C_STRIP, C_OSW, C_OBOX, C_OKNOB, C_WIN, C_KIT, C_ARP, C_METER,   /* Mono Super's six tracks and its own parameters (0.16.0) */
@@ -4232,8 +4239,9 @@ void mt_gui_destroy(void *gui) {
    [NSNotificationCenter.defaultCenter removeObserver:v];
    [v removeFromSuperview];
 }
-void mt_gui_set_parent(void *gui, void *ns_view) {
+bool mt_gui_set_parent(void *gui, void *ns_view) {
    [(__bridge NSView *)ns_view addSubview:(__bridge MTEditorView *)gui];
+   return true;
 }
 void mt_gui_set_size(void *gui, uint32_t w, uint32_t h) {
    MTEditorView *v = (__bridge MTEditorView *)gui;

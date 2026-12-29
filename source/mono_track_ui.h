@@ -1,4 +1,4 @@
-/* mono_track_ui.h - what the plug-in and its Cocoa editor share.
+/* mono_track_ui.h - what the plug-in and its editors share.
  * SPDX-License-Identifier: GPL-3.0-only */
 #ifndef MONO_TRACK_UI_H
 #define MONO_TRACK_UI_H
@@ -292,13 +292,22 @@ int mt_ui_arp_step(const clap_plugin_t *p, int pattern, int i);
 void mt_ui_arp_step_set(const clap_plugin_t *p, int pattern, int i, int v);   /* an undo step, unless a change is open */
 int mt_ui_sysex_kit(const clap_plugin_t *p, uint8_t *out);   /* the kit being played, saved in the memory, as its dump (MT_UI_SYSEX bytes at most); 0 for a plug-in of one track */
 
-/* The editor (mono_track_gui.m). */
+/* Editors work in the same design coordinates on every host. */
+#if defined(__APPLE__)
+#define MT_WINDOW_API CLAP_WINDOW_API_COCOA
+#elif defined(_WIN32)
+#define MT_WINDOW_API CLAP_WINDOW_API_WIN32
+#else
+#define MT_WINDOW_API CLAP_WINDOW_API_X11
+void mt_gui_pump(void *gui, clap_id timer);
+const clap_host_t *mt_ui_host(const clap_plugin_t *p);
+#endif
 enum { MT_GUI_W = 1368, MT_GUI_H = 552 };   /* 388 before 0.23.0, when the trig lanes came above the pads; 432 before Mono Super 0.16.0, when the six tracks came under them */
 void mt_gui_read_settings(void);
 uint32_t mt_gui_default_width(void);   /* what the user set for new instances, or MT_GUI_W; reads the settings file */
 void *mt_gui_create(const clap_plugin_t *p, MtUi *ui);
 void mt_gui_destroy(void *gui);
-void mt_gui_set_parent(void *gui, void *ns_view);
+bool mt_gui_set_parent(void *gui, void *parent);
 void mt_gui_set_size(void *gui, uint32_t w, uint32_t h);
 int mt_gui_dragged(void *gui, bool w, bool h);   /* adjust_size asks with another width, height: the sides that this drag of the window has moved (1 width, 2 height); 0: no drag */
 void mt_gui_resized(void *gui);   /* the host gave it a new size */

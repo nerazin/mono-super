@@ -205,7 +205,10 @@ static uint32_t env_hash(void) {
    uint32_t seed = 11, x = 2166136261u;
    int32_t w[MT_WORDS] = {0};
    for (int b = 0; b < 40000; ++b) {
-      if (six_rng(&seed) % (b < 20000 ? 30 : 600) == 0) w[W_MATK + six_rng(&seed) % 4] = six_rng(&seed) % 4 == 0 ? (int32_t)(six_rng(&seed) % 2) * 0x7f0000 : (int32_t)(six_rng(&seed) & 0x7fffff);
+      if (six_rng(&seed) % (b < 20000 ? 30 : 600) == 0) {
+         const int32_t value = six_rng(&seed) % 4 == 0 ? (int32_t)(six_rng(&seed) % 2) * 0x7f0000 : (int32_t)(six_rng(&seed) & 0x7fffff);
+         w[W_MATK + six_rng(&seed) % 4] = value;
+      }
       w[W_MCMD] = six_rng(&seed) % (b < 20000 ? 25 : 700) == 0 ? (int32_t)(six_rng(&seed) % 8 == 0 ? 3 + six_rng(&seed) % 4 : 1 + six_rng(&seed) % 2) : 0;
       mk_env(&k, w);
       x = st_fnv(st_fnv(x, k.env), k.stage);
@@ -225,7 +228,10 @@ static uint32_t trig_hash(void) {
       const int t = (int)(six_rng(&seed) % 6), key = six_rng(&seed) % 9 ? 124 + (int)(six_rng(&seed) % 4) : (int)(six_rng(&seed) % 3);
       int back = 99, got = 0;
       if (r < 4) m6_portamento(&c, t, (int)(six_rng(&seed) % 2));
-      else if (r < 10) m6_legato(&c, t, (int)(six_rng(&seed) % 3), (int)(six_rng(&seed) % 2));
+      else if (r < 10) {
+         const int which = (int)(six_rng(&seed) % 3);
+         m6_legato(&c, t, which, (int)(six_rng(&seed) % 2));
+      }
       else if (r < 58) got = m6_voice_on(&c, t, key);
       else got = m6_voice_off(&c, t, key, &back);
       x = st_fnv(st_fnv(st_fnv(st_fnv(x, got), back), c.count[t]), c.top[t]);
@@ -237,7 +243,10 @@ static uint32_t trig_hash(void) {
       const uint32_t r = six_rng(&seed) % 100;
       M6Msg m[M6_OUT];
       int n = 0;
-      if (r < 8) n = m6_mute(&c, (int)(six_rng(&seed) % 6), (int)(six_rng(&seed) % 2), m, 0);
+      if (r < 8) {
+         const int track = (int)(six_rng(&seed) % 6);
+         n = m6_mute(&c, track, (int)(six_rng(&seed) % 2), m, 0);
+      }
       else if (r < 10) c.shown = (int)(six_rng(&seed) % 6);
       else if (r < 14) {   /* TRANSPOSE: a setting of the pattern's, taken as the OS takes it */
          const int t = (int)(six_rng(&seed) % 6), what = (int)(six_rng(&seed) % 4);
@@ -247,7 +256,11 @@ static uint32_t trig_hash(void) {
          else c.tr_key[t] = (int8_t)(six_rng(&seed) % 12);
          for (int i = 0; i < M6_TRACKS; ++i) if (!what || i == t) m6_transpose(&c, i);
       }
-      else n = m6_note(&c, (int)(six_rng(&seed) % 10), six_rng(&seed) % 3 ? 124 + (int)(six_rng(&seed) % 4) : 40 + (int)(six_rng(&seed) % 2), six_rng(&seed) % 2 ? 100 : 0, M6_SRC_MIDI, m, 0);
+      else {
+         const int channel = (int)(six_rng(&seed) % 10);
+         const int pitch = six_rng(&seed) % 3 ? 124 + (int)(six_rng(&seed) % 4) : 40 + (int)(six_rng(&seed) % 2);
+         n = m6_note(&c, channel, pitch, six_rng(&seed) % 2 ? 100 : 0, M6_SRC_MIDI, m, 0);
+      }
       x = st_fnv(x, n);
       for (int i = 0; i < n && i < M6_OUT; ++i) x = st_fnv(st_fnv(st_fnv(st_fnv(st_fnv(x, m[i].on), m[i].track), m[i].key), m[i].r), m[i].back);
       for (int i = 0; i < M6_TRACKS; ++i) x = st_fnv(st_fnv(st_fnv(st_fnv(x, c.mute[i]), c.count[i]), c.tr[i]), c.scale[i]);
@@ -261,17 +274,27 @@ static uint32_t trig_hash(void) {
       if (r < 4) {
          M6ArpSet v = c.arp_set[c.pattern][t];
          const int what = (int)(six_rng(&seed) % 7);
-         if (what == 0) v.play = (int8_t)(six_rng(&seed) % 5 | (six_rng(&seed) % 4) << 3);
+         if (what == 0) {
+            const unsigned play = six_rng(&seed) % 5;
+            v.play = (int8_t)(play | (six_rng(&seed) % 4) << 3);
+         }
          else if (what == 1) v.mode = (int8_t)(six_rng(&seed) % 4);
          else if (what == 2) v.range = (int8_t)(six_rng(&seed) % 4);
          else if (what == 3) v.speed = (int8_t)(six_rng(&seed) % 3);
          else if (what == 4) v.trigs = (int8_t)(six_rng(&seed) % 2 ? 7 : six_rng(&seed) % 8);
          else if (what == 5) v.length = (int8_t)(1 + six_rng(&seed) % 16);
-         else v.step[six_rng(&seed) % 16] = (int8_t)(six_rng(&seed) % 4 ? 64 + (int)(six_rng(&seed) % 25) - 12 : -1);
+         else {
+            const int8_t step = (int8_t)(six_rng(&seed) % 4 ? 64 + (int)(six_rng(&seed) % 25) - 12 : -1);
+            v.step[six_rng(&seed) % 16] = step;
+         }
          n = m6_arp_settings(&c, t, &v, m, 0);
       } else if (r < 45) { if (c.arp[t].mode) n = m6_arp_clock(&c, t, m, 0); }
       else if (r < 47) n = m6_arp_changed(&c, t, m, 0);
-      else n = m6_note(&c, t, 48 + (int)(six_rng(&seed) % 6) * 5, six_rng(&seed) % 2 ? 90 : 0, six_rng(&seed) % 4 ? M6_SRC_MIDI : M6_SRC_SEQ, m, 0);
+      else {
+         const int pitch = 48 + (int)(six_rng(&seed) % 6) * 5;
+         const int velocity = six_rng(&seed) % 2 ? 90 : 0;
+         n = m6_note(&c, t, pitch, velocity, six_rng(&seed) % 4 ? M6_SRC_MIDI : M6_SRC_SEQ, m, 0);
+      }
       x = st_fnv(x, n);
       for (int i = 0; i < n && i < M6_OUT; ++i) x = st_fnv(st_fnv(st_fnv(st_fnv(st_fnv(x, m[i].on), m[i].track), m[i].key), m[i].r), m[i].back);
       const M6Arp *a = &c.arp[t];
@@ -286,7 +309,13 @@ static uint32_t trig_hash(void) {
       mt_host_begin(&h);
       if (six_rng(&seed) % 25 == 0) mt_host_lock(&h, 15, (int32_t)(six_rng(&seed) % 128) << 16);
       if (six_rng(&seed) % 300 == 0) { const int l = (int)(six_rng(&seed) % 3); h.raw[l][0] = six_rng(&seed) % 2 ? 32 : 0; h.raw[l][1] = 120; h.raw[l][7] = (int32_t)(six_rng(&seed) % 128); }
-      if (six_rng(&seed) % 300 == 0) h.assign[six_rng(&seed) % 4] = (MtAssign){six_rng(&seed) % 2 ? 2 : 8, 7, mt_assign_value((int)(six_rng(&seed) % 128), 2, 7, (int)(six_rng(&seed) % 128) - 64)};
+      if (six_rng(&seed) % 300 == 0) {
+         const unsigned row = six_rng(&seed) % 4;
+         const int page = six_rng(&seed) % 2 ? 2 : 8;
+         const int raw = (int)(six_rng(&seed) % 128);
+         const int offset = (int)(six_rng(&seed) % 128) - 64;
+         h.assign[row] = (MtAssign){page, 7, mt_assign_value(raw, 2, 7, offset)};
+      }
       mt_host_frame_elapsed(&h, NULL, 24);   /* reference hash with 24 blocks between LFO steps */
       x = st_fnv(st_fnv(st_fnv(x, h.block[W_PORT]), h.word[W_PORT]), h.no_port);
    }
@@ -305,12 +334,18 @@ static uint32_t note_hash(void) {
       const uint32_t r = six_rng(&seed) % 100;
       M6Msg m[M6_OUT];
       int n = 0;
-      if (r < 6) m6_trig_pos(&c, (int)(six_rng(&seed) % 6), (int)(six_rng(&seed) % 7) - 1);
+      if (r < 6) {
+         const int track = (int)(six_rng(&seed) % 6);
+         m6_trig_pos(&c, track, (int)(six_rng(&seed) % 7) - 1);
+      }
       else if (r < 8) c.mode = (int)(six_rng(&seed) % 2);
       else if (r < 10) c.split_key = 55 + (int)(six_rng(&seed) % 10);
       else if (r < 12) c.split_track = (int)(six_rng(&seed) % 7);
       else if (r < 15) c.shown = (int)(six_rng(&seed) % 6);
-      else if (r < 18) c.mute[six_rng(&seed) % 6] = (int)(six_rng(&seed) % 2);
+      else if (r < 18) {
+         const int mute = (int)(six_rng(&seed) % 2);
+         c.mute[six_rng(&seed) % 6] = mute;
+      }
       else if (r < 30) {   /* the sequencer: a note-on it then holds, or its notes' ends */
          const int t = (int)(six_rng(&seed) % 6);
          if (nheld[t] && six_rng(&seed) % 2) while (nheld[t]) n = m6_note(&c, t, held[t][--nheld[t]], 0, M6_SRC_SEQ, m, n);

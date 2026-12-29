@@ -1,0 +1,306 @@
+/* Bridge editor changes to the host on the main thread.
+ * SPDX-License-Identifier: GPL-3.0-only */
+static bool push_edit(const clap_output_events_t *out, const clap_event_header_t *h) {
+   Instrument *s = out->ctx;
+   IComponentHandler *handler = s->handler;
+   if (!handler) return true;
+   if (h->type == CLAP_EVENT_PARAM_VALUE) {
+      const clap_event_param_value_t *e = (const void *)h;
+      Control *c = control(s, e->param_id);
+      if (c) {
+         atomic_store(&c->pending, false);
+         handler->lpVtbl->performEdit(handler, e->param_id, normalize(c, e->value));
+      }
+   } else if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) {
+      ParamID id = ((const clap_event_param_gesture_t *)h)->param_id;
+      if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) handler->lpVtbl->beginEdit(handler, id);
+      else handler->lpVtbl->endEdit(handler, id);
+   }
+   return true;
+}
+static void dispatch(Instrument *s) {
+   if (s->dispatching || !s->p) return;
+   s->dispatching = true;
+   if (atomic_exchange(&s->callback, false)) s->p->on_main_thread(s->p);
+   if (atomic_exchange(&s->edits, false)) {
+      const clap_output_events_t out = {s, push_edit};
+      mt_vst3_edits(s->p, &out);
+   }
+   IComponentHandler *handler = s->handler;
+   if (handler) {
+      handler->lpVtbl->addRef(handler);
+      int flags = atomic_exchange(&s->restart, 0);
+      if (flags) handler->lpVtbl->restartComponent(handler, flags);
+      if (atomic_exchange(&s->dirty, false)) {
+         IComponentHandler2 *h = NULL;
+         if (handler->lpVtbl->queryInterface(handler, Steinberg_Vst_IComponentHandler2_iid, (void **)&h) == OK && h) {
+            h->lpVtbl->setDirty(h, 1);
+            h->lpVtbl->release(h);
+         }
+      }
+      handler->lpVtbl->release(handler);
+   }
+   s->dispatching = false;
+}
+static void request_callback(const clap_host_t *h) { Instrument *s = h->host_data; atomic_store(&s->callback, true); }
+static void request_flush(const clap_host_t *h) { Instrument *s = h->host_data; atomic_store(&s->edits, true); }
+static void state_dirty(const clap_host_t *h) { Instrument *s = h->host_data; atomic_store(&s->dirty, true); }
+static void latency_changed(const clap_host_t *h) { Instrument *s = h->host_data; atomic_fetch_or(&s->restart, V_RESTART(LatencyChanged)); }
+static void rescan(const clap_host_t *h, clap_param_rescan_flags f) {
+   Instrument *s = h->host_data;
+   int flags = 0;
+   if (f & (CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_ALL)) flags |= V_RESTART(ParamValuesChanged);
+   if (f & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_ALL)) flags |= V_RESTART(ParamTitlesChanged);
+   atomic_fetch_or(&s->restart, flags);
+}
+static void clear(const clap_host_t *h, clap_id id, clap_param_clear_flags f) { (void)h; (void)id; (void)f; }
+static bool request_resize(const clap_host_t *h, uint32_t w, uint32_t height) {
+   Instrument *s = h->host_data;
+   Editor *e = s->editor;
+   if (!e || !e->frame || !e->attached) return false;
+   ViewRect size = {0, 0, (int32_t)w, (int32_t)height};
+   return e->frame->lpVtbl->resizeView(e->frame, &e->view, &size) == OK;
+}
+static bool no_window(const clap_host_t *h) { (void)h; return false; }
+#if defined(__linux__)
+static bool register_timer(const clap_host_t *h, uint32_t ms, clap_id *id) {
+   (void)ms;
+   Instrument *s = h->host_data;
+   if (!id || s->timer) return false;
+   *id = 1;
+   s->timer = true;
+   return true;
+}
+static bool unregister_timer(const clap_host_t *h, clap_id id) {
+   Instrument *s = h->host_data;
+   if (id != 1 || !s->timer) return false;
+   s->timer = false;
+   return true;
+}
+#endif
+static const void *host_extension(const clap_host_t *h, const char *name) {
+   (void)h;
+   static const clap_host_params_t params = {rescan, clear, request_flush};
+   static const clap_host_gui_t gui = {.request_resize = request_resize, .request_show = no_window, .request_hide = no_window};
+   static const clap_host_state_t state = {state_dirty};
+   static const clap_host_latency_t latency = {latency_changed};
+   if (!strcmp(name, CLAP_EXT_PARAMS)) return &params;
+   if (!strcmp(name, CLAP_EXT_STATE)) return &state;
+   if (!strcmp(name, CLAP_EXT_GUI)) return &gui;
+   if (!strcmp(name, CLAP_EXT_LATENCY)) return &latency;
+#if defined(__linux__)
+   static const clap_host_timer_support_t timers = {register_timer, unregister_timer};
+   if (!strcmp(name, CLAP_EXT_TIMER_SUPPORT)) return &timers;
+#endif
+   return NULL;
+}
+static Result VCALL handler_set(void *self, IComponentHandler *h) {
+   Instrument *s = CONTROLLER(self);
+   if (h) h->lpVtbl->addRef(h);
+   if (s->handler) s->handler->lpVtbl->release(s->handler);
+   s->handler = h;
+   return OK;
+}
+
+static uint32_t VCALL view_retain(void *self) { return atomic_fetch_add(&((Editor *)self)->refs, 1) + 1; }
+static Result VCALL frame_set(void *self, IPlugFrame *frame);
+static uint32_t VCALL view_drop(void *self) {
+   Editor *e = self;
+   uint32_t refs = atomic_fetch_sub(&e->refs, 1) - 1;
+   if (!refs) {
+      Instrument *s = e->s;
+      if (e->attached) detach(e);
+      frame_set(e, NULL);
+      if (s->p && s->editor == e) s->gui->destroy(s->p);
+      s->editor = NULL;
+      drop(&s->component);
+      free(e);
+   }
+   return refs;
+}
+static Result VCALL view_query(void *self, const UID iid, void **out) {
+   if (!out) return INVALID;
+   *out = NULL;
+   if (!iid || (!UID_IS(iid, FUnknown) && !UID_IS(iid, IPlugView))) return UNSUPPORTED;
+   view_retain(self);
+   *out = self;
+   return OK;
+}
+
+/* The audio thread only sets flags. Rebuilds and host gestures are
+ * dispatched by the UI run loop. Windows timers use a private message
+ * window so independent instances can share the same thread. */
+#if defined(__APPLE__)
+static void pulse(CFRunLoopTimerRef timer, void *info) { (void)timer; dispatch(info); }
+static bool start_clock(Instrument *s) {
+   CFRunLoopTimerContext ctx = {0, s, NULL, NULL, NULL};
+   s->timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.02, 1.0 / 60, 0, 0, pulse, &ctx);
+   if (!s->timer) return false;
+   CFRunLoopAddTimer(CFRunLoopGetMain(), s->timer, kCFRunLoopCommonModes);
+   return true;
+}
+static void stop_clock(Instrument *s) {
+   if (!s->timer) return;
+   CFRunLoopTimerInvalidate(s->timer);
+   CFRelease(s->timer);
+   s->timer = NULL;
+}
+#elif defined(_WIN32)
+static void CALLBACK pulse(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
+   (void)msg; (void)id; (void)time;
+   Instrument *s = (Instrument *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+   if (s) dispatch(s);
+}
+static bool start_clock(Instrument *s) {
+   s->timer = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+   if (!s->timer) return false;
+   SetWindowLongPtrW(s->timer, GWLP_USERDATA, (LONG_PTR)s);
+   if (SetTimer(s->timer, 1, 16, pulse)) return true;
+   stop_clock(s);
+   return false;
+}
+static void stop_clock(Instrument *s) {
+   if (!s->timer) return;
+   KillTimer(s->timer, 1);
+   SetWindowLongPtrW(s->timer, GWLP_USERDATA, 0);
+   DestroyWindow(s->timer);
+   s->timer = NULL;
+}
+#else
+static uint32_t VCALL timer_add(void *ptr) { return view_retain(OWNER(Editor, ptr, timer)); }
+static uint32_t VCALL timer_drop(void *ptr) { return view_drop(OWNER(Editor, ptr, timer)); }
+static Result VCALL timer_query(void *ptr, const UID iid, void **out) {
+   if (!out) return INVALID;
+   *out = NULL;
+   if (!iid || (!UID_IS(iid, FUnknown) && !UID_IS(iid, Linux_ITimerHandler))) return UNSUPPORTED;
+   *out = ptr;
+   timer_add(ptr);
+   return OK;
+}
+static void VCALL pulse(void *ptr) {
+   Editor *e = OWNER(Editor, ptr, timer);
+   Instrument *s = e->s;
+   if (!s->p || !e->attached) return;
+   view_retain(e);
+   if (s->timer) {
+      const clap_plugin_timer_support_t *timer = s->p->get_extension(s->p, CLAP_EXT_TIMER_SUPPORT);
+      timer->on_timer(s->p, 1);
+   }
+   dispatch(s);
+   view_drop(e);
+}
+static bool start_clock(Instrument *s) {
+   static Steinberg_Linux_ITimerHandlerVtbl vt = {timer_query, timer_add, timer_drop, pulse};
+   Editor *e = s->editor;
+   Linux_IRunLoop *loop = NULL;
+   if (!e || !e->frame || e->frame->lpVtbl->queryInterface(e->frame, Steinberg_Linux_IRunLoop_iid, (void **)&loop) != OK || !loop)
+      return false;
+   e->timer.lpVtbl = &vt;
+   if (loop->lpVtbl->registerTimer(loop, &e->timer, 16) != OK) { loop->lpVtbl->release(loop); return false; }
+   e->loop = loop;
+   return true;
+}
+static void stop_clock(Instrument *s) {
+   Editor *e = s->editor;
+   if (!e || !e->loop) return;
+   Linux_IRunLoop *loop = e->loop;
+   e->loop = NULL;
+   loop->lpVtbl->unregisterTimer(loop, &e->timer);
+   loop->lpVtbl->release(loop);
+}
+#endif
+static Result VCALL frame_set(void *self, IPlugFrame *frame) {
+   Editor *e = self;
+   if (e->frame == frame) return OK;
+   if (frame) frame->lpVtbl->addRef(frame);
+#if defined(__linux__)
+   if (e->attached) stop_clock(e->s);
+#endif
+   if (e->frame) e->frame->lpVtbl->release(e->frame);
+   e->frame = frame;
+#if defined(__linux__)
+   if (frame && e->attached && !start_clock(e->s)) return NO;
+#endif
+   return OK;
+}
+
+static Result VCALL platform(void *self, const char *type) { (void)self; return type && !strcmp(type, VIEW_API) ? OK : NO; }
+static Result VCALL attach(void *self, void *parent, const char *type) {
+   Editor *e = self;
+   Instrument *s = e->s;
+   if (!s->p || e->attached || !parent || platform(self, type) != OK) return NO;
+   const char *api = NULL;
+   bool floating = false;
+   if (!s->gui->get_preferred_api(s->p, &api, &floating)) return NO;
+   clap_window_t w = {.api = api};
+#if defined(__linux__)
+   w.x11 = (unsigned long)(uintptr_t)parent;
+#else
+   w.ptr = parent;
+#endif
+   if (!start_clock(s)) return NO;
+   if (!s->gui->set_parent(s->p, &w) || !s->gui->show(s->p)) { stop_clock(s); return NO; }
+   e->attached = true;
+   return OK;
+}
+static Result VCALL detach(void *self) {
+   Editor *e = self;
+   Instrument *s = e->s;
+   if (!e->attached || !s->p) return NO;
+   e->attached = false;
+   stop_clock(s);
+   s->gui->hide(s->p);
+   /* Hosts may reattach the same view to a different native parent. */
+   s->gui->destroy(s->p);
+   dispatch(s);
+   const char *api = NULL;
+   bool floating = false;
+   if (!s->gui->get_preferred_api(s->p, &api, &floating) || !s->gui->create(s->p, api, false)) return NO;
+   return OK;
+}
+static Result VCALL size_get(void *self, ViewRect *r) {
+   Instrument *s = ((Editor *)self)->s;
+   uint32_t w, h;
+   if (!r || !s->p || !s->gui->get_size(s->p, &w, &h)) return NO;
+   *r = (ViewRect){0, 0, (int32_t)w, (int32_t)h};
+   return OK;
+}
+static Result VCALL size_check(void *self, ViewRect *r) {
+   Instrument *s = ((Editor *)self)->s;
+   if (!r || !s->p || r->right <= r->left || r->bottom <= r->top) return INVALID;
+   uint32_t w = (uint32_t)r->right - (uint32_t)r->left, h = (uint32_t)r->bottom - (uint32_t)r->top;
+   if (!s->gui->adjust_size(s->p, &w, &h) || r->left > INT32_MAX - (int32_t)w || r->top > INT32_MAX - (int32_t)h) return NO;
+   r->right = r->left + (int32_t)w;
+   r->bottom = r->top + (int32_t)h;
+   return OK;
+}
+static Result VCALL size_set(void *self, ViewRect *r) {
+   Instrument *s = ((Editor *)self)->s;
+   if (!r || !s->p || r->right <= r->left || r->bottom <= r->top) return INVALID;
+   return s->gui->set_size(s->p, (uint32_t)r->right - (uint32_t)r->left, (uint32_t)r->bottom - (uint32_t)r->top) ? OK : NO;
+}
+static Result VCALL can_resize(void *self) { (void)self; return OK; }
+static Result VCALL focus_view(void *self, VBool state) { (void)self; (void)state; return OK; }
+static Result VCALL wheel(void *self, float distance) { (void)self; (void)distance; return NO; }
+static Result VCALL view_key(void *self, TChar k, int16_t code, int16_t mods) {
+   (void)self; (void)k; (void)code; (void)mods;
+   return NO; /* native editor handles keys while focused */
+}
+static IPlugView *VCALL create_view(void *self, const char *name) {
+   static Steinberg_IPlugViewVtbl vt = {view_query, view_retain, view_drop, platform, attach, detach, wheel, view_key, view_key,
+                                         size_get, size_set, focus_view, frame_set, can_resize, size_check};
+   Instrument *s = CONTROLLER(self);
+   if (!s->p || s->editor || !name || strcmp(name, "editor")) return NULL;
+   bool floating = false;
+   const char *api = NULL;
+   Editor *e = calloc(1, sizeof *e);
+   if (!e) return NULL;
+   dispatch(s);
+   if (!s->gui->get_preferred_api(s->p, &api, &floating) || floating || !s->gui->create(s->p, api, false)) { free(e); return NULL; }
+   e->view.lpVtbl = &vt;
+   atomic_init(&e->refs, 1);
+   e->s = s;
+   s->editor = e;
+   retain(&s->component);
+   return &e->view;
+}

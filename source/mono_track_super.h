@@ -57,9 +57,7 @@ static const char *const su_routing[3] = {"NORMAL", "AB=MIX", "6xMONO"};
 static const char *const su_per[SU_PER] = {"MACHINE", "OUT AB", "OUT CD", "OUT EF", "INPUT"};
 static const unsigned char su_first[SU_TRACKS] = {MT_SAW, MT_PULS, MT_ENS, MT_STAT, MT_PAR, MT_DYN};
 
-/* At 8 kHz the input FIR looks ahead by 221 native samples. Keep
- * space for the 35 input frames and rounding at a block boundary. */
-enum { SU_PIPE = 18, SU_TRANSFER = 2 * MT_FRAMES };
+enum { SU_TRANSFER = 2 * MT_FRAMES };
 typedef struct {
    Voice *voice;
    VoiceInit init;
@@ -149,7 +147,8 @@ typedef struct {
    uint32_t latency;
    uint64_t captured, rendered;
    uint8_t frame_ranges;             /* one encoding for a whole control frame */
-   SuBlock pipe[SU_PIPE];
+   SuBlock *pipe;                    /* control frames held through FIR and input lookahead */
+   uint32_t pipe_size;
    SuPending late[2];                /* the staggered transfers to tracks 3 and 4 */
    int pos;
    MonoSix six;
@@ -1461,7 +1460,7 @@ static void su_stagger(SuPending *late, SuTrackBlock *part, int32_t *w) {
 /* Latch the CPU words on the input timeline after this sample's events.
  * Initialize at time zero and start the regular two-block clock on block 1. */
 static void su_capture(Super *u) {
-   SuBlock *p = &u->pipe[u->captured % SU_PIPE];
+   SuBlock *p = &u->pipe[u->captured % u->pipe_size];
    /* Reuse the last control frame while the editor publishes the six
     * tracks. The DSP can keep rendering without waiting on the editor. */
    const bool frame_start = !u->captured || (u->captured % MT_CONTROL_BLOCKS == 1 && !atomic_load(&u->changing_ranges));
@@ -1523,7 +1522,7 @@ static void su_capture(Super *u) {
 /* Render once the current block and the samples ahead of it for EXT are available. */
 static void su_render(Super *u) {
    const uint64_t block = u->rendered++;
-   SuBlock *p = &u->pipe[block % SU_PIPE];
+   SuBlock *p = &u->pipe[block % u->pipe_size];
    int32_t (*w)[MT_WORDS] = p->w, bus[3][MK_BUS];
    m6_prch(&u->six, w, block % MT_CONTROL_BLOCKS == 1);
    for (int t = 0; t < SU_TRACKS; ++t) {
@@ -1587,8 +1586,10 @@ static void su_frame(Super *u, const double in[2], double out[3][2]) {
    rs_push(&u->up, (Frame){{in[0], in[1]}});
    /* The same sample position as rs_ready, without the FIR lookahead.
     * Capture the controls now, render only when real input is available. */
-   const uint64_t last = (u->captured + 1) * MT_FRAMES - 1;
-   if (!u->captured || (int64_t)floor((double)last * u->up.ratio) <= u->up.last) su_capture(u);
+   /* Below 2756.25 Hz a single host sample can span several blocks. */
+   if (!u->captured) su_capture(u);
+   while ((int64_t)floor((double)((u->captured + 1) * MT_FRAMES - 1) * u->up.ratio) <= u->up.last)
+      su_capture(u);
    while (rs_ready(&u->up)) {
       const Frame f = rs_pop(&u->up);
       su_collect(u, f.x);
@@ -1680,6 +1681,8 @@ static void su_reset(Super *u) {
 }
 
 static void su_free(Super *u) {
+   free(u->pipe);
+   u->pipe = NULL;
    free(u->up.kernel);
    u->up.kernel = NULL;
    for (int b = 0; b < 3; ++b) { free(u->down[b].kernel); u->down[b].kernel = NULL; }
@@ -1707,13 +1710,20 @@ static void su_destroy(const clap_plugin_t *p) {
 static bool su_activate(const clap_plugin_t *p, double rate, uint32_t min, uint32_t max) {
    (void)min; (void)max;
    Super *u = p->plugin_data;
-   if (u->active || !isfinite(rate) || rate < 8000 || rate > 768000) return false;
+   if (u->active || !isfinite(rate) || rate < MT_MIN_RATE || rate > MT_MAX_RATE) return false;
    u->direct = rate == NATIVE;
    if (!u->direct) {
       bool ok = rs_prepare(&u->up, rate, NATIVE);
       for (int b = 0; b < 3; ++b) ok = ok && rs_prepare(&u->down[b], NATIVE, rate);
       if (!ok) { su_free(u); return false; }
    }
+   /* Controls may lead rendering by the input FIR, one whole host
+    * sample, the 35 native samples collected by the DSPs, and an
+    * incomplete block. Allocate once, never during processing. */
+   uint32_t ahead = u->direct ? 0 : (uint32_t)ceil((u->up.half + 1) / u->up.ratio);
+   u->pipe_size = 2 + (ahead + M6_INPUT + MT_FRAMES - 1) / MT_FRAMES;
+   u->pipe = calloc(u->pipe_size,sizeof *u->pipe);
+   if (!u->pipe) { su_free(u); return false; }
    for (int t = 0; t < SU_TRACKS; ++t) { u->track[t]->rate = rate; u->track[t]->direct = true; }
    const int preview = atomic_load(&u->preview.request);
    su_reset(u);
@@ -2219,6 +2229,7 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
    if (!pr->frames_count) su_transport(u, &run, pr->transport, 0, 0);
    for (uint32_t n = 0; n < pr->frames_count; ++n) {
       const clap_event_transport_t *change = n ? NULL : pr->transport;
+#ifndef MT_VST3
       uint32_t until = next;
       for (; until < count; ++until) {
          const clap_event_header_t *h = ev->get(ev, until);
@@ -2226,6 +2237,7 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
          const clap_event_transport_t *t = su_time_event(h);
          if (t) change = t;
       }
+#endif
       if (!n || change) su_transport(u, &run, change, n, pr->frames_count);
       const bool playing = run.playing;
       const double per_frame = run.step + (n-run.first) * run.accel;
@@ -2262,7 +2274,18 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
        * Keep its settings even if a control frame falls between these events. */
       if (before != u->track[0]->seq.pat && !u->track[0]->seq.step && !u->track[0]->seq.clock &&
           u->scene_at != u->track[0]->seq.pat) u->arp_wrap = u->kit_wrap = true;
+#ifdef MT_VST3
+      /* VST3 supplies one transport per block. Its parameter queues
+       * and note list can be merged in order, without a lookahead pass
+       * or any limit on the number of automation points in a block. */
+      for (; next < count; ++next) {
+         const clap_event_header_t *h = ev->get(ev, next);
+         if (h && h->time > n) break;
+         if (h) su_event(u, h);
+      }
+#else
       for (; next < until; ++next) su_event(u, ev->get(ev, next));
+#endif
       /* The arpeggiators' clock: the host's MIDI clocks while it plays, after the steps of the same clock as in the unit's
          clock routine; stopped, clocks of their own at the host's tempo, since the unit's clock never stops. */
       bool tick;
@@ -2310,9 +2333,13 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       atomic_store_explicit(&u->track[t]->ui.arp_step, running ? a->rhythm_step - 1 : -1, memory_order_relaxed);
       const uint64_t notes = u->poly && t == u->poly_track ? su_poly_notes(u) : 0;
       atomic_store_explicit(&u->track[t]->ui.poly_notes, notes, memory_order_relaxed);
+#ifndef MT_VST3
       ui_flush(u->track[t], pr->out_events);
+#endif
    }
+#ifndef MT_VST3
    su_ui_flush(u, pr->out_events);
+#endif
    const uint32_t answer = atomic_load_explicit(&u->sx_out_size, memory_order_acquire);
    if (answer && pr->out_events && pr->out_events->try_push) {   /* a dump that was asked for: the host copies it */
       const clap_event_midi_sysex_t e = {{sizeof e, pr->frames_count ? pr->frames_count - 1 : 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX, 0}, 0, u->sx_out, answer};
@@ -2356,6 +2383,10 @@ static bool su_params_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t
       const int t = (int)i / NPARAM, id = (int)i % NPARAM;
       if (!knobs_info(&u->track[t]->knobs[slot], (uint32_t)id, pi)) return false;
       pi->id = (clap_id)(offset + t * SU_STRIDE + id);
+      /* A machine change can reveal an unused SYN knob while audio
+       * runs. Keep its automation and modulation capabilities stable. */
+      if (id < P_AMP && (pi->flags & CLAP_PARAM_IS_HIDDEN))
+         pi->flags |= CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_REQUIRES_PROCESS | CLAP_PARAM_IS_MODULATABLE;
       if (id == P_POLY) pi->flags = CLAP_PARAM_IS_HIDDEN;
       snprintf(name, sizeof name, "%d %s%s", t + 1, slot ? "Extended " : "", pi->name);
       snprintf(module, sizeof module, "%s/TRACK %d/%s", slot ? "Extended" : "Normal", t + 1, pi->module);
@@ -2587,6 +2618,15 @@ static void su_params_flush(const clap_plugin_t *p, const clap_input_events_t *i
    su_joy_sync_all(u);
    su_ui_flush(u, out);
 }
+#ifdef MT_VST3
+/* Only the controller thread can call the VST3 component handler. Do
+ * not run the audio side of params.flush from that thread. */
+void mt_vst3_edits(const clap_plugin_t *p, const clap_output_events_t *out) {
+   Super *u = p->plugin_data;
+   for (int t = 0; t < SU_TRACKS; ++t) ui_flush(u->track[t], out);
+   su_ui_flush(u, out);
+}
+#endif
 static const clap_plugin_params_t su_params = {su_params_count, su_params_info, su_params_get, su_params_to_text, su_params_from_text, su_params_flush};
 
 /* ---- state: "MTSU", a version, SUPER's own parameters, then each track's state behind its length. Version 1 (Mono Track
@@ -3267,6 +3307,10 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
       atomic_store(&u->changed, true);
       atomic_store(&u->changing_ranges, false);
       su_main(p);
+      /* A newly restored kit can change parameter defaults. Invalidate
+       * the full cache when inactive. Active hosts get the live info,
+       * values and text updates in su_main without a restart. */
+      if (!u->active) rescan(u->track[0], CLAP_PARAM_RESCAN_ALL);
    }
    free(other);
    free(buf);
@@ -3320,7 +3364,7 @@ static bool su_gui_set_size(const clap_plugin_t *p, uint32_t w, uint32_t h) { re
 static bool su_gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
    Super *u = p->plugin_data;
    if (!gui_set_parent(su_shown(p), w)) return false;
-   u->parent = w->cocoa;
+   u->parent = gui_parent(w);
    return true;
 }
 static bool su_gui_show(const clap_plugin_t *p) { Super *u = p->plugin_data; u->hidden = false; return gui_show(su_shown(p)); }
@@ -3945,15 +3989,29 @@ static void su_show(Super *u, int t) {
    u->browser.open = browser;   /* undo and machine changes replace the underlying editor */
    s->gui_w = w;
    s->gui_h = h;
-   u->gui = gui_create(&s->plugin, CLAP_WINDOW_API_COCOA, false);
+   u->gui = gui_create(&s->plugin, MT_WINDOW_API, false);
    if (!u->gui) return;
-   if (u->parent) mt_gui_set_parent(s->gui, u->parent);
+   if (u->parent && !mt_gui_set_parent(s->gui, u->parent)) { gui_destroy(&s->plugin); u->gui = false; return; }
    if (u->hidden) mt_gui_hide(s->gui);
+#if !defined(__APPLE__)
+   else if (u->parent) mt_gui_show(s->gui);
+#endif
 }
+#endif
+
+#if defined(__linux__) && !defined(MT_CHECK)
+static void su_timer(const clap_plugin_t *p, clap_id timer) {
+   Super *u = p->plugin_data;
+   if (u->gui) mt_gui_pump(u->track[u->shown]->gui, timer);
+}
+static const clap_plugin_timer_support_t su_timers = {su_timer};
 #endif
 
 static void su_main(const clap_plugin_t *p) {
    Super *u = p->plugin_data;
+#if defined(__linux__) && !defined(MT_CHECK)
+   su_timer(p, CLAP_INVALID_ID);   /* fallback for hosts without timer support */
+#endif
    su_sysex_drain(u);
    for (int t = 0; t < SU_TRACKS; ++t)
       u->track[t]->plugin.desc = &descriptors[atomic_load(&u->track[t]->machine)];
@@ -3995,13 +4053,16 @@ static const void *su_extension(const clap_plugin_t *p, const char *id) {
    if (!strcmp(id, CLAP_EXT_NOTE_PORTS)) return &su_notes;
 #ifndef MT_CHECK
    if (!strcmp(id, CLAP_EXT_GUI)) return &su_gui_ext;
+#if defined(__linux__)
+   if (!strcmp(id, CLAP_EXT_TIMER_SUPPORT)) return &su_timers;
+#endif
 #endif
    return NULL;
 }
 
 static const char *const su_features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, CLAP_PLUGIN_FEATURE_STEREO, NULL};
 static const clap_plugin_descriptor_t su_descriptor = { .clap_version = CLAP_VERSION_INIT, .id = "works.reconstruction.monosuper",
-   .name = "Mono Super", .vendor = "Independent DSP", .url = "", .manual_url = "", .support_url = "", .version = MT_VERSION,
+   .name = MT_NAME, .vendor = MT_VENDOR, .url = MT_REPO, .manual_url = MT_REPO "#readme", .support_url = MT_REPO "/issues", .version = MT_VERSION,
    .description = "Six Monomachine tracks on its two DSP kernels, with NEIBOR, the mix buses, AB=MIX and 6xMONO, ported from its code",
    .features = su_features };
 

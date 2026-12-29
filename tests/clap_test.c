@@ -38,7 +38,7 @@
  *    length and speed there; asked back, it does not happen; PATTERN CHANGE at NOW; a start, a jump or a stop take it at
  *    once; BANK set on the first sample a start plays; NUMBER within a bank, and both; their modulation */
 #include <clap/clap.h>
-#include <dlfcn.h>
+#include "settings.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -411,21 +411,30 @@ static int crossings(const float *x, int a, int b) { int n = 0; for (int i = a +
 
 static float base_l[N], base_r[N], l[N], r[N];
 
+static Buffer capture_state(const Buffer *from, int version, int flags, int size) {
+   Buffer x = *from;
+   x.pos = 0; x.data[7] = (uint8_t)version; x.size = (uint64_t)size;
+   if (size > STATE_SIZE) x.data[STATE_SIZE] = (uint8_t)flags;
+   return x;
+}
+static Buffer capture_saved(const clap_plugin_t *x, uint32_t context) {
+   Buffer o = {{0}, 0, 0};
+   clap_ostream_t oo = {&o, buf_write};
+   CHECK(((const clap_plugin_state_context_t *)x->get_extension(x, CLAP_EXT_STATE_CONTEXT))->save(x, &oo, context), "save");
+   return o;
+}
+static bool capture_loads(const clap_plugin_t *x, Buffer in, uint32_t context) {
+   clap_istream_t ii = {&in, buf_read};
+   return ((const clap_plugin_state_context_t *)x->get_extension(x, CLAP_EXT_STATE_CONTEXT))->load(x, &ii, context);
+}
+
 int main(int argc, char **argv) {
    CHECK(argc > 1, "usage");
-   char home[1024], settings[1200], folder[1200];   /* the editor's settings are the test's own */
-   snprintf(home, sizeof home, "%s/mt_clap_test.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
-   CHECK(mkdtemp(home) && !setenv("HOME", home, 1), "the test's HOME");
-   snprintf(folder, sizeof folder, "mkdir -p '%s/Library/Application Support'", home);
-   snprintf(settings, sizeof settings, "%s/Library/Application Support/Mono Super.settings", home);
-   char path[1024];
-   const char *dot = strrchr(argv[1], '/');
-   snprintf(path, sizeof path, "%s/Contents/MacOS/Mono Super", argv[1]);
-   (void)dot;
-   void *lib = dlopen(path, RTLD_NOW);
-   CHECK(lib, "dlopen %s", dlerror());
-   const clap_plugin_entry_t *entry = dlsym(lib, "clap_entry");
-   CHECK(entry && entry->init(path), "entry");
+   CHECK(temporary_settings(), "temporary settings directory");
+   void *lib = module_open(argv[1]);
+   CHECK(lib, "load module");
+   const clap_plugin_entry_t *entry = module_symbol(lib, "clap_entry");
+   CHECK(entry && entry->init(argv[1]), "entry");
    factory = entry->get_factory("works.reconstruction.monosuper.tracks");
    CHECK(factory && factory->get_plugin_count(factory) == MACHINES + 2, "twenty-one machines that sound, GND GND, which makes none, and SUPER (tests/super_test.c)");
 
@@ -902,7 +911,6 @@ int main(int argc, char **argv) {
             const clap_plugin_params_t *pe = e->get_extension(e, CLAP_EXT_PARAMS);
             const clap_plugin_t *g = factory->create_plugin(factory, &counter, factory->get_plugin_descriptor(factory, 14)->id);
             CHECK(e->init(e) && g->init(g), "init");
-            CHECK(!system(folder), "folder");
             FILE *f = fopen(settings, "w");
             CHECK(f && fputs(pass ? "hide_precise 0\n" : "editor_width 1368\nhide_precise 1\n", f) >= 0 && !fclose(f), "settings");
             const clap_plugin_t *q = NULL;
@@ -1081,7 +1089,6 @@ int main(int argc, char **argv) {
          set_params(e, (Set[]){{AMP + 1, 0}, {AMP + 7, 0}}, 2);
          CHECK(at_tempo(e, 290, 4, 4) == 0 && at_tempo(e, 120, 4, 4) == 0, "no HOLD and no PORT have no tempo");
          /* Hide Precise Values hides these too */
-         CHECK(!system(folder), "folder");
          FILE *f = fopen(settings, "w");
          CHECK(f && fputs("hide_precise 1\n", f) >= 0 && !fclose(f), "settings");
          const clap_plugin_t *q = create(0);
@@ -1261,7 +1268,6 @@ int main(int argc, char **argv) {
          /* Hide Precise Values hides these too */
          set_params(e, (Set[]){{LFO, 0}, {LFO + 1, 4}, {ASSIGN, 0}}, 3);
          CHECK(pe->value_to_text(e, LFO + 7, 64, t, sizeof t) && strchr(t, '(') && pe->value_to_text(e, ASSIGN + 2, 64, t, sizeof t) && strchr(t, '('), "on PTCH");
-         CHECK(!system(folder), "folder");
          FILE *f = fopen(settings, "w");
          CHECK(f && fputs("hide_precise 1\n", f) >= 0 && !fclose(f), "settings");
          const clap_plugin_t *q = create(0);
@@ -1425,45 +1431,29 @@ int main(int argc, char **argv) {
             note 0, an effect's only; anything else is no state */
          {
             const clap_plugin_state_context_t *cq = q->get_extension(q, CLAP_EXT_STATE_CONTEXT);
-            Buffer (^state)(const Buffer *, int, int, int) = ^Buffer(const Buffer *from, int version, int flags, int size) {
-               Buffer x = *from;
-               x.pos = 0; x.data[7] = (uint8_t)version; x.size = (uint64_t)size;
-               if (size > STATE_SIZE) x.data[STATE_SIZE] = (uint8_t)flags;
-               return x;
-            };
-            Buffer (^saved)(const clap_plugin_t *, uint32_t) = ^Buffer(const clap_plugin_t *x, uint32_t context) {
-               Buffer o = {{0}, 0, 0};
-               clap_ostream_t oo = {&o, buf_write};
-               CHECK(((const clap_plugin_state_context_t *)x->get_extension(x, CLAP_EXT_STATE_CONTEXT))->save(x, &oo, context), "save");
-               return o;
-            };
-            bool (^loads)(const clap_plugin_t *, Buffer, uint32_t) = ^bool(const clap_plugin_t *x, Buffer in, uint32_t context) {
-               clap_istream_t ii = {&in, buf_read};
-               return ((const clap_plugin_state_context_t *)x->get_extension(x, CLAP_EXT_STATE_CONTEXT))->load(x, &ii, context);
-            };
             const uint32_t PROJECT = CLAP_STATE_CONTEXT_FOR_PROJECT, PRESET = CLAP_STATE_CONTEXT_FOR_PRESET;
             CHECK(cq && c.data[7] == 6 && c.size == STATE_SIZE, "a version 6 state to start from");
-            CHECK(loads(q, state(&c, 8, 1, STATE_SIZE + 1), PROJECT), "load version 8");
-            Buffer o = saved(q, PROJECT);
+            CHECK(capture_loads(q, capture_state(&c, 8, 1, STATE_SIZE + 1), PROJECT), "load version 8");
+            Buffer o = capture_saved(q, PROJECT);
             CHECK(o.size == STATE_SIZE + 1 && o.data[7] == 8 && o.data[STATE_SIZE] == 1 && !memcmp(o.data + 8, c.data + 8, STATE_SIZE - 8), "saved: %d bytes, version %d", (int)o.size, o.data[7]);
-            o = saved(q, PRESET);
+            o = capture_saved(q, PRESET);
             CHECK(o.size == STATE_SIZE && o.data[7] == 6, "a preset with it: %d bytes, version %d", (int)o.size, o.data[7]);
-            CHECK(loads(q, state(&c, 6, 0, STATE_SIZE), PRESET) && saved(q, PROJECT).data[7] == 8, "a preset's load forgot it");
-            CHECK(loads(q, state(&c, 6, 0, STATE_SIZE), PROJECT) && (o = saved(q, PROJECT)).size == STATE_SIZE && o.data[7] == 6, "a project's load kept it");
-            CHECK(loads(q, state(&c, 8, 0, STATE_SIZE + 1), PROJECT) && saved(q, PROJECT).data[7] == 6, "version 8 with no bit");
+            CHECK(capture_loads(q, capture_state(&c, 6, 0, STATE_SIZE), PRESET) && capture_saved(q, PROJECT).data[7] == 8, "a preset's load forgot it");
+            CHECK(capture_loads(q, capture_state(&c, 6, 0, STATE_SIZE), PROJECT) && (o = capture_saved(q, PROJECT)).size == STATE_SIZE && o.data[7] == 6, "a project's load kept it");
+            CHECK(capture_loads(q, capture_state(&c, 8, 0, STATE_SIZE + 1), PROJECT) && capture_saved(q, PROJECT).data[7] == 6, "version 8 with no bit");
             static const struct { int version, flags, size; } no[] = {{8, 1, STATE_SIZE}, {8, 1, STATE_SIZE + 2}, {8, 4, STATE_SIZE + 1}, {8, 0x81, STATE_SIZE + 1},
                                                                          {8, 3, STATE_SIZE + 1}, {6, 1, STATE_SIZE + 1}, {7, 0, STATE_SIZE}, {10, 1, STATE_SIZE + 1}};
             for (int i = 0; i < (int)(sizeof no / sizeof *no); ++i)
-               CHECK(!loads(q, state(&c, no[i].version, no[i].flags, no[i].size), PROJECT), "refused %d: version %d, bits %d, %d bytes", i, no[i].version, no[i].flags, no[i].size);
+               CHECK(!capture_loads(q, capture_state(&c, no[i].version, no[i].flags, no[i].size), PROJECT), "refused %d: version %d, bits %d, %d bytes", i, no[i].version, no[i].flags, no[i].size);
             /* an effect: bit 1 is its note 0, as version 7 */
             const clap_plugin_t *fx = create(FX0 + 1);
-            Buffer e = saved(fx, PROJECT);
+            Buffer e = capture_saved(fx, PROJECT);
             CHECK(e.size == STATE_SIZE && e.data[7] == 7, "a new effect saves version %d", e.data[7]);
             for (int bits = 1; bits <= 3; bits += 2) {
-               CHECK(loads(fx, state(&e, 8, bits, STATE_SIZE + 1), PROJECT), "effect, bits %d", bits);
-               o = saved(fx, PROJECT);
+               CHECK(capture_loads(fx, capture_state(&e, 8, bits, STATE_SIZE + 1), PROJECT), "effect, bits %d", bits);
+               o = capture_saved(fx, PROJECT);
                CHECK(o.size == STATE_SIZE + 1 && o.data[7] == 8 && o.data[STATE_SIZE] == bits, "effect, bits %d saved %d", bits, o.data[STATE_SIZE]);
-               o = saved(fx, PRESET);
+               o = capture_saved(fx, PRESET);
                CHECK(o.size == STATE_SIZE && o.data[7] == (bits & 2 ? 7 : 6), "effect, bits %d: a preset of version %d", bits, o.data[7]);
             }
             fx->destroy(fx);
@@ -2243,8 +2233,7 @@ int main(int argc, char **argv) {
       printf("FM+ STAT: %.1f%% of one core in real time\n", 100.0 * (double)(clock() - t0) / CLOCKS_PER_SEC / ((double)N / 44100));
    }
    entry->deinit();
-   snprintf(folder, sizeof folder, "rm -rf '%s'", home);
-   CHECK(!system(folder), "clean up");
+   CHECK(clean_settings(), "clean temporary settings");
    puts("PASS");
    return 0;
 }

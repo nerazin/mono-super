@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.png binary
+*.icns binary
+vendor/vst3/* -text whitespace=-trailing-space
