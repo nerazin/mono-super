@@ -1,7 +1,7 @@
 /* SysEx files for Mono Super. Included by mono_track_super.h.
  * SPDX-License-Identifier: GPL-3.0-only */
 
-_Static_assert(XP_LOCK_SLOTS == MT_SX_LOCKS && XP_CHORD_MAX == MT_SX_CHORDS, "file limits");
+_Static_assert((int)XP_LOCK_SLOTS == MT_SX_LOCKS && (int)XP_CHORD_MAX == MT_SX_CHORDS, "file limits");
 _Static_assert(MX_MESSAGE(MX_PATTERN_SIZE) <= MT_UI_SYSEX, "the editor's room for a dump");
 typedef struct {
    MtExport view;

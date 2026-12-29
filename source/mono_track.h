@@ -406,7 +406,9 @@ static void mt_filter(MonoTrack *t, const int32_t *w, int32_t hp_target, int32_t
    if (t->wide) mc_xeq(w[W_EQF], w[W_EQG], k.eq);
    else mc_eq(w[W_EQF], w[W_EQG], k.eq);
    mc_acc a = mc_shl(mc_w(w[W_DIST]), 1);
-   const int32_t drive = mc_drive[mc_sat(a) >> 15];
+   /* DIST is unipolar. Keep the table index in range even for a
+    * negative control word supplied directly to the core. */
+   const int32_t drive = mc_drive[a < 0 ? 0 : mc_sat(a) >> 15];
    a -= mc_w(0x800000);
    if (a < 0) a = 0;
    const int32_t over = mc_sat(a);

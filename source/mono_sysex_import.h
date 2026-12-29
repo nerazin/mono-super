@@ -4,7 +4,7 @@
 /* One bounded allocation per open file. Decode before showing any
  * controls. The review never sends MIDI commands, takes a kit, or needs
  * a pointer to a plug-in that the host could remove in a modal loop. */
-_Static_assert(MT_KITS == UI_PATTERNS && MT_WAVE_SLOTS <= UI_PATTERNS, "slot maps");
+_Static_assert((int)MT_KITS == UI_PATTERNS && (int)MT_WAVE_SLOTS <= UI_PATTERNS, "slot maps");
 typedef struct {
    MtImport view;
    uint8_t kit[MT_KITS][MX_KIT_SIZE], pattern[UI_PATTERNS][MX_PATTERN_SIZE];

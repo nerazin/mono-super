@@ -640,7 +640,7 @@ static bool mu_find_mode(bool wide, MuKind kind, double x, int32_t beside, doubl
    const double slack = 0.02 * fabs(x) + (unit == MU_NOTE || unit == MU_TIMES ? 0 : unit == MU_DB ? 0.3 : 0.06);   /* what a text's rounding takes, and "0 dB" for the top */
    if (x < lo - slack || x > hi + slack) return false;
    *v = at / 10.0;
-   char near[32], whole[32];   /* a whole value beside it that reads the same is the one meant */
+   char near[64], whole[64];   /* a whole value beside it that reads the same is the one meant */
    mu_text(kind, mu_scaled(wide,kind, mu_word(*v), beside), near, sizeof near);
    for (int k = (at + 5) / 10, n = 0; n < 2 && unit != MU_NOTE; ++n, k = at / 10 + (at % 10 < 5)) {   /* the nearer one first */
       mu_text(kind, mu_scaled(wide,kind, mu_word(k), beside), whole, sizeof whole);
@@ -660,7 +660,7 @@ static bool mu_typed_mode(bool wide, MuKind kind, const char *text, int32_t besi
    }
    const bool every = mu_unit(kind) == MU_BLEND || mu_unit(kind) == MU_RANGE;   /* their texts are words: any step's may be typed */
    for (int k = 0; k <= 127; k += every ? 1 : k ? 63 : 64) {   /* else the ends that are words: "stopped", "off", "open", "holds"; DSND is off in the middle */
-      char t[32];
+      char t[64];
       if (!every && (k == 64) != (kind == MU_DSND)) continue;
       mu_text(kind, mu_scaled(wide,kind, k << 16, beside), t, sizeof t);
       if (!strcasecmp(text, t) && strcmp(t, "unused")) { *v = k; return true; }

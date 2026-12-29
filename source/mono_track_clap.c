@@ -594,7 +594,7 @@ static uint64_t lfo_interlace(const MtHost *h, int l) {
 
 /* What the editor draws by each LFO tab: the newest voice's LFOs, and where each voice's held value was sampled. */
 static void publish_lfos(Plugin *s) {
-   _Static_assert(UI_VOICES == MT_VOICES, "one held value per voice");
+   _Static_assert((int)UI_VOICES == MT_VOICES, "one held value per voice");
    const MtHost *h = &allocated_voice(s, s->poly ? s->alloc.voice[0] : 0)->cpu;
    publish_motion(&s->ui, h);
    const int holds = s->poly && s->alloc.count ? s->alloc.count : 1;
@@ -1249,7 +1249,7 @@ static void seq_step(Plugin *s, int step) {
    const MtPattern *q = pat_now(s);
    const unsigned bits = pat_bits(q, step);
    seq_apply(s, step, bits & MT_TRIG_AMP, false);
-   _Static_assert(UI_CHORD_MAX == MT_CHORD && UI_PAT_BYTES == UI_MASKS * 8 + 2 + MT_STEPS * (1 + UI_CHORD + MT_LOCKS), "a step's sizes");
+   _Static_assert((int)UI_CHORD_MAX == MT_CHORD && UI_PAT_BYTES == UI_MASKS * 8 + 2 + MT_STEPS * (1 + UI_CHORD + MT_LOCKS), "a step's sizes");
    uint8_t chord[MT_CHORD], midi[128] = {0};
    mt_ui_chord(q, step, chord);
    if (s->poly) {   /* what MIDI in holds: what is held, but not by the sequencer */
@@ -1958,8 +1958,8 @@ static void note_text(const MtKnobs *s, double whole, bool brief, char *out, uin
       snprintf(name, sizeof name, "%.*f", bars < 10 ? 2 - brief : bars < 100 && !brief, bars);
       if (strchr(name, '.')) {   /* 2, not 2.00 */
          size_t n = strlen(name);
-         while (name[n - 1] == '0') name[--n] = 0;
-         if (name[n - 1] == '.') name[--n] = 0;
+         while (n && name[n - 1] == '0') name[--n] = 0;
+         if (n && name[n - 1] == '.') name[--n] = 0;
       }
       snprintf(out, cap, "%s%s bar%s", fabs(bars - strtod(name, NULL)) > 1e-6 ? "\u2248" : "", name, strcmp(name, "1") ? "s" : "");
       return;
@@ -2025,7 +2025,7 @@ static bool cycle_pick(double whole, int mult_now, int *spd, int *mult) {
    }
    return true;
 }
-_Static_assert(MU_ID_BASE == P_FILT && MU_ID_DSND == P_EFX + 4 && MU_ID_DBAS == P_EFX + 6 && MU_ID_LFO == P_LFO && MU_ID_LEVEL == P_LEVEL && MU_ID_ASSIGN == P_ASSIGN, "ids");
+_Static_assert((int)MU_ID_BASE == P_FILT && MU_ID_DSND == P_EFX + 4 && MU_ID_DBAS == P_EFX + 6 && (int)MU_ID_LFO == P_LFO && (int)MU_ID_LEVEL == P_LEVEL && (int)MU_ID_ASSIGN == P_ASSIGN, "ids");
 /* The knobs that read in real units too, in brackets: SPD, DTIM and mono_track_units.h's. */
 static bool precise(int m, int id) { return list_field(id) == L_SPD || id == P_DTIM || mu_kind(m, id); }
 static _Atomic bool precise_hidden;   /* a setting of the editor's: none of them reads so, in any instance */
@@ -2073,7 +2073,7 @@ static void unit_text(const MtKnobs *s, int id, double v, double by, char *out, 
    const int32_t side = kind == MU_INTL || kind == MU_DTIME ? tick_of(atomic_load_explicit(&s->owner->ui.bpm, memory_order_relaxed)) : knob_word(by);   /* INTL and DDRW TIME use tempo */
    const int step = mu_step(kind, knob_word(v), side), reads = mu_step(kind, knob_word(x), side);
    x += step < reads ? -0.1 : step > reads ? 0.1 : 0;   /* 63.96 plays as 63 and reads 63.9 */
-   char n[32], t[32];
+   char n[32], t[64];
    /* The first active position can be less than half a displayed tenth. */
    if (wide_knobs(s) && (kind == MU_BASE || kind == MU_CVOL) && !x && knob_word(v) >= 256) x = 0.1;
    number_text(s, id, x, n, sizeof n);
@@ -2510,7 +2510,7 @@ static bool state_take(Plugin *s, const uint8_t *buf, uint64_t got, uint32_t con
    const int count = version == 1 ? 61 : version == 2 ? 65 : version < 5 ? P_ASSIGN : version < 9 ? P_BANK : version == 9 ? P_PAT_NOW + 1 : NPARAM;
    const uint64_t top = version == 9 ? STATE_V9 : STATE_V10;   /* where the pattern list starts */
    const int n = version >= 9 && got >= top ? buf[top - 1] : 0, rec = 1 + (version == 11 ? PAT11 : PAT_BYTES);
-   const uint64_t size = version == 1 ? STATE_V1 : version < 4 ? STATE_16(count) : version < 6 ? STATE_64(count) : version < 8 ? STATE_V6
+   const uint64_t size = version == 1 ? STATE_V1 : version < 4 ? (uint64_t)STATE_16(count) : version < 6 ? (uint64_t)STATE_64(count) : version < 8 ? STATE_V6
                        : version == 8 ? STATE_V8 : top + (uint64_t)n * rec;
    if (got != size || n > UI_PATTERNS) return false;
    const int flags = version == 8 ? buf[STATE_V6] : version >= 9 ? buf[top - 2] : 0;

@@ -863,8 +863,8 @@ static int su_dump_kit(const Super *u, int k, uint8_t *out) {
  * 0x1b69, 0xf7. The words are what the DSPs get: the wave's 1024 samples and its nine band-limited copies, which the sender
  * made: the plug-in computes none, as the unit. */
 enum { MX_WAVE = 0x5d, MX_WAVE_ASK = 0x5e, MX_WAVE_BYTES = 2044 * 3, MX_WAVE_PACKED = MX_WAVE_BYTES / 7 * 8, MX_WAVE_MESSAGE = 14 + MX_WAVE_PACKED + 5 };
-_Static_assert(MX_WAVE_MESSAGE <= SU_SYSEX_OUT, "a waveform's dump goes through the SysEx queues");
-_Static_assert(MX_WAVE_MESSAGE == MT_WAVE_DUMP, "the editor has room for a waveform");
+_Static_assert((int)MX_WAVE_MESSAGE <= SU_SYSEX_OUT, "a waveform's dump goes through the SysEx queues");
+_Static_assert((int)MX_WAVE_MESSAGE == MT_WAVE_DUMP, "the editor has room for a waveform");
 static bool su_wave_ok(const uint8_t *msg, int n) {
    unsigned sum = 0;
    if (n != MX_WAVE_MESSAGE || msg[7] != 1 || msg[8] != 1 || msg[9] >= 64) return false;
@@ -1397,7 +1397,8 @@ static void su_poly_sync(Super *u) {
       u->poly_track = c->poly_track = track;
    }
    if (on != u->poly && u->captured) c->env = c->env_a = 1;
-   u->poly = c->poly = on;
+   c->poly = on;
+   u->poly = on;
    memset(c->keys, 0, sizeof c->keys);
    for (int t = 0; t < SU_TRACKS; ++t) {
       Plugin *s = u->track[t];
@@ -2373,13 +2374,20 @@ static const clap_plugin_audio_ports_t su_ports = {su_ports_count, su_ports_get}
 enum { SU_LANES = SU_TRACKS * NPARAM + SU_PARAMS };
 _Static_assert(SU_OWN + SU_PARAMS <= SU_ALT, "the two automation ranges must not overlap");
 static uint32_t su_params_count(const clap_plugin_t *p) { (void)p; return 2 * SU_LANES; }
+static bool su_prefix(char *text, size_t cap, const char *prefix) {
+   const size_t n = strlen(text), k = strlen(prefix);
+   if (n + k >= cap) return false;
+   memmove(text + k, text, n + 1);
+   memcpy(text, prefix, k);
+   return true;
+}
 static bool su_params_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t *pi) {
    const Super *u = p->plugin_data;
    if (i >= su_params_count(p) || !pi) return false;
    const int offset = i >= SU_LANES ? SU_ALT : 0;
    const int slot = atomic_load(&u->primary) ^ (offset != 0);
    i %= SU_LANES;
-   char name[sizeof pi->name], module[sizeof pi->module];
+   char prefix[32];
    if (i < SU_TRACKS * NPARAM) {
       const int t = (int)i / NPARAM, id = (int)i % NPARAM;
       if (!knobs_info(&u->track[t]->knobs[slot], (uint32_t)id, pi)) return false;
@@ -2389,11 +2397,10 @@ static bool su_params_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t
       if (id < P_AMP && (pi->flags & CLAP_PARAM_IS_HIDDEN))
          pi->flags |= CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_REQUIRES_PROCESS | CLAP_PARAM_IS_MODULATABLE;
       if (id == P_POLY) pi->flags = CLAP_PARAM_IS_HIDDEN;
-      snprintf(name, sizeof name, "%d %s%s", t + 1, slot ? "Extended " : "", pi->name);
-      snprintf(module, sizeof module, "%s/TRACK %d/%s", slot ? "Extended" : "Normal", t + 1, pi->module);
-      snprintf(pi->name, sizeof pi->name, "%s", name);
-      snprintf(pi->module, sizeof pi->module, "%s", module);
-      return true;
+      snprintf(prefix, sizeof prefix, "%d %s", t + 1, slot ? "Extended " : "");
+      if (!su_prefix(pi->name, sizeof pi->name, prefix)) return false;
+      snprintf(prefix, sizeof prefix, "%s/TRACK %d/", slot ? "Extended" : "Normal", t + 1);
+      return su_prefix(pi->module, sizeof pi->module, prefix);
    }
    const int k = (int)i - SU_TRACKS * NPARAM, f = k % SU_PER;
    memset(pi, 0, sizeof *pi);
@@ -2424,13 +2431,8 @@ static bool su_params_info(const clap_plugin_t *p, uint32_t i, clap_param_info_t
       snprintf(pi->name, sizeof pi->name, "%d %s", k / SU_PER + 1, su_per[f]);
       snprintf(pi->module, sizeof pi->module, "TRACK %d/ROUTING", k / SU_PER + 1);
    }
-   snprintf(module, sizeof module, "%s/%s", slot ? "Extended" : "Normal", pi->module);
-   snprintf(pi->module, sizeof pi->module, "%s", module);
-   if (slot) {
-      snprintf(name, sizeof name, "Extended %s", pi->name);
-      snprintf(pi->name, sizeof pi->name, "%s", name);
-   }
-   return true;
+   return su_prefix(pi->module, sizeof pi->module, slot ? "Extended/" : "Normal/") &&
+          (!slot || su_prefix(pi->name, sizeof pi->name, "Extended "));
 }
 static bool su_params_get(const clap_plugin_t *p, clap_id id, double *v) {
    const Super *u = p->plugin_data;
@@ -2529,7 +2531,7 @@ static bool su_params_to_text(const clap_plugin_t *p, clap_id id, double v, char
    if (k == SU_SWING) snprintf(out, cap, "%d%%", su_number_value(u, slot, k, (int)lrint(clamp(v, 0, su_hi(k)))));
    else if (su_number(k)) {
       const int n = (int)lrint(clamp(v, 0, su_hi(k)));
-      char detail[32] = "", number[16];
+      char detail[64] = "", number[16];
       if (!mt_ui_precise_hidden()) su_detail(u, slot, k, n, detail, sizeof detail);
       if (su_signed(k)) snprintf(number, sizeof number, "%+d", n - 64);
       else snprintf(number, sizeof number, "%d", su_number_value(u, slot, k, n));
