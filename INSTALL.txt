@@ -39,4 +39,4 @@ of a project before updating. Hosts treat CLAP and VST3 as different
 instruments. A DAW cannot generally replace one with the other automatically.
 
 Manual, verification limits, source and issue tracker
-https://github.com/nerazin/mono-super-clap
+https://github.com/nerazin/mono-super

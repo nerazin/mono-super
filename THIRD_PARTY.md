@@ -2,7 +2,7 @@
 
 Mono Super is distributed under the GNU General Public License, version 3
 only. See LICENSE. The versioned source and build scripts accompany each
-release at https://github.com/nerazin/mono-super-clap/releases.
+release at https://github.com/nerazin/mono-super/releases.
 
 - The CLAP headers in vendor/clap are used under the MIT license. The full
   text is in vendor/clap/LICENSE in the source and licenses/CLAP.txt in the

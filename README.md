@@ -7,7 +7,7 @@ envelope, sample rate reduction, tempo-synced delay, level and three LFOs.
 Sequence up to 64 steps in each of 128 patterns. Mix to stereo or route the
 three stereo pairs separately.
 
-**[Download Mono Super 1.0.0](https://github.com/nerazin/mono-super-clap/releases/tag/v1.0.0)** ·
+**[Download Mono Super 1.0.0](https://github.com/nerazin/mono-super/releases/tag/v1.0.0)** ·
 [Installation](#installation) · [Controls](#controls) ·
 [Accuracy and limits](#accuracy) · [Build from source](#build)
 
@@ -15,7 +15,7 @@ three stereo pairs separately.
 
 ## Installation
 
-Choose one ZIP from the [release page](https://github.com/nerazin/mono-super-clap/releases/tag/v1.0.0).
+Choose one ZIP from the [release page](https://github.com/nerazin/mono-super/releases/tag/v1.0.0).
 **Existing Bitwig projects use CLAP.** Keep that format when upgrading.
 If you're starting a new project, use either format supported by your host.
 
