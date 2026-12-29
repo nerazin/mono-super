@@ -18,7 +18,7 @@ static double ui_levelOf(View *view, const Ctl *c) {
 }
 static double ui_base(View *view, int ident) { double v = 0; view->params->get_value(view->p, (clap_id)ident, &v); return v; }
 /* A setup window, over the LFO page, its right edge by the track column. */
-static Rect ui_setupRect(View *view, int w) {
+static Rect ui_setupRect(int w) {
    static const double width[W_COUNT] = {178, 254, 484, 696, 300, 348, 686, 330};   /* the grid covers EFX too, the joystick's and the arpeggiator's FILT */
    return rect(1214 - width[w], 12, width[w], 254);
 }   /* over the tabs too, and down to the panels' bottom */
@@ -177,7 +177,7 @@ static void ui_drawBand(View *view) {
 /* The open window: its frame, its name, what its columns are, then its controls. */
 static void ui_drawWindow(View *view, Canvas *g) {
    static const char *const title[W_COUNT] = {"VEL SETUP", "KEY SETUP", "PATTERN", "JOYSTICK ASSIGN", "MULTI TRIG", "TRIG SETUP", "ARPEGGIATOR", "TRANSPOSE"};
-   const Rect w = ui_setupRect(view, view->setup);
+   const Rect w = ui_setupRect(view->setup);
 
    fillRound(view->canvas, shiftRect(inset(w, -2, -2), 0, 3), 10, C(DARK, 0.7));   /* a shadow, so the window reads as on top */
    fillRound(view->canvas, w, 8, C(PANEL, 1));
@@ -584,7 +584,7 @@ static void ui_drawWinButton(View *view, const Ctl *c) {
 }
 /* KIT: the number of the kit being played; a press opens the menu of the unit's memory. */
 static void ui_drawKit(View *view, const Ctl *c) {
-   const Rect box = ui_boxOf(view, c);
+   const Rect box = ui_boxOf(c);
    char t[16];
    snprintf(t, sizeof t, "%d", mt_ui_kit(view->p) + 1);
    drawText(view->canvas, c->label, rect(c->r.origin.x, c->r.origin.y, c->r.size.width, 14), 10, MEDIUM, C(MUTED, 1), LEFT);
@@ -627,7 +627,7 @@ static void ui_endOwn(View *view) {
 /* SUPER's six tracks under TRACK: the one this editor is of is lit; another's button brings its editor. */
 static void ui_drawTrackButton(View *view, const Ctl *c) {
    const bool on = c->id == view->track;
-   const Rect box = ui_boxOf(view, c);
+   const Rect box = ui_boxOf(c);
    if (c->id == 0) drawText(view->canvas, "TRACK", rect(c->r.origin.x, c->r.origin.y, 128, 14), 10, MEDIUM, C(MUTED, 1), LEFT);
    if (on) fillRound(view->canvas, box, 5, C(VALUE, 1));
    else strokeRound(view->canvas, box, 5, 1, C(MUTED, 0.8));
@@ -636,7 +636,7 @@ static void ui_drawTrackButton(View *view, const Ctl *c) {
 /* VEL and KEY under ASSIGN: a button that opens its setup window, lit while it is open. */
 static void ui_drawSetupButton(View *view, const Ctl *c) {
    const bool open = view->setup == c->id;
-   const Rect box = ui_boxOf(view, c);
+   const Rect box = ui_boxOf(c);
    if (c->id == (view->track >= 0 ? W_JOY : W_VEL)) drawText(view->canvas, "ASSIGN", rect(c->r.origin.x, c->r.origin.y, 128, 14), 10, MEDIUM, C(MUTED, 1), LEFT);   /* the first names them all */
    if (open) fillRound(view->canvas, box, 5, C(VALUE, 1));
    else strokeRound(view->canvas, box, 5, 1, C(MUTED, 0.8));
@@ -650,7 +650,7 @@ static int ui_patNext(View *view) { return atomic_load_explicit(&view->ui->next,
 /* PATTERN: the one playing, and the one waiting for its end; lit while the grid is open. */
 static void ui_drawPatternButton(View *view, const Ctl *c) {
    const bool open = view->setup == 2;
-   const Rect box = ui_boxOf(view, c);
+   const Rect box = ui_boxOf(c);
    drawText(view->canvas, c->label, rect(c->r.origin.x, c->r.origin.y, c->r.size.width, 14), 10, MEDIUM, C(MUTED, 1), LEFT);
    if (open) fillRound(view->canvas, box, 5, C(VALUE, 1));
    else strokeRound(view->canvas, box, 5, 1, C(MUTED, 0.8));
@@ -673,7 +673,7 @@ static void ui_followPatterns(View *view) {
 }
 static Rect ui_cellRect(View *view, int k) { const Rect r = view->c[view->grid].r; return rect(r.origin.x + 22 + k % 16 * kCellW, r.origin.y + k / 16 * kCellH, kCellW, kCellH); }
 /* The pad whose lane cell is at this point, or -1 between them. */
-static int ui_laneAt(View *view, Point pt) {
+static int ui_laneAt(Point pt) {
    for (int i = 0; i < UI_PAGE; ++i) {
       const double cx = i < 8 ? 43 + 54 * i : 505 + 54 * (i - 8);
       if (pt.x >= cx - 21 && pt.x < cx + 21) return i;
@@ -711,7 +711,7 @@ static void ui_setLane(View *view, int which, int k, bool on) {
 /* As FL Studio's step sequencer: a left press switches its cell, a right press clears it, and the drag gives every cell it
  * crosses on that lane the same state, as one undo step. */
 static void ui_pressLane(View *view, const Ctl *c, Point pt, bool right) {
-   const int pad = ui_laneAt(view, pt);
+   const int pad = ui_laneAt(pt);
    if (pad < 0 || (view->laneSet && c->id == 2)) return;
    const uint64_t m = view->laneSet ? mt_ui_track_mask(view->p, c->id) : atomic_load_explicit(&ui_pat(view)->mask[c->id], memory_order_relaxed);
    mt_ui_change_begin(view->p);   /* ended by mouseUp or rightMouseUp */
@@ -721,7 +721,7 @@ static void ui_pressLane(View *view, const Ctl *c, Point pt, bool right) {
    ui_setLane(view, c->id, pad, view->laneOn);
 }
 static void ui_paintLane(View *view, Point pt) {
-   int pad = ui_laneAt(view, pt);
+   int pad = ui_laneAt(pt);
    if (pad < 0) pad = pt.x < 43 ? 0 : pt.x > 883 ? UI_PAGE - 1 : -1;   /* past either end it crossed the last cell; between two, none yet */
    if (pad < 0) return;
    for (int k = MIN(pad, view->lanePad); k <= MAX(pad, view->lanePad); ++k) ui_setLane(view, view->laneDrag, k, view->laneOn);   /* a fast drag skips cells */
@@ -752,7 +752,7 @@ static void ui_drawGrid(View *view, const Ctl *c) {
       if (k == now) fillRound(view->canvas, cell, 4, C(VALUE, 1));
       else if (has) fillRound(view->canvas, cell, 4, C(MUTED, 0.45));
       else strokeRound(view->canvas, cell, 4, 1, C(LINE, 1));
-      if (k == next && next != now) strokeRound(view->canvas, inset(cell, -1, -1), 5, 2, C(VALUE, ui_pulse(view)));
+      if (k == next && next != now) strokeRound(view->canvas, inset(cell, -1, -1), 5, 2, C(VALUE, ui_pulse()));
       if (k == view->cursor) strokeRound(view->canvas, inset(cell, -1.5, -1.5), 5, 1.5, C(PLUME, 1));
       else if (k == view->gridHover && k != now) strokeRound(view->canvas, cell, 4, 1, C(LABEL, 0.7));
       const int kit = mt_ui_pattern_kit(view->p, k);
@@ -828,14 +828,14 @@ static void ui_drawTitle(View *view, const Ctl *c) {
    }
    drawText(view->canvas, c->label, text, 15, SEMI, color, c->section ? CENTER : LEFT);
    if (c->kind == C_MACHINE) {   /* a button: outlined, with the mark of a list */
-      const Rect box = ui_boxOf(view, c);
+      const Rect box = ui_boxOf(c);
       strokeRound(view->canvas, box, 5, 1, C(MUTED, view->list >= 0 && view->c[view->list].kind == C_MACHINE ? 1 : 0.8));
       drawText(view->canvas, "\u25be", rect(maxX(box) - 20, midY(box) - 9, 14, 18), 12, REGULAR, C(MUTED, 1), CENTER);
    }
    if (n) ui_drawChip(view, n, point(chip, c->section ? c->r.origin.y + 7 : midY(kMachineBox) - 7));
 }
 static void ui_drawChip(View *view, int n, Point o) {
-   char t[4];
+   char t[16];
    snprintf(t, sizeof t, "%d", n);
    const Rect r = rect(o.x, o.y, 16, 15);
    fillRound(view->canvas, r, 4, C(LOCK, 1));

@@ -66,9 +66,6 @@ static const CGFloat kStepW = 24, kLaneH2 = 144, kSemi = 2;   /* the rhythm and 
 static const CGFloat kBandY = 440, kBandH = 104, kStrip = 188;   /* the six tracks' band under the pads: a cell a track, 182 wide, then the unit's own */
 static const CGFloat kPolyRow = 28, kPolyGap = 4;
 static const char *const kNotes[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-/* The window to open in the editor made next: a track's own (JOY, ARP) stays open from track to track. */
-static int keepSetup = -1;
-static NSTimeInterval keepAt;
 static const CGFloat kCellW = 28, kCellH = 22;   /* the grid's cells */
 static const CGFloat kPadY = 324, kLaneY = 281, kLaneH = 14;   /* the pads, and the AMP, FILT and LFO lanes over them */
 static const CGFloat kDial = 22;   /* a knob's dial, up and down from its centre: the ring of 17, a lock's ring 4 out, 2 wide */
@@ -527,8 +524,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    _track = mt_ui_track(plugin);
    const int page = mt_ui_scale_page(plugin);
    _page = page <= [self lastPage] ? page : 0;   /* a shorter track leaves the window's choice intact */
-   if (_track >= 0 && keepSetup >= 0 && CACurrentMediaTime() - keepAt < 2) _setup = keepSetup;
-   keepSetup = -1;
+   _setup = mt_ui_take_setup(plugin);
    if (_track >= 0 && *mt_ui_grid_cursor(_p) >= 0) {
       _setup = W_PAT;
       _cursor = *mt_ui_grid_cursor(_p);
@@ -3754,14 +3750,11 @@ static uint64_t mixText(uint64_t h, const char *t) {
    case C_LANES: _laneSet = c->id; break;
    case C_STRIP:   /* the host brings that track's editor in place of this one; a window of the track's own opens in it again */
       if (c->id == _track) break;
-      if (_setup == W_JOY || _setup == W_ARP) { keepSetup = _setup; keepAt = CACurrentMediaTime(); }
-      mt_ui_show_track(_p, c->id);
+      mt_ui_show_track(_p, c->id, _setup == W_JOY || _setup == W_ARP ? _setup : -1);
       break;
    case C_ARP:
       if (c->id == _track) { [self showSetup:_setup == W_ARP ? -1 : W_ARP]; break; }
-      keepSetup = W_ARP;
-      keepAt = CACurrentMediaTime();
-      mt_ui_show_track(_p, c->id);
+      mt_ui_show_track(_p, c->id, W_ARP);
       break;
    case C_WIN: [self showSetup:_setup == c->id ? -1 : c->id]; break;
    case C_RHYTHM: {
@@ -3809,7 +3802,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
       _ownValue = mt_ui_own(_p, c->id);
       _ownLast = pt;
       break;
-   case C_TRACK: if (c->id != _track) mt_ui_show_track(_p, c->id); break;   /* the host brings that track's editor in place of this one */
+   case C_TRACK: if (c->id != _track) mt_ui_show_track(_p, c->id, -1); break;   /* the host brings that track's editor in place of this one */
    case C_MACHINE: [self openMachines:i]; _listPress = YES; _listAt = pt; break;   /* held and let go on a line, it picks it */
    case C_PATTERN: [self showSetup:_setup == 2 ? -1 : 2]; break;
    case C_CLOSE: [self showSetup:-1]; break;

@@ -30,14 +30,13 @@ static void ui_openOffset(View *view, int i, int step) {
    view->fieldBox = rect(center ? midX(box) - w / 2 : maxX(box) - w, setup ? floor(midY(box) - 8) : box.origin.y, w, 17);
    view->selected = true;
    view->invalid = false;
-   view->caret = (unsigned)strlen(t);
    view->field = true;
    ui_setHover(view, -1);
    view->dirty = true;
 }
 static void ui_openField(View *view, int i) { ui_openOffset(view, i, -1); }
 /* ---- picking a value from a list -------------------------------------------- */
-static bool ui_listed(View *view, int ident) { return ident >= P_LFO && ident < P_LEVEL && ((ident - P_LFO) % 8 == 2 || (ident - P_LFO) % 8 == 3); }
+static bool ui_listed(int ident) { return ident >= P_LFO && ident < P_LEVEL && ((ident - P_LFO) % 8 == 2 || (ident - P_LFO) % 8 == 3); }
 static void ui_openList(View *view, int i) {
    const Ctl *c = &view->c[i];
    view->list = i;
@@ -55,7 +54,7 @@ static void ui_openList(View *view, int i) {
 }
 /* SUPER's machines, under the machine's name: view->listId -1. */
 static void ui_openMachines(View *view, int i) {
-   const Rect b = ui_boxOf(view, &view->c[i]);
+   const Rect b = ui_boxOf(&view->c[i]);
    int n = 0;
    while (mt_ui_machine_name(n)) ++n;
    view->list = i;
@@ -200,16 +199,16 @@ static bool ui_switchOn(View *view, const Ctl *c) { return c->kind == C_KEYS ? v
 /* What a click on a control presses. A button drawn under its name is its box alone: the name is never part of it (the user,
  * 2026-12-03, for every button to come too). The drawing takes its box from here as well. A knob is its dial's rows alone,
  * the ring a lock adds included: its name and its value line never turn it (the user, 2026-12-04, for every knob to come too). */
-static bool ui_titled(View *view, const Ctl *c) { return c->kind == C_SETUP || c->kind == C_PATTERN || c->kind == C_KEYS || c->kind == C_TRACK || c->kind == C_KIT || (c->kind == C_SWITCH && c->section != 1); }
-static Rect ui_boxOf(View *view, const Ctl *c) {
+static bool ui_titled(const Ctl *c) { return c->kind == C_SETUP || c->kind == C_PATTERN || c->kind == C_KEYS || c->kind == C_TRACK || c->kind == C_KIT || (c->kind == C_SWITCH && c->section != 1); }
+static Rect ui_boxOf(const Ctl *c) {
    if (c->kind == C_MACHINE) return kMachineBox;
    if (c->kind == C_KNOB || c->kind == C_OKNOB) return rect(c->r.origin.x, c->r.origin.y + 50 - kDial, c->r.size.width, 2 * kDial);
-   if (!ui_titled(view, c)) return c->r;
+   if (!ui_titled(c)) return c->r;
    return rect(c->r.origin.x, c->r.origin.y + 17, c->r.size.width - (c->kind == C_KEYS ? 58 : 0), 24);   /* DEFAULT beside KEYBOARD CAPTURE's */
 }
 static void ui_drawSwitch(View *view, const Ctl *c) {
-   const bool on = ui_switchOn(view, c), inRow = !ui_titled(view, c);
-   const Rect box = ui_boxOf(view, c);
+   const bool on = ui_switchOn(view, c), inRow = !ui_titled(c);
+   const Rect box = ui_boxOf(c);
    if (!inRow) drawText(view->canvas, c->label, rect(c->r.origin.x, c->r.origin.y, c->r.size.width, 14), 10, MEDIUM, C(MUTED, 1), LEFT);
    const bool lit = c->kind == C_KEYS ? ui_keysReach(view) : on, waits = on && !lit;   /* KEYBOARD CAPTURE on while the keys go elsewhere: still plainly on */
    if (lit) fillRound(view->canvas, box, 5, C(VALUE, 1));
@@ -325,8 +324,8 @@ static void ui_setBits(View *view, unsigned b, int step) {
  * trigless). It also says what the unit cannot: its seven cells are the seven
  * data pages, and a page with a lock on this step burns amber. A step with locks
  * pulses, the unit's rapid flash slowed to stay comfortable to look at. */
-static double ui_pulse(View *view) { return 0.72 + 0.28 * sin(2 * M_PI * 2.5 * seconds()); }
-static int ui_pulseLevel(View *view) { return (int)lround(ui_pulse(view) * 8); }
+static double ui_pulse(void) { return 0.72 + 0.28 * sin(2 * M_PI * 2.5 * seconds()); }
+static int ui_pulseLevel(void) { return (int)lround(ui_pulse() * 8); }
 static void ui_drawPad(View *view, const Ctl *c) {
    const int step = ui_stepOf(view, c->id);
    const unsigned bits = ui_bits(view, step), pages = ui_stepPages(view, step);
@@ -337,7 +336,7 @@ static void ui_drawPad(View *view, const Ctl *c) {
    Canvas *g = view->canvas;
    saveAlpha(g);
    if (step >= ui_length(view)) setAlpha(g, 0.3);   /* past the pattern's end: kept, not played */
-   const double cx = midX(c->r), top = c->r.origin.y + 8, a = pages ? ui_pulseLevel(view) / 8.0 : 1;
+   const double cx = midX(c->r), top = c->r.origin.y + 8, a = pages ? ui_pulseLevel() / 8.0 : 1;
    const unsigned base = bits & 8 ? NOTE_OFF : trig ? TRIG : bits || pages ? TRIGLESS : LINE;
    for (int i = 0; i < 7; ++i) {
       const Rect cell = rect(cx - 21 + i * 6, top, 5, 9);

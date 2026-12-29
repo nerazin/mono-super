@@ -203,7 +203,7 @@ static int ui_hit(View *view, Point pt) {
       if (view->c[i].kind == C_PAD) {
          const Point o = point(midX(view->c[i].r), view->c[i].r.origin.y + 49);
          if (pt.x >= view->c[i].r.origin.x && pt.x < maxX(view->c[i].r) && pt.y >= view->c[i].r.origin.y && hypot(pt.x - o.x, fmax(0, pt.y - o.y)) <= 24) return i;
-      } else if (contains(pt, ui_boxOf(view, &view->c[i]))) return i;
+      } else if (contains(pt, ui_boxOf(&view->c[i]))) return i;
    }
    return -1;
 }
@@ -388,7 +388,7 @@ static void ui_mouseDown(View *view, UiEvent e) {
    ui_closeField(view, 2);   /* a click elsewhere takes what was typed */
    int i = ui_hit(view, pt);
    if (i < 0) i = ui_valueHit(view, pt);   /* a knob's value line: a double-click types it, nothing turns it */
-   if (view->setup >= 0 && i < 0 && !contains(pt, ui_setupRect(view, view->setup))) { ui_showSetup(view, -1); return; }   /* a click outside closes it */
+   if (view->setup >= 0 && i < 0 && !contains(pt, ui_setupRect(view->setup))) { ui_showSetup(view, -1); return; }   /* a click outside closes it */
    if (i < 0) return;
    const Ctl *c = &view->c[i];
    switch (c->kind) {
@@ -415,14 +415,11 @@ static void ui_mouseDown(View *view, UiEvent e) {
    case C_LANES: view->laneSet = c->id; break;
    case C_STRIP:   /* the host brings that track's editor in place of this one; a window of the track's own opens in it again */
       if (c->id == view->track) break;
-      if (view->setup == W_JOY || view->setup == W_ARP) { keepSetup = view->setup; keepAt = seconds(); }
-      mt_ui_show_track(view->p, c->id);
+      mt_ui_show_track(view->p, c->id, view->setup == W_JOY || view->setup == W_ARP ? view->setup : -1);
       break;
    case C_ARP:
       if (c->id == view->track) { ui_showSetup(view, view->setup == W_ARP ? -1 : W_ARP); break; }
-      keepSetup = W_ARP;
-      keepAt = seconds();
-      mt_ui_show_track(view->p, c->id);
+      mt_ui_show_track(view->p, c->id, W_ARP);
       break;
    case C_WIN: ui_showSetup(view, view->setup == c->id ? -1 : c->id); break;
    case C_RHYTHM: {
@@ -470,7 +467,7 @@ static void ui_mouseDown(View *view, UiEvent e) {
       view->ownValue = mt_ui_own(view->p, c->id);
       view->ownLast = pt;
       break;
-   case C_TRACK: if (c->id != view->track) mt_ui_show_track(view->p, c->id); break;   /* the host brings that track's editor in place of this one */
+   case C_TRACK: if (c->id != view->track) mt_ui_show_track(view->p, c->id, -1); break;   /* the host brings that track's editor in place of this one */
    case C_MACHINE: ui_openMachines(view, i); view->listPress = true; view->listAt = pt; break;   /* held and let go on a line, it picks it */
    case C_PATTERN: ui_showSetup(view, view->setup == 2 ? -1 : 2); break;
    case C_CLOSE: ui_showSetup(view, -1); break;
@@ -548,8 +545,8 @@ static void ui_mouseDown(View *view, UiEvent e) {
          return;
       }
       const bool lockEdit = ui_held(view) && ident < UI_LOCKS, rec = ui_turns(view, ident);
-      if (e.clickCount == 2 && contains(pt, ui_valueArea(view, c))) { if (ui_listed(view, ident)) { ui_openList(view, i); view->listPress = true; view->listAt = pt; } else ui_openField(view, i); return; }   /* the editor may be gone; a list's press, held and let go on a line, picks it */
-      if (!contains(pt, ui_boxOf(view, c))) return;
+      if (e.clickCount == 2 && contains(pt, ui_valueArea(view, c))) { if (ui_listed(ident)) { ui_openList(view, i); view->listPress = true; view->listAt = pt; } else ui_openField(view, i); return; }   /* the editor may be gone; a list's press, held and let go on a line, picks it */
+      if (!contains(pt, ui_boxOf(c))) return;
       if (c->kind == C_FADER && contains(pt, ui_valueArea(view, c))) return;   /* the number is for typing */
       if (e.clickCount == 2 && !lockEdit) {
          const double reset = mt_ui_snap(target, ident, view->info[ident].default_value);

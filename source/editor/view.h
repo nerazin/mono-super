@@ -17,16 +17,13 @@ static const double kStepW = 24, kLaneH2 = 144, kSemi = 2;   /* the rhythm and o
 static const double kBandY = 440, kBandH = 104, kStrip = 188;   /* the six tracks' band under the pads: a cell a track, 182 wide, then the unit's own */
 static const double kPolyRow = 28, kPolyGap = 4;
 static const char *const kNotes[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-/* The window to open in the editor made next: a track's own (JOY, ARP) stays open from track to track. */
-static int keepSetup = -1;
-static double keepAt;
 static const double kCellW = 28, kCellH = 22;   /* the grid's cells */
 static const double kPadY = 324, kLaneY = 281, kLaneH = 14;   /* the pads, and the AMP, FILT and LFO lanes over them */
 static const double kDial = 22;   /* a knob's dial, up and down from its centre: the ring of 17, a lock's ring 4 out, 2 wide */
 static const Rect kVersion = {{16, 1}, {228, 12}}, kMenuBox = {{16, 17}, {32, 24}};
 static const Rect kMachineBox = {{54, 17}, {170, 24}};   /* room at right for the SYN lock count */
 static const struct { const char *text; double x, y; } kNames[5] = {{"MIDI TRIGS", 936, 278}, {"LOCKS", 1136, 278}, {"SCALE", 936, 330}, {"LANES", 936, 382}, {"SWING", 1136, 382}};
-static void patternName(int k, char t[4]) { snprintf(t, 4, "%c%02d", 'A' + k / 16, k % 16 + 1); }
+static void patternName(int k, char t[4]) { snprintf(t, 4, "%c%02u", 'A' + k / 16, (unsigned)k % 16 + 1); }
 typedef struct { int kind, id, section; Rect r; const char *label; } Ctl;
 
 static const char *const kSection[4] = {NULL, "AMP", "FILT", "EFX"};   /* the first section is titled with the machine */
@@ -163,5 +160,4 @@ typedef struct View {
    bool visible, focused, dirty, field, fieldInitial, selected, invalid;
    char typed[CLAP_NAME_SIZE], initial[CLAP_NAME_SIZE];
    Rect fieldBox;
-   unsigned int caret;
 } View;

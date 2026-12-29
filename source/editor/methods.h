@@ -1,7 +1,7 @@
 /* Mono Super editor for Win32 and X11. SPDX-License-Identifier: GPL-3.0-only */
 static void ui_addUnit(View *view);
 static int ui_lastPage(View *view);
-static Rect ui_setupRect(View *view, int w);
+static Rect ui_setupRect(int w);
 static double ui_clampTo(View *view, int ident, double v);
 static void ui_drawBand(View *view);
 static void ui_drawWindow(View *view, Canvas * g);
@@ -42,7 +42,7 @@ static void ui_closeList(View *view);
 static void ui_hoverList(View *view, Point pt);
 static void ui_drawList(View *view);
 static void ui_closeField(View *view, int how);
-static Rect ui_boxOf(View *view, const Ctl * c);
+static Rect ui_boxOf(const Ctl * c);
 static void ui_drawSwitch(View *view, const Ctl * c);
 static void ui_drawKeep(View *view, const Ctl * c);
 static bool ui_focused(View *view);
@@ -51,7 +51,7 @@ static void ui_drawClear(View *view, const Ctl * c);
 static bool ui_canClear(View *view);
 static void ui_drawCopyButton(View *view, const Ctl * c, int index);
 static void ui_setBits(View *view, unsigned b, int step);
-static double ui_pulse(View *view);
+static double ui_pulse(void);
 static void ui_drawPad(View *view, const Ctl * c);
 static void ui_drawScale(View *view, const Ctl * c);
 static void ui_drawMenuButton(View *view, const Ctl * c);

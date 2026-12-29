@@ -178,7 +178,8 @@ const clap_plugin_t *mt_ui_channel(const clap_plugin_t *p, int t);   /* a strip'
 double mt_ui_level_mod(const clap_plugin_t *p);
 int mt_ui_scale_page(const clap_plugin_t *p);             /* the window's SCALE page, 0-3 */
 void mt_ui_set_scale_page(const clap_plugin_t *p, int page);
-void mt_ui_show_track(const clap_plugin_t *p, int track);  /* asks for that track's editor in this one's place: this one is destroyed soon after */
+int mt_ui_take_setup(const clap_plugin_t *p);
+void mt_ui_show_track(const clap_plugin_t *p, int track, int setup);  /* asks for that track's editor in this one's place: this one is destroyed soon after */
 void mt_ui_set_machine(const clap_plugin_t *p, int machine, bool reset_track);   /* SYN by default, all seven data pages on request */
 #define MT_UI_SYSEX 16384   /* room for a kit's or a pattern's dump */
 int mt_ui_sysex_import(const clap_plugin_t *p, const uint8_t *bytes, size_t n);   /* a .syx file's kits, patterns and DigiPRO waveforms into the unit's memory; how many were taken. One kit alone is loaded too; the editor is made anew soon after */

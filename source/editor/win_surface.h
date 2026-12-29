@@ -60,7 +60,8 @@ static bool prepareBuffer(PixelBuffer *b, PixelExtent size) {
    if (b->dc && samePixels(b->pixels,size)) return true;
    discardBuffer(b);
    BITMAPINFO info = {0};
-   info.bmiHeader = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER),(LONG)size.w,-(LONG)size.h,1,32,BI_RGB};
+   info.bmiHeader = (BITMAPINFOHEADER){.biSize = sizeof(BITMAPINFOHEADER), .biWidth = (LONG)size.w,
+      .biHeight = -(LONG)size.h, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB};
    b->dc = CreateCompatibleDC(NULL);
    if (b->dc) b->image = CreateDIBSection(b->dc,&info,DIB_RGB_COLORS,&b->data,NULL,0);
    if (b->image) b->original = SelectObject(b->dc,b->image);

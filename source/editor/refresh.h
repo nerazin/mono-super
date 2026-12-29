@@ -249,7 +249,7 @@ static uint64_t ui_signature(View *view, const Ctl *c) {
    }
    case C_GRID: {
       const int next = ui_patNext(view);
-      h = mix(mix(mix(mix(mix(h, ui_patNow(view)), next), view->cursor), view->gridHover), next != ui_patNow(view) ? ui_pulseLevel(view) : 0);
+      h = mix(mix(mix(mix(mix(h, ui_patNow(view)), next), view->cursor), view->gridHover), next != ui_patNow(view) ? ui_pulseLevel() : 0);
       if (view->track >= 0) {
          h = mix(h, mt_ui_own(view->p, SU_PAT_LINK));
          const int show = view->gridHover < 0 ? view->cursor : view->gridHover;
@@ -289,7 +289,7 @@ static uint64_t ui_signature(View *view, const Ctl *c) {
       h = mix(h, mt_ui_chord(ui_pat(view), t, NULL));
       h = mix(mix(h, ui_held(view) >> c->id & 1), view->heldLatch >> c->id & 1);
       h = mix(mix(mix(h, ui_playing(view) == t), ui_keysReach(view)), t >= ui_length(view));
-      return mix(mix(h, pages ? ui_pulseLevel(view) : 0), ui_noteLevel(view, t));
+      return mix(mix(h, pages ? ui_pulseLevel() : 0), ui_noteLevel(view, t));
    }
    }
 }

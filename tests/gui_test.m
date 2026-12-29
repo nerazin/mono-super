@@ -3878,6 +3878,14 @@ int main(int argc, char **argv) {
          callbacks = 0;
          click(sx(4) + 70, sy + 17);
          CHECK(callbacks, "the cell asks with a window open");
+         /* A second instance can open while the first is waiting for
+          * the host callback. Its initial view must not consume ARP. */
+         const clap_plugin_t *other = f->create_plugin(f, &host, "works.reconstruction.monosuper");
+         CHECK(other && other->init(other), "second instance");
+         const clap_plugin_gui_t *second = other->get_extension(other, CLAP_EXT_GUI);
+         CHECK(second->create(other, CLAP_WINDOW_API_COCOA, false), "second editor");
+         second->destroy(other);
+         other->destroy(other);
          P->on_main_thread(P);
          V = W.contentView.subviews.firstObject;
          CHECK([[V valueForKey:@"_track"] intValue] == 4 && setup() == 6, "track 5's editor with its ARP window: track %d, window %d", [[V valueForKey:@"_track"] intValue], setup());

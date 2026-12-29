@@ -36,7 +36,7 @@ static void editLine(View *v, Rect r, int edit, const char *value) {
    fillRound(v->canvas,r,4,C(input && d->selecting ? NOTE : DARK,1));
    strokeRound(v->canvas,r,4,1,C(input ? NOTE : hot ? LABEL : LINE,1));
    char text[256];
-   snprintf(text,sizeof text,"%s%s",tailText(input ? d->text : value,(int)(r.size.width/7.4)-3),
+   snprintf(text,sizeof text,"%.254s%s",tailText(input ? d->text : value,(int)(r.size.width/7.4)-3),
             input && !d->selecting ? "|" : "");
    labelAt(v,text,minX(r)+7,minY(r)+6,r.size.width-14,11.5,input && d->selecting ? DARK : VALUE);
 }
@@ -119,7 +119,7 @@ static void drawPlan(View *v) {
       bool use = incomingSelected(d,k), needed = g == MT_IN_KIT && m->needed[k];
       const int dest = r->dest;
       bool replace = f->occupied[g][dest], conflict = m->conflict[g][k];
-      char src[8],dst[8];
+      char src[16],dst[16];
       if (g == MT_IN_PATTERN) {
          patternName(k,src); patternName(dest,dst);
          char link[48] = "No link";

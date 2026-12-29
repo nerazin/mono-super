@@ -139,6 +139,7 @@ typedef struct {
    /* main thread */
    int shown;                         /* the track whose editor is open */
    int scale_page;                    /* last SCALE page chosen in this window, shared by all tracks */
+   int next_setup;                    /* JOY or ARP to reopen on the next track, per instance */
    int grid_cursor;                   /* framed pattern while the grid is open. Never saved */
    bool gui, hidden;                  /* hidden: the host hid the editor and has not shown it since */
    void *parent;
@@ -3348,6 +3349,7 @@ static bool su_gui_create(const clap_plugin_t *p, const char *api, bool floating
    if (u->gui) return false;
    u->shown = (int)lrint(su_value(u, SU_EDIT));
    u->scale_page = 0;
+   u->next_setup = -1;
    u->grid_cursor = -1;
    u->gui = gui_create(su_shown(p), api, floating);
    return u->gui;
@@ -3433,9 +3435,18 @@ void mt_ui_set_scale_page(const clap_plugin_t *p, int page) {
    if (u) u->scale_page = page;
 }
 const char *mt_ui_machine_name(int m) { return m >= 0 && m < MT_MACHINES ? machines[m].name + strlen("Mono Track ") : NULL; }
-void mt_ui_show_track(const clap_plugin_t *p, int t) {
-   const Plugin *s = p->plugin_data;
-   if (s->super && t >= 0 && t < SU_TRACKS) su_set(s->super, SU_EDIT, t);
+int mt_ui_take_setup(const clap_plugin_t *p) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u) return -1;
+   const int setup = u->next_setup;
+   u->next_setup = -1;
+   return setup;
+}
+void mt_ui_show_track(const clap_plugin_t *p, int t, int setup) {
+   Super *u = ((const Plugin *)p->plugin_data)->super;
+   if (!u || t < 0 || t >= SU_TRACKS) return;
+   u->next_setup = setup;
+   su_set(u, SU_EDIT, t);
 }
 void mt_ui_set_machine(const clap_plugin_t *p, int m, bool reset_track) {
    const Plugin *s = p->plugin_data;

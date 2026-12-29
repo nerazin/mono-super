@@ -37,7 +37,7 @@ static void showDialog(View *v, int mode, Point anchor) {
    v->panel.from = -1;
 }
 static void ui_openKit(View *v, const Ctl *c) {
-   Rect r = ui_boxOf(v,c);
+   Rect r = ui_boxOf(c);
    showDialog(v,D_KIT,point(minX(r),minY(r)-285));
 }
 static void ui_openKitLink(View *v, const Ctl *c) {
@@ -217,7 +217,7 @@ static void drawGrid(View *v) {
       if (used) fillRound(v->canvas,rect(maxX(r)-9,minY(r)+4,5,5),2.5,C(on ? DARK : dest ? LOCK : NOTE,1));
    }
    if (bulk) {
-      char lo[8],hi[8];
+      char lo[16],hi[16];
       if (pat) { patternName(d->first,lo); patternName(d->last,hi); }
       else { snprintf(lo,sizeof lo,"%02d",d->first+1); snprintf(hi,sizeof hi,"%02d",d->last+1); }
       snprintf(line,sizeof line,"FIRST   %s",lo);

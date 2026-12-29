@@ -13,8 +13,7 @@ static void ui_initWithPlugin(View *view, const clap_plugin_t * plugin, MtUi *ui
    view->track = mt_ui_track(plugin);
    const int page = mt_ui_scale_page(plugin);
    view->page = page <= ui_lastPage(view) ? page : 0;   /* a shorter track leaves the window's choice intact */
-   if (view->track >= 0 && keepSetup >= 0 && seconds() - keepAt < 2) view->setup = keepSetup;
-   keepSetup = -1;
+   view->setup = mt_ui_take_setup(plugin);
    if (view->track >= 0 && *mt_ui_grid_cursor(view->p) >= 0) {
       view->setup = W_PAT;
       view->cursor = *mt_ui_grid_cursor(view->p);
@@ -85,13 +84,13 @@ static void ui_initWithPlugin(View *view, const clap_plugin_t * plugin, MtUi *ui
    ui_add(view, C_PLOCKS, 0, 0, rect(1062, 325, 62, 18), "PST LOCKS");
    /* the setup windows, as the unit's ASSIGN window lays out its tabs: rows 1 and 2 of PAGE DEST ADD; KEY TRK adds HPF and LPF */
    for (int w = 0; w < 2; ++w) {
-      const Rect r = ui_setupRect(view, w);
+      const Rect r = ui_setupRect(w);
       for (int k = 0; k < 6; ++k)
          ui_add(view, C_KNOB, P_ASSIGN + 6 * w + k, S_VEL + w, rect(r.origin.x + 8 + 54 * (k % 3), r.origin.y + 42 + 104 * (k / 3), 54, 104), NULL);
       ui_add(view, C_CLOSE, w, S_VEL + w, rect(maxX(r) - 28, r.origin.y + 4, 22, 22), NULL);
    }
    /* the patterns' grid: banks A-H down, 1-16 across, CPY and PST under it */
-   const Rect pw = ui_setupRect(view, 2);
+   const Rect pw = ui_setupRect(2);
    ui_add(view, C_CLOSE, 2, S_PAT, rect(maxX(pw) - 28, pw.origin.y + 4, 22, 22), NULL);
    view->grid = view->n;
    ui_add(view, C_GRID, 0, S_PAT, rect(pw.origin.x + 8, pw.origin.y + 38, 22 + 16 * kCellW, 8 * kCellH), NULL);
@@ -101,7 +100,7 @@ static void ui_initWithPlugin(View *view, const clap_plugin_t * plugin, MtUi *ui
    if (view->track >= 0) ui_add(view, C_GKIT, 0, S_PAT, rect(pw.origin.x + 156, maxY(pw) - 31, 136, 20), NULL);
    ui_add(view, C_PCHANGE, 0, S_PAT, rect(maxX(pw) - 106, maxY(pw) - 30, 54, 18), "AT END");   /* PATTERN CHANGE, named beside them */
    ui_add(view, C_PCHANGE, 1, S_PAT, rect(maxX(pw) - 48, maxY(pw) - 30, 40, 18), "NOW");
-   const Rect key = ui_setupRect(view, 1);
+   const Rect key = ui_setupRect(1);
    ui_add(view, C_SWITCH, P_HPKEY, S_KEY, rect(key.origin.x + 180, key.origin.y + 70, 64, 44), "HPF");
    ui_add(view, C_SWITCH, P_LPKEY, S_KEY, rect(key.origin.x + 180, key.origin.y + 174, 64, 44), "LPF");
    if (view->track >= 0) ui_addUnit(view);
@@ -141,11 +140,11 @@ static void ui_addUnit(View *view) {
    ui_add(view, C_WIN, W_TRIG, 0, rect(1224, 410, 44, 20), "TRIG");
    ui_add(view, C_WIN, W_MULTI, 0, rect(1272, 410, 80, 20), "MULTI TRIG");
    for (int w = W_JOY; w < W_COUNT; ++w) {
-      const Rect r = ui_setupRect(view, w);
+      const Rect r = ui_setupRect(w);
       ui_add(view, C_CLOSE, w, S_VEL + w, rect(maxX(r) - 28, r.origin.y + 4, 22, 22), NULL);
    }
    /* JOY: the stick's four ways, each two rows of PAGE DEST ADD as VEL's and KEY's; MIRR in the window's bar */
-   const Rect j = ui_setupRect(view, W_JOY);
+   const Rect j = ui_setupRect(W_JOY);
    const int joy = SU_JOY + SU_JOY_PER * view->track;
    for (int src = 0; src < 4; ++src)
       for (int row = 0; row < 2; ++row)
@@ -154,7 +153,7 @@ static void ui_addUnit(View *view) {
    ui_add(view, C_OSW, joy + SU_JOY_MIRR, S_JOY, rect(j.origin.x + 250, j.origin.y + 5, 80, 20), "MIRR R/L");
    ui_add(view, C_OSW, joy + SU_JOY_MIRR + 1, S_JOY, rect(j.origin.x + 336, j.origin.y + 5, 80, 20), "MIRR U/D");
    /* MULTI TRIG: its envelope and the split, then where its notes come from and go */
-   const Rect m = ui_setupRect(view, W_MULTI);
+   const Rect m = ui_setupRect(W_MULTI);
    static const char *const env[5] = {"ATK", "DEC", "SUS", "REL", "KEY"};
    for (int k = 0; k < 5; ++k)
       ui_add(view, C_OKNOB, k < 4 ? SU_MENV + k : SU_SPLIT_KEY, S_MULTI, rect(m.origin.x + 12 + 55 * k, m.origin.y + 50, 54, 104), env[k]);
@@ -162,7 +161,7 @@ static void ui_addUnit(View *view) {
    ui_add(view, C_OBOX, SU_MULTI_MODE, S_MULTI, rect(m.origin.x + 104, m.origin.y + 196, 100, 22), "MODE");
    ui_add(view, C_OBOX, SU_SPLIT_TRACK, S_MULTI, rect(m.origin.x + 212, m.origin.y + 196, 76, 22), "SPLIT TRACK");
    /* TRIG: the six tracks down, as the unit's KIT > TRIG has them one at a time */
-   const Rect g = ui_setupRect(view, W_TRIG);
+   const Rect g = ui_setupRect(W_TRIG);
    for (int t = 0; t < SU_TRACKS; ++t) {
       const double y = g.origin.y + 54 + 32 * t;
       ui_add(view, C_OBOX, SU_TRIG_POS + t, S_TRIG, rect(g.origin.x + 40, y, 64, 22), NULL);
@@ -170,7 +169,7 @@ static void ui_addUnit(View *view) {
       for (int k = 0; k < 3; ++k) ui_add(view, C_OSW, SU_LEGATO + SU_TRACKS * k + t, S_TRIG, rect(g.origin.x + 222 + 40 * k, y, 36, 22), trig[k]);
    }
    /* ARP: this track's arpeggiator */
-   const Rect a = ui_setupRect(view, W_ARP);
+   const Rect a = ui_setupRect(W_ARP);
    const int arp = SU_ARP + SU_ARP_PER * view->track;
    static const char *const dial[4] = {"SPD", "RNGE", "OJMP", "LEN"};
    static const int which[4] = {A_SPD, A_RNGE, A_OJMP, A_LEN};
@@ -180,7 +179,7 @@ static void ui_addUnit(View *view) {
    for (int k = 0; k < 3; ++k) ui_add(view, C_OSW, arp + A_TRIG + k, S_ARP, rect(a.origin.x + 60 + 62 * k, a.origin.y + 208, 58, 22), trig[k]);
    ui_add(view, C_RHYTHM, 0, S_ARP, rect(a.origin.x + 290, a.origin.y + 52, 16 * kStepW, kLaneH2 + 42), NULL);   /* the offsets' lane, the steps' cells under it, their numbers */
    /* TRANSPOSE: the pattern's, then each track's with its scale and key */
-   const Rect n = ui_setupRect(view, W_TRN);
+   const Rect n = ui_setupRect(W_TRN);
    for (int t = 0; t < SU_TRACKS; ++t) {
       const double y = n.origin.y + 54 + 32 * t;
       ui_add(view, C_OBOX, SU_TR_TRACK + t, S_TRN, rect(n.origin.x + 40, y, 76, 22), NULL);
