@@ -30,7 +30,7 @@ needed, add Mono Super as an instrument and play a note on MIDI channel 1.
 | macOS 11+, Apple silicon and Intel | `~/Library/Audio/Plug-Ins/CLAP` | `~/Library/Audio/Plug-Ins/VST3` |
 | Linux x86_64 | `~/.clap` | `~/.vst3` |
 
-- **Windows** binaries are unsigned. **macOS** bundles are ad hoc signed
+- **Windows 10 and 11** binaries are unsigned. **macOS** bundles are ad hoc signed
   without Developer ID or notarization. The OS may block downloaded plug-ins.
   You can also [build locally](#build).
 - **Linux** needs X11 or XWayland, Xlib, Cairo and a sans-serif font. On
@@ -42,6 +42,22 @@ needed, add Mono Super as an instrument and play a note on MIDI channel 1.
 produce sustained loud noise, even with feedback at zero. Extended Ranges
 also allows feedback above unity. See [the limits](#verification-limits).
 
+### Display scaling
+
+Leave Windows at your usual display scale. At **125%** the editor draws
+at **1710 × 690 pixels** with its own zoom at 100%. On a 1366-pixel laptop,
+click the display button to the left of the machine name and choose **75%**
+for a **1283 × 518** view in a DPI-aware host. Reopen the menu and choose
+**Set 75% as Default Size** to use that zoom in new instances.
+
+On Windows and Linux the plug-in takes its scale from the host and keeps
+zoom separate in the project. On Windows it can also follow the monitor
+directly. If Windows gives the DAW a lower-resolution window, Super uses
+DirectComposition to draw at the physical resolution. If that path is
+unavailable, the editor falls back to drawing at the window's resolution.
+A DAW or remote desktop that stretches the final image can still soften it.
+On macOS, AppKit handles Retina scaling.
+
 ## Choosing a format
 
 Both formats use the same fixed-point engine, 1,596 parameter IDs and
@@ -52,7 +68,8 @@ patterns or user waves, see [SysEx files](#the-kit-memory-patterns-and-sysex).
 - **CLAP** keeps the original plug-in ID and Bitwig remote pages. Use it
   for host parameter modulation, CLAP undo and transport changes within
   an audio buffer. Each of those features depends on host support.
-- **VST3** processes notes and automation at their sample offsets. It reads
+- **VST3** groups automation by range, track and page in hosts that show
+  parameter groups. It processes notes and automation at their sample offsets. It reads
   tempo, position and loop state at the start of each host buffer. Standard
   MIDI mapping adds 54 hidden parameters for pitch bend, CC1 and CC2 on all
   16 channels and CC3 on the first six. Enable the auxiliary output buses
@@ -61,7 +78,9 @@ patterns or user waves, see [SysEx files](#the-kit-memory-patterns-and-sysex).
   Open KIT or the menu at the top left. Use LOAD and MOVE in the DigiPRO
   Manager. Drag and drop there is specific to macOS. Keyboard focus and
   shortcut forwarding depend on the host. On Linux the VST3 editor needs
-  the host's `IRunLoop` interface.
+  the host's `IRunLoop` interface. If the host only provides it through
+  the editor frame, incoming SysEx and parameter list updates may wait
+  until the editor is opened or the host requests project state.
 - **macOS** keeps the AppKit editor and system file panels. The two
   formats can be open at the same time.
 
@@ -1033,8 +1052,10 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 
 ### 1.0.0
 
-- A comparison through the CLAP processor in Normal with both DSPs running
-  OS 1.32B in emulation matched **25,344,000 of 25,344,000 output words**.
+- The CLAP and VST3 builds of the processing code each matched
+  **25,344,000 of 25,344,000 output words** in Normal against both
+  DSPs running OS 1.32B in emulation. This check drives the processing
+  code directly. A separate host test below loads the plug-in binaries.
   The eight runs include POLY and intact DSP working memory. The limits on
   machine changes, timing and hardware verification below still apply.
 - The 0.34.1 and 1.0.0 macOS CLAP builds exchanged 68 wave projects and 12
@@ -1045,7 +1066,15 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   checks state in both directions, MIDI mapping, all 1,596 plug-in IDs,
   bus layouts and latency. It compares all six audio channels with notes,
   automated machine changes and input at 44.1, 48 and 96 kHz using both
-  32-bit and 64-bit buffers. See [Tests](#tests).
+  32-bit and 64-bit buffers. Including eight additional rate checks,
+  **3,216,144 samples** matched per operating system. See [Tests](#tests).
+- Windows editor tests cover 100%, 125%, 150%, 175% and 200% host scale,
+  including a refused resize, a smaller editor zoom and changing monitors.
+  At 125% all **1,179,900 RGB pixels** read back from a DirectComposition
+  texture matched the native image and the extracted CLAP and VST3 views.
+  This uses a simulated monitor transform on a real Windows runner with
+  software Direct3D. A stretched 100% image fails the comparison. The
+  test ends before display by the desktop compositor or a physical screen.
 - These checks use test hosts and validators. They do not establish
   compatibility with every DAW or test the analog outputs of the unit.
   Earlier Bitwig checks below refer to the indicated CLAP versions.
@@ -1713,18 +1742,22 @@ ctest --test-dir build/ci --output-on-failure
 ```
 
 The editor test uses a real display. On headless Linux prefix the command
-with `xvfb-run -a -s '-screen 0 1600x1000x24'`. For AddressSanitizer and
+with `xvfb-run -a -s '-screen 0 3200x1400x24 -noreset'`. For AddressSanitizer and
 UBSan on macOS or Linux, configure a separate build with `-DMONO_SANITIZE=ON`.
 
 - `tests/vst3_test.c` loads both formats, checks the VST3 factory,
   interfaces, parameters, state and audio against CLAP.
 - `tests/editor_test.c` embeds both native editors, checks changes and
-  gestures through the host, resizes and reattaches the views. On Windows
+  gestures through the host, resizes and reattaches the views and checks
+  VST3 callbacks without an open window. On Windows
   and Linux it also exports and reloads a kit in a temporary directory.
+- `tests/win_display_test.c` reads back physical pixels at 125%, checks
+  rounding at 96 through 288 DPI and returns the view to the native display.
 - The [GitHub Actions workflow](.github/workflows/release.yml) builds and
   exercises the plug-ins on each system. It packs six ZIPs, checks each
-  architecture, loads the extracted binaries, runs the upstream CLAP and
-  VST3 validators and verifies the combined archive list. Only a matching
+  architecture, loads the extracted binaries and verifies the combined
+  archive list. It runs clap-validator, Steinberg's VST3 validator and
+  Tracktion's pluginval at strictness level 10. Only a matching
   version tag at the tip of `main` can publish. The release job compares
   downloads to the build's checksums before publishing.
 - On macOS, `sh tests/check.sh "build/ci/plugins/Mono Super.clap"` adds
