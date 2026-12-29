@@ -1,0 +1,38 @@
+Mono Super 1.0.0
+================
+
+Choose the CLAP or VST3 download for your system. Quit your DAW, extract the
+ZIP and copy the entire "Mono Super.clap" or "Mono Super.vst3" item into the
+matching folder below. Create that folder if necessary. Keep each bundle
+intact, including Contents. You only need one format.
+
+Windows x64
+  CLAP    C:\Program Files\Common Files\CLAP\
+  VST3    C:\Program Files\Common Files\VST3\
+  The Windows modules are unsigned. The VST3 item is a folder.
+
+Linux x86_64
+  CLAP    ~/.clap/
+  VST3    ~/.vst3/
+  The editor uses X11 or XWayland. Install the X11 and Cairo runtime
+  libraries and a sans-serif font such as DejaVu Sans. On Debian or Ubuntu
+  the packages are libx11-6, libcairo2 and fonts-dejavu-core.
+
+macOS 11 or later, Apple silicon and Intel
+  CLAP    ~/Library/Audio/Plug-Ins/CLAP/
+  VST3    ~/Library/Audio/Plug-Ins/VST3/
+  In Finder use Go > Go to Folder and paste the path. Both plug-ins are
+  ad hoc signed. This release has no Developer ID signature or Apple
+  notarization. macOS may block them. See the README for build instructions.
+
+Start the DAW, rescan plug-ins if needed and add Mono Super to an instrument
+track. Play a note on MIDI channel 1. Start at a low monitoring level.
+Long delays at a falling tempo can produce sustained loud noise. Some
+Extended Ranges feedback settings can run away.
+
+For projects made with earlier CLAP versions, keep using CLAP. Save a copy
+of a project before updating. Hosts treat CLAP and VST3 as different
+instruments. A DAW cannot generally replace one with the other automatically.
+
+Manual, verification limits, source and issue tracker
+https://github.com/nerazin/mono-super-clap

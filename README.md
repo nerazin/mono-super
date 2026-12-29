@@ -1,12 +1,71 @@
 # Mono Super
 
+Six tracks of the Elektron Monomachine in one native **CLAP and VST3**
+instrument for Windows, macOS and Linux. Each track has a choice of 22
+machines, EQ, filter with key tracking and its envelope, distortion, AMP
+envelope, sample rate reduction, tempo-synced delay, level and three LFOs.
+Sequence up to 64 steps in each of 128 patterns. Mix to stereo or route the
+three stereo pairs separately.
+
+**[Download Mono Super 1.0.0](https://github.com/nerazin/mono-super-clap/releases/tag/v1.0.0)** ·
+[Installation](#installation) · [Controls](#controls) ·
+[Accuracy and limits](#accuracy) · [Build from source](#build)
+
 ![Mono Super with six track level sliders above the stereo meters and three LFO destinations](docs/screenshot.png)
 
-Six tracks of the Elektron Monomachine in one CLAP instrument for Bitwig
-(macOS, universal binary), mixed as the unit's two DSPs mix them. Each track
-is a machine with everything the unit puts after it: EQ, filter with key
-tracking and its envelope, DIST, the AMP envelope, SRR, the tempo-synced delay,
-LEVEL, and the three LFOs, with 128 patterns of up to 64 steps.
+## Installation
+
+Choose one ZIP from the [release page](https://github.com/nerazin/mono-super-clap/releases/tag/v1.0.0).
+**Existing Bitwig projects use CLAP.** Keep that format when upgrading.
+If you're starting a new project, use either format supported by your host.
+
+Quit the DAW, extract the ZIP and copy the **whole** `Mono Super.clap` or
+`Mono Super.vst3` item into the matching folder. Create the folder if needed.
+Leave the Contents directory inside the bundle. Restart your DAW, rescan if
+needed, add Mono Super as an instrument and play a note on MIDI channel 1.
+
+| System | CLAP folder | VST3 folder |
+|---|---|---|
+| Windows x64 | `C:\Program Files\Common Files\CLAP` | `C:\Program Files\Common Files\VST3` |
+| macOS 11+, Apple silicon and Intel | `~/Library/Audio/Plug-Ins/CLAP` | `~/Library/Audio/Plug-Ins/VST3` |
+| Linux x86_64 | `~/.clap` | `~/.vst3` |
+
+- **Windows** binaries are unsigned. **macOS** bundles are ad hoc signed
+  without Developer ID or notarization. The OS may block downloaded plug-ins.
+  You can also [build locally](#build).
+- **Linux** needs X11 or XWayland, Xlib, Cairo and a sans-serif font. On
+  Debian and Ubuntu install `libx11-6 libcairo2 fonts-dejavu-core`.
+- Each download includes [installation notes](INSTALL.txt) and licenses.
+  Compare your ZIP's SHA-256 with `SHA256SUMS` on the release page.
+
+**Start with the monitoring level low.** A tempo drop with a long delay can
+produce sustained loud noise, even with feedback at zero. Extended Ranges
+also allows feedback above unity. See [the limits](#verification-limits).
+
+## Choosing a format
+
+Both formats use the same fixed-point engine, 1,596 parameter IDs and
+project data. DAWs identify them as separate instruments. A project saved
+with one format usually needs that format to reopen. For moving kits,
+patterns or user waves, see [SysEx files](#the-kit-memory-patterns-and-sysex).
+
+- **CLAP** keeps the original plug-in ID and Bitwig remote pages. Use it
+  for host parameter modulation, CLAP undo and transport changes within
+  an audio buffer. Each of those features depends on host support.
+- **VST3** processes notes and automation at their sample offsets. It reads
+  tempo, position and loop state at the start of each host buffer. Standard
+  MIDI mapping adds 54 hidden parameters for pitch bend, CC1 and CC2 on all
+  16 channels and CC3 on the first six. Enable the auxiliary output buses
+  in your host for C/D and E/F. Host support for MIDI SysEx varies.
+- **Windows and Linux** use an embedded file browser for `.syx` files.
+  Open KIT or the menu at the top left. Use LOAD and MOVE in the DigiPRO
+  Manager. Drag and drop there is specific to macOS. Keyboard focus and
+  shortcut forwarding depend on the host. On Linux the VST3 editor needs
+  the host's `IRunLoop` interface.
+- **macOS** keeps the AppKit editor and system file panels. The two
+  formats can be open at the same time.
+
+## Sound engine
 
 The DSP is a fixed-point C port of Monomachine OS 1.32B, written from its
 DSP56300 kernels and machines. The LFOs, knob smoothing and sequencer are a
@@ -33,7 +92,14 @@ called Mono Track SUPER. Mono Super goes on from there towards the whole
 instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes the original editor, patterns and
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
-**Upgrading to 0.34.1.** Selecting a machine now loads only its SYN
+## Upgrading
+
+**Upgrading from 0.34.1 to 1.0.0.** Keep using CLAP for earlier projects.
+The project format, automation IDs, sound engine and reported latency at
+44.1, 48 and 96 kHz are unchanged. During an inactive project restore the
+plug-in now requests a full rescan when machine-specific defaults change.
+
+**Upgrading from before 0.34.1.** Selecting a machine now loads only its SYN
 defaults. Choose **RESET TRACK** for the previous full reset. The display
 button with **⌥** to the left of the machine name opens the main menu.
 ON/OFF dials have two stops. Press `/` to toggle keyboard capture and
@@ -806,9 +872,9 @@ Each graph scales to its own peak for visibility.
 |---|---|
 | Listen | Double-click a slot, press Return or click PLAY. C2 through C5 change the pitch and play the wave. STOP fades it out. |
 | Browse by ear | Turn on AUTO, then click slots or use the arrow keys. Esc closes the manager. |
-| Load or replace | Choose LOAD or REPLACE, or drop a DigiPRO `.syx` file onto a slot. If the file contains several valid waves, pick one. Super asks before replacing a user wave. Kits, patterns and the other waves in the file stay out of this operation. |
+| Load or replace | Choose LOAD or REPLACE, or on macOS drop a DigiPRO `.syx` file onto a slot. If the file contains several valid waves, pick one. Super asks before replacing a user wave. Kits, patterns and the other waves in the file stay out of this operation. |
 | Rename | Click RENAME or double-click the large name. Enter one to four printable ASCII characters. Return saves and Esc cancels. |
-| Move or swap | Drag a user wave onto another slot, or click MOVE and choose the destination with a click or arrows and Return. Esc cancels. A factory destination leaves the original slot playing its factory wave. Two user slots exchange their contents. |
+| Move or swap | On macOS drag a user wave onto another slot, or on any system click MOVE and choose the destination with a click or arrows and Return. Esc cancels. A factory destination leaves the original slot playing its factory wave. Two user slots exchange their contents. |
 | Save one wave | EXPORT writes a single SysEx dump with the current name and slot number. |
 | Erase one wave | Click ERASE or press Delete and confirm. The slot plays its factory wave again. |
 
@@ -878,7 +944,7 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   | INP relative to track 1 | 0 | 0 | +16 | +5 | +5 | +5 |
   | RINGMOD EXT relative to INP | +8 | +14 | +3 | −1 | +4 | +9 |
 
-- **Host delay compensation.** The fixed CLAP report includes the 35 samples
+- **Host delay compensation.** The fixed latency report includes the 35 samples
   needed to collect the input, 32 for the stereo transfer and, where needed,
   the two sample rate converters. It is **67 samples at 44.1 kHz, 161 at
   48 kHz and 321 at 96 kHz**. Neither routing nor machine changes affect it.
@@ -964,6 +1030,25 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 1.0.0
+
+- A comparison through the CLAP processor in Normal with both DSPs running
+  OS 1.32B in emulation matched **25,344,000 of 25,344,000 output words**.
+  The eight runs include POLY and intact DSP working memory. The limits on
+  machine changes, timing and hardware verification below still apply.
+- The 0.34.1 and 1.0.0 macOS CLAP builds exchanged 68 wave projects and 12
+  full banks. Their saved data and all 13,759,200 rendered samples matched.
+  Another 256 kit exchanges preserved all five two-position controls and
+  the continuous control under test.
+- The cross-format host test loads the two built modules together. It
+  checks state in both directions, MIDI mapping, all 1,596 plug-in IDs,
+  bus layouts and latency. It compares all six audio channels with notes,
+  automated machine changes and input at 44.1, 48 and 96 kHz using both
+  32-bit and 64-bit buffers. See [Tests](#tests).
+- These checks use test hosts and validators. They do not establish
+  compatibility with every DAW or test the analog outputs of the unit.
+  Earlier Bitwig checks below refer to the indicated CLAP versions.
 
 ### 0.34.1
 
@@ -1599,19 +1684,52 @@ Mono Extra 0.10.1: the unit's rule that a track's sequencer is silent while a ke
 
 ## Build
 
-```bash
-./build_macos.sh
-cp -R "build/Mono Super.clap" ~/Library/Audio/Plug-Ins/CLAP/
+Use CMake 3.20 or newer. The repository includes the CLAP and VST3 C
+headers. A plug-in build needs neither a separate SDK download nor an
+installed copy of the other format.
+
+- **macOS** uses Apple Clang and AppKit from Xcode or Command Line Tools.
+  The default is universal, targeting macOS 11. The build signs both
+  bundles ad hoc. The older `./build_macos.sh` still builds just the CLAP
+  bundle at `build/Mono Super.clap`.
+- **Linux x86_64** uses GCC or Clang. For example, on Ubuntu install
+  `build-essential cmake ninja-build pkg-config libx11-dev libcairo2-dev`.
+  For headless tests add `xvfb xauth fonts-dejavu-core`.
+- **Windows x64** uses the MSYS2 UCRT64 shell. Install
+  `mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja`
+  with pacman. Run the configure command with `-G Ninja`.
+
+```sh
+cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release
+cmake --build build/ci --parallel
 ```
+
+Use `build/ci/plugins/Mono Super.clap` and `build/ci/plugins/Mono Super.vst3`.
 
 ## Tests
 
-```bash
-tests/check.sh
+```sh
+ctest --test-dir build/ci --output-on-failure
 ```
 
-runs all of them on the bundle in `build/` at once, each native, on Intel (Rosetta) and under AddressSanitizer and
-UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` needs the window server.
+The editor test uses a real display. On headless Linux prefix the command
+with `xvfb-run -a -s '-screen 0 1600x1000x24'`. For AddressSanitizer and
+UBSan on macOS or Linux, configure a separate build with `-DMONO_SANITIZE=ON`.
+
+- `tests/vst3_test.c` loads both formats, checks the VST3 factory,
+  interfaces, parameters, state and audio against CLAP.
+- `tests/editor_test.c` embeds both native editors, checks changes and
+  gestures through the host, resizes and reattaches the views. On Windows
+  and Linux it also exports and reloads a kit in a temporary directory.
+- The [GitHub Actions workflow](.github/workflows/release.yml) builds and
+  exercises the plug-ins on each system. It packs six ZIPs, checks each
+  architecture, loads the extracted binaries, runs the upstream CLAP and
+  VST3 validators and verifies the combined archive list. Only a matching
+  version tag at the tip of `main` can publish. The release job compares
+  downloads to the build's checksums before publishing.
+- On macOS, `sh tests/check.sh "build/ci/plugins/Mono Super.clap"` adds
+  the AppKit suite, Intel runs via Rosetta, sanitizer builds and, when
+  installed, `clap-trap` at 44.1, 48 and 96 kHz plus its state check.
 
 - `tests/test_core.c` needs no firmware: tables (VO-6's too) and every machine's track against hashes taken from the firmware,
   the values' formulas measured on the machines, and MULTI ENV, the note handler and KIT > TRIG against hashes of
@@ -1685,6 +1803,6 @@ UBSan, and `clap-trap` at 44.1, 48 and 96 kHz if it is installed. `gui_test` nee
 
 ## License
 
-GPL-3.0-only. The CLAP headers in `vendor/clap` are under their own MIT
-license. Elektron and Monomachine are trademarks of Elektron Music Machines;
-this project is not affiliated with them.
+GPL-3.0-only. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md)
+for the CLAP and VST3 header licenses and trademarks. This is an independent
+project with no affiliation with Elektron or Steinberg.
