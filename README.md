@@ -30,11 +30,13 @@ needed, add Mono Super as an instrument and play a note on MIDI channel 1.
 | macOS 11+, Apple silicon and Intel | `~/Library/Audio/Plug-Ins/CLAP` | `~/Library/Audio/Plug-Ins/VST3` |
 | Linux x86_64 | `~/.clap` | `~/.vst3` |
 
-- **Windows 10 and 11** binaries are unsigned. **macOS** bundles are ad hoc signed
+- **Windows 10** (version 1607 or later) **and Windows 11** binaries are
+  unsigned. **macOS** bundles are ad hoc signed
   without Developer ID or notarization. The OS may block downloaded plug-ins.
   You can also [build locally](#build).
-- **Linux** needs X11 or XWayland, Xlib, Cairo and a sans-serif font. On
-  Debian and Ubuntu install `libx11-6 libcairo2 fonts-dejavu-core`.
+- **Linux** downloads need glibc 2.35 or later, X11 or XWayland, Xlib,
+  Cairo and a sans-serif font. On Debian 12+ or Ubuntu 22.04+ install
+  `libx11-6 libcairo2 fonts-dejavu-core`.
 - Each download includes [installation notes](INSTALL.txt) and licenses.
   Compare your ZIP's SHA-256 with `SHA256SUMS` on the release page.
 
@@ -1062,6 +1064,11 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   full banks. Their saved data and all 13,759,200 rendered samples matched.
   Another 256 kit exchanges preserved all five two-position controls and
   the continuous control under test.
+- On macOS those 80 projects also passed a separate test that loaded
+  their state into the CLAP and VST3 binaries and exchanged it in both
+  directions. The two formats matched across 42,186,240 audio samples at
+  44.1, 48 and 96 kHz. This checks Super's state streams directly. Hosts
+  still keep their own format-specific project references.
 - The cross-format host test loads the two built modules together. It
   checks state in both directions, MIDI mapping, all 1,596 plug-in IDs,
   bus layouts and latency. It compares all six audio channels with notes,

@@ -6,7 +6,7 @@ ZIP and copy the entire "Mono Super.clap" or "Mono Super.vst3" item into the
 matching folder below. Create that folder if necessary. Keep each bundle
 intact, including Contents. You only need one format.
 
-Windows 10 and 11 x64
+Windows 10 (version 1607 or later) and Windows 11 x64
   CLAP    C:\Program Files\Common Files\CLAP\
   VST3    C:\Program Files\Common Files\VST3\
   The Windows modules are unsigned. The VST3 item is a folder.
@@ -15,7 +15,7 @@ Windows 10 and 11 x64
   In a DPI-aware host this gives a 1283 x 518 view at 125% scaling.
   Open the menu again to make that zoom the default.
 
-Linux x86_64
+Linux x86_64 with glibc 2.35 or later
   CLAP    ~/.clap/
   VST3    ~/.vst3/
   The editor uses X11 or XWayland. Install the X11 and Cairo runtime
