@@ -123,15 +123,21 @@ void parent_capture(const char *file) {
 static Display *display;
 static Window parent, current;
 static Time stamp;
+static void close_display(void) { XCloseDisplay(display); }
 void *parent_open(void) {
-   display = XOpenDisplay(NULL);
-   if (!display) return NULL;
+   /* Like a DAW, keep the host's display connection for its lifetime.
+    * Xvfb can otherwise reset between the two native editor windows. */
+   if (!display) {
+      display = XOpenDisplay(NULL);
+      if (!display) return NULL;
+      atexit(close_display);
+   }
    parent = XCreateSimpleWindow(display,DefaultRootWindow(display),0,0,1368,552,0,0,0);
    XMapWindow(display,parent);
    XSync(display,False);
    return (void *)(uintptr_t)parent;
 }
-void parent_close(void) { XDestroyWindow(display,parent); XCloseDisplay(display); }
+void parent_close(void) { XDestroyWindow(display,parent); XSync(display,False); parent = current = 0; }
 void parent_size(int w, int h) { XResizeWindow(display,parent,w,h); XSync(display,False); }
 bool child_size(int w, int h) {
    XWindowAttributes attr;

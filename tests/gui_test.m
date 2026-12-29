@@ -2191,7 +2191,15 @@ int main(int argc, char **argv) {
    CHECK(dirties == 4, "the sizes picked mark the project once: %d", dirties);
    /* on a screen: what does not fit is gray, and a window that grows over the screen's edge is moved back onto it */
    {
-      const NSRect v = NSScreen.screens[0].visibleFrame;
+      /* Some hosted Macs have only 1024 points of room. Give the
+       * growth test a screen with room for at least 75% (1026 points),
+       * then check the smaller display separately. */
+      const NSRect actual = NSScreen.screens[0].visibleFrame;
+      const NSRect v = NSMakeRect(NSMinX(actual), NSMinY(actual),
+                                  fmax(1280, actual.size.width), fmax(600, actual.size.height));
+      __block NSRect visible = v;
+      Method mv = class_getInstanceMethod(NSScreen.class, @selector(visibleFrame));
+      IMP was_mv = method_setImplementation(mv, imp_implementationWithBlock(^NSRect(id sc) { (void)sc; return visible; }));
       on = YES;
       pick(0);
       const double chrome = W.frame.size.height - V.frame.size.height;
@@ -2216,13 +2224,15 @@ int main(int argc, char **argv) {
       click(menuX, menuY);
       for (int k = 0; k < 5; ++k)
          CHECK(menu.itemArray[k].enabled == (MT_GUI_W * pct[k] / 100 <= v.size.width && MT_GUI_H * pct[k] / 100 + chrome <= v.size.height), "%d%% on a screen of %g", pct[k], v.size.width);
-      /* a low screen grays by the height */
-      Method mv = class_getInstanceMethod(NSScreen.class, @selector(visibleFrame));
-      const NSRect low = NSMakeRect(NSMinX(v), NSMinY(v), 4000, MT_GUI_H * 5 / 4 + chrome - 1);
-      IMP was_mv = method_setImplementation(mv, imp_implementationWithBlock(^NSRect(id sc) { (void)sc; return low; }));
+      /* A narrow screen grays by width, a low one by height. */
+      pick(0);
+      visible = NSMakeRect(NSMinX(v), NSMinY(v), 1024, 768);
+      click(menuX, menuY);
+      for (int k = 0; k < 5; ++k) CHECK(menu.itemArray[k].enabled == (k == 0), "%d%% on a narrow screen", pct[k]);
+      visible = NSMakeRect(NSMinX(v), NSMinY(v), 4000, MT_GUI_H * 5 / 4 + chrome - 1);
       click(menuX, menuY);
       for (int k = 0; k < 5; ++k) CHECK(menu.itemArray[k].enabled == (k < 3), "%d%% on a low screen", pct[k]);
-      method_setImplementation(mv, was_mv);
+      visible = v;
       /* a size refused moves nothing */
       [W setFrameOrigin:NSMakePoint(NSMaxX(v) - 500, NSMinY(v) - 100)];
       const NSRect over = W.frame;
@@ -2231,6 +2241,7 @@ int main(int argc, char **argv) {
       CHECK(NSEqualRects(W.frame, over) && NSMaxX(over) > NSMaxX(v), "a refused size moved the window to %s", NSStringFromRect(W.frame).UTF8String);
       resizeMode = 2;
       on = NO;
+      method_setImplementation(mv, was_mv);
       [W setFrame:parked display:NO];
       pick(3);
       CHECK(width() == 1710, "125%% again: %d", width());

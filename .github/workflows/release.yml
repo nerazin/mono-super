@@ -74,7 +74,7 @@ jobs:
           mkdir -p build/screens
           export MONO_CAPTURE_DIR="$PWD/build/screens"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 3200x1400x24' ctest --test-dir build/ci --output-on-failure --parallel 2
+            xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' ctest --test-dir build/ci --output-on-failure --parallel 2
             ldd -r "build/ci/plugins/Mono Super.clap"
             ldd -r "build/ci/plugins/Mono Super.vst3/Contents/x86_64-linux/Mono Super.so"
           else
@@ -101,7 +101,7 @@ jobs:
           build/ci/tests/vst3_test "${modules[@]}"
           if [[ "$RUNNER_OS" == Linux ]]; then
             mkdir -p build/verify-screens
-            MONO_CAPTURE_DIR=build/verify-screens xvfb-run -a -s '-screen 0 3200x1400x24' build/ci/tests/editor_test "${modules[@]}"
+            MONO_CAPTURE_DIR=build/verify-screens xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' build/ci/tests/editor_test "${modules[@]}"
             cmp build/verify-screens/clap-125.png build/verify-screens/vst3-125.png
           elif [[ "$RUNNER_OS" == Windows ]]; then
             mkdir -p build/verify-screens
@@ -127,7 +127,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             python ci/validate.py
           elif [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a python3 ci/validate.py
+            xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' python3 ci/validate.py
           else
             python3 ci/validate.py
           fi
@@ -152,7 +152,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth
           cmake -S . -B build/san -DMONO_SANITIZE=ON -DCMAKE_C_COMPILER=clang
           cmake --build build/san --parallel 3
-          xvfb-run -a -s '-screen 0 3200x1400x24' ctest --test-dir build/san --output-on-failure --parallel 2
+          xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' ctest --test-dir build/san --output-on-failure --parallel 2
         env:
           # Fontconfig and the display server keep process-wide caches.
           ASAN_OPTIONS: detect_leaks=0

@@ -283,10 +283,12 @@ static void test_vst3(void) {
    CHECK(v && !v->lpVtbl->isPlatformTypeSupported(v,VIEW_API) && v->lpVtbl->isPlatformTypeSupported(v,"invalid"),"view platform");
    for (int pass = 0; pass <= 1; ++pass) {
       void *parent = parent_open();
+      CHECK(parent,"VST3 host window on pass %d",pass);
 #ifndef __APPLE__
       if (!pass) initial_density(v);
 #endif
-      CHECK(parent && !v->lpVtbl->setFrame(v,&frame) && !v->lpVtbl->attached(v,parent,VIEW_API),"VST3 attach");
+      CHECK(!v->lpVtbl->setFrame(v,&frame),"VST3 setFrame on pass %d",pass);
+      CHECK(!v->lpVtbl->attached(v,parent,VIEW_API),"VST3 attach on pass %d",pass);
       ViewRect r;
       CHECK(!v->lpVtbl->getSize(v,&r) && !v->lpVtbl->canResize(v),"VST3 editor size");
       if (!pass) {
