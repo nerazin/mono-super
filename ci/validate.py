@@ -1,4 +1,4 @@
-"""Run both upstream validators on the unpacked release modules, on this OS.
+"""Run format validators and an independent host on the unpacked modules.
 SPDX-License-Identifier: GPL-3.0-only
 """
 import argparse
@@ -18,6 +18,11 @@ CLAP_TOOLS = {
     "linux": ("ubuntu-22.04", "49edadcfb407ea0dd946ce418300e853fbd2660fa4b0d00e4f19ff8eef24ad90"),
     "win32": ("windows", "d935c3af0a45c3911ea2e900f4aa5d6709dac82bb485f0c4ce28648ab2cd0c10"),
 }
+PLUGINVAL = {
+    "darwin": ("macOS", "3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f"),
+    "linux": ("Linux", "c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352"),
+    "win32": ("Windows", "c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab"),
+}
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -26,17 +31,21 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def clap_validator(tools):
-    suffix, digest = CLAP_TOOLS[sys.platform]
-    name = f"clap-validator-0.4.1-127-g152b982-{suffix}.zip"
-    url = f"https://github.com/free-audio/clap-validator/releases/download/0.4.1/{name}"
-    directory = tools / "validator"
+def download(directory, release, name, digest):
     directory.mkdir(exist_ok=True, parents=True)
     archive = directory / name
     if not archive.is_file():
-        run("curl", "--fail", "--location", "--retry", "4", "-o", archive, url)
+        run("curl", "--fail", "--location", "--retry", "4", "-o", archive, f"{release}/{name}")
     if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
         raise ValueError(f"{archive} failed SHA-256 verification")
+    return archive
+
+
+def clap_validator(tools):
+    suffix, digest = CLAP_TOOLS[sys.platform]
+    directory = tools / "validator"
+    archive = download(directory, "https://github.com/free-audio/clap-validator/releases/download/0.4.1",
+                       f"clap-validator-0.4.1-127-g152b982-{suffix}.zip", digest)
     program = directory / f"clap-validator{EXE}"
     with zipfile.ZipFile(archive) as z:
         if EXE:
@@ -47,6 +56,31 @@ def clap_validator(tools):
                 member = "binaries/clap-validator" if sys.platform == "darwin" else "clap-validator"
                 data = t.extractfile(member).read()
     program.write_bytes(data)
+    program.chmod(0o755)
+    return program
+
+
+def pluginval(tools):
+    system, digest = PLUGINVAL[sys.platform]
+    directory = tools / "pluginval"
+    archive = download(directory, "https://github.com/Tracktion/pluginval/releases/download/v1.0.4",
+                       f"pluginval_{system}.zip", digest)
+    if sys.platform == "darwin":
+        # macOS can block modifications to an app after its first run.
+        # Reuse an intact, verified extraction of this exact download.
+        target = directory / digest[:12]
+        bundle = target / "pluginval.app"
+        if not bundle.exists():
+            run("ditto", "-x", "-k", archive, target)
+        with zipfile.ZipFile(archive) as z:
+            for entry in z.infolist():
+                if not entry.is_dir() and (target / entry.filename).read_bytes() != z.read(entry):
+                    raise ValueError(f"{bundle} differs from its pinned archive")
+        run("codesign", "--verify", "--strict", bundle)
+        return bundle / "Contents" / "MacOS" / "pluginval"
+    program = directory / f"pluginval{EXE}"
+    with zipfile.ZipFile(archive) as z:
+        program.write_bytes(z.read(program.name))
     program.chmod(0o755)
     return program
 
@@ -79,6 +113,8 @@ def main():
     plugins = args.plugins.resolve()
     run(clap_validator(args.tools), "validate", "-j", "3", "--only-failed", plugins / "Mono Super.clap")
     run(vst_validator(args.tools), "-e", plugins / "Mono Super.vst3")
+    run(pluginval(args.tools), "--strictness-level", "10", "--timeout-ms", "120000",
+        "--random-seed", "12345", "--validate", plugins / "Mono Super.vst3")
 
 
 if __name__ == "__main__":

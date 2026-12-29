@@ -34,7 +34,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth
+          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth libasound2
 
       - name: Install MinGW-w64 with the Universal C Runtime
         if: runner.os == 'Windows'
@@ -118,10 +118,10 @@ jobs:
             done
             arch -x86_64 build/ci/tests/vst3_test "${modules[@]}"
             arch -x86_64 build/ci/tests/editor_test "${modules[@]}"
-            sh tests/check.sh "${modules[0]}"
+            MONO_GUI_JOBS=2 sh tests/check.sh "${modules[0]}"
           fi
 
-      - name: Run the CLAP and Steinberg VST3 validators
+      - name: Run clap-validator, Steinberg VST3 tests and pluginval
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then

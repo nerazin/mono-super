@@ -815,43 +815,55 @@ static BOOL part(const char *name) {
    return ++ran;
 }
 static BOOL mine(int k) { return k % shares == share; }
-/* All parts at once: the first failure's line, or PASS. */
+/* Run every part, keeping a bounded number of AppKit clients on CI.
+ * The native, Intel and sanitizer suites can be running together. */
 static int all(char **argv, const char *dir) {
    extern char **environ;
    enum { MOST = 64 };
    pid_t pid[MOST];
    char name[MOST][40], out[MOST][1100];
    int n = 0, bad = 0;
+   const char *jobs = getenv("MONO_GUI_JOBS");
+   const int limit = jobs ? atoi(jobs) : MOST;
+   CHECK(limit > 0 && limit <= MOST, "invalid MONO_GUI_JOBS");
    char mess[1024];   /* the parts' files, also of those that fail or are ended */
    snprintf(mess, sizeof mess, "%s/mt_gui_parts.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
    CHECK(mkdtemp(mess) && !setenv("TMPDIR", mess, 1), "mkdtemp %s", mess);
    for (int i = 0; i < PARTS; ++i)
-      for (int k = 0; k < parts[i].shares; ++k, ++n) {
+      for (int k = 0; k < parts[i].shares; ++k) {
+         CHECK(n < MOST, "too many AppKit parts");
          snprintf(name[n], sizeof name[n], parts[i].shares > 1 ? "%s:%d" : "%s", parts[i].name, k);
-         snprintf(out[n], sizeof out[n], "%s/said.XXXXXX", mess);
-         const int fd = mkstemp(out[n]);
+         ++n;
+      }
+   int next = 0, active = 0;
+   while (active || (!bad && next < n)) {
+      while (!bad && active < limit && next < n) {
+         const int j = next++;
+         snprintf(out[j], sizeof out[j], "%s/said.XXXXXX", mess);
+         const int fd = mkstemp(out[j]);
          posix_spawn_file_actions_t to;
          posix_spawn_file_actions_init(&to);
          posix_spawn_file_actions_adddup2(&to, fd, 1);
          posix_spawn_file_actions_adddup2(&to, fd, 2);
-         char *args[] = {argv[0], argv[1], (char *)(dir ? dir : "-"), name[n], NULL};
-         CHECK(fd >= 0 && n < MOST && !posix_spawn(&pid[n], argv[0], &to, NULL, args, environ), "spawn %s", name[n]);
+         char *args[] = {argv[0], argv[1], (char *)(dir ? dir : "-"), name[j], NULL};
+         CHECK(fd >= 0 && !posix_spawn(&pid[j], argv[0], &to, NULL, args, environ), "spawn %s", name[j]);
          posix_spawn_file_actions_destroy(&to);
          close(fd);
+         ++active;
       }
-   for (int left = n; left; --left) {
       int how = 0, i = 0;
       const pid_t who = wait(&how);
-      while (i < n && pid[i] != who) ++i;
-      CHECK(i < n, "a stranger");
+      while (i < next && pid[i] != who) ++i;
+      CHECK(i < next, "a stranger");
       pid[i] = 0;
+      --active;
       if (how && !bad) {
          NSString *said = [[NSString alloc] initWithData:[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:out[i]]] encoding:NSISOLatin1StringEncoding];
          printf("%s: ", name[i]);
          if (WIFSIGNALED(how)) printf("ended by signal %d\n", WTERMSIG(how));
          puts([[said dataUsingEncoding:NSISOLatin1StringEncoding] length] ? said.UTF8String : "");
          bad = 1;
-         for (int k = 0; k < n; ++k) if (pid[k]) kill(pid[k], SIGTERM);   /* the others say nothing more of use */
+         for (int k = 0; k < next; ++k) if (pid[k]) kill(pid[k], SIGTERM);
       }
    }
    [NSFileManager.defaultManager removeItemAtPath:[NSString stringWithUTF8String:mess] error:nil];
