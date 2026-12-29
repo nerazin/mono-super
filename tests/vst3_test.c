@@ -51,6 +51,12 @@ static void compare_state(Pair *t) {
 }
 static void check_contract(Pair *t) {
    IEditController *e = t->edit;
+   const double invalid[] = {-1, 0, 999.99, 1536001, INFINITY, NAN};
+   for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+      ProcessSetup setup = {0, V_F32, BLOCK, invalid[i]};
+      CHECK(!t->p->activate(t->p, setup.sampleRate, 1, BLOCK) &&
+            t->proc->lpVtbl->setupProcessing(t->proc, &setup) != OK, "invalid sample rate");
+   }
    CHECK(t->params->count(t->p) == 1596 && e->lpVtbl->getParameterCount(e) == 1650, "controls and MIDI lanes");
    CHECK(t->c->lpVtbl->getBusCount(t->c, V_AUDIO, V_IN) == 1 && t->c->lpVtbl->getBusCount(t->c, V_AUDIO, V_OUT) == 3, "ports");
    for (unsigned i = 0; i < 1596; ++i) {
@@ -122,7 +128,7 @@ static void note(Notes *list, int at, int ch, int key, bool on) {
    }
    push((Msg){.n = {{sizeof(clap_event_note_t), at, 0, on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF, 0}, 0, 0, ch, key, on ? 0.75 : 0}});
 }
-static void render(Pair *t, int rate, bool dbl) {
+static void render(Pair *t, double rate, bool dbl, int blocks) {
    static Steinberg_Vst_IParameterChangesVtbl qa = {.getParameterCount = changes_count, .getParameterData = queue_get};
    static Steinberg_Vst_IEventListVtbl ea = {.getEventCount = events_count, .getEvent = event_get};
    Changes moves = {.changes = {&qa}};
@@ -135,7 +141,9 @@ static void render(Pair *t, int rate, bool dbl) {
    for (int i = 0; i < 3; ++i) CHECK(!t->c->lpVtbl->activateBus(t->c, V_AUDIO, V_OUT, i, 1), "output");
    CHECK(!t->c->lpVtbl->setActive(t->c, 1) && t->p->activate(t->p, rate, 1, BLOCK), "activate");
    const clap_plugin_latency_t *lat = t->p->get_extension(t->p, CLAP_EXT_LATENCY);
-   CHECK(lat->get(t->p) == a->lpVtbl->getLatencySamples(a), "latency");
+   uint32_t expected = rate == 44100 ? 67 :
+      (uint32_t)(ceil(40 * fmax(1, rate/44100)) + ceil((67 + ceil(40 * fmax(1, 44100/rate))) * rate / 44100));
+   CHECK(lat->get(t->p) == expected && expected == a->lpVtbl->getLatencySamples(a), "latency at %g Hz", rate);
    CHECK(!a->lpVtbl->setProcessing(a, 1) && t->p->start_processing(t->p), "start");
    static float f[14][BLOCK];
    static double d[14][BLOCK];
@@ -173,7 +181,7 @@ static void render(Pair *t, int rate, bool dbl) {
    t->params->flush(t->p, &ev, NULL);
    unsigned audible = 0;
    int elapsed = 0;
-   for (int block = 0; block < 352; ++block) {
+   for (int block = 0; block < blocks; ++block) {
       moves.n = notes.n = nmsg = 0;
       int n = block % 5 == 4 ? 113 : BLOCK;
       bool play = block < 140 || block >= 177;
@@ -207,19 +215,19 @@ static void render(Pair *t, int rate, bool dbl) {
       CHECK(t->p->process(t->p, &pr) != CLAP_PROCESS_ERROR && a->lpVtbl->process(a, &v) == OK, "render");
       for (int ch = 2; ch < 8; ++ch) for (int i = 0; i < n; ++i) {
          double x = dbl ? d[ch][i] : f[ch][i], y = dbl ? d[ch+6][i] : f[ch+6][i];
-         CHECK(isfinite(x) && x == y, "%d Hz %d-bit block %d sample %d ch %d: CLAP %.12g VST3 %.12g", rate, dbl ? 64 : 32, block, i, ch-2, x, y);
+         CHECK(isfinite(x) && x == y, "%g Hz %d-bit block %d sample %d ch %d: CLAP %.12g VST3 %.12g", rate, dbl ? 64 : 32, block, i, ch-2, x, y);
          if (x != 0) audible |= 1u << (ch-2);
       }
       elapsed += n;
    }
-   CHECK(audible == 63, "active channels %x", audible);
+   CHECK(audible == 63, "active channels %x at %g Hz", audible, rate);
    t->p->stop_processing(t->p);
    t->p->reset(t->p);
    t->p->deactivate(t->p);
    CHECK(!a->lpVtbl->setProcessing(a, 0) && !t->c->lpVtbl->setActive(t->c, 0), "deactivate");
    t->p->on_main_thread(t->p);
    compare_state(t);
-   printf("Matched %d samples across six channels at %d Hz, %d-bit\n", 6 * elapsed, rate, dbl ? 64 : 32);
+   printf("Matched %d samples across six channels at %.10g Hz, %d-bit\n", 6 * elapsed, rate, dbl ? 64 : 32);
 }
 int main(int argc, char **argv) {
    CHECK(argc == 3 && temporary_settings(), "usage: vst3_test CLAP VST3");
@@ -227,7 +235,15 @@ int main(int argc, char **argv) {
    for (int i = 0; i < 6; ++i) {
       Pair pair = open_pair(argv[1], argv[2]);
       if (!i) check_contract(&pair);
-      render(&pair, rate[i/2], i%2);
+      render(&pair, rate[i/2], i%2, 352);
+      close_pair(&pair);
+   }
+   /* At very low rates a host sample can span several DSP updates.
+    * Exercise both sides of that boundary and the longest FIRs. */
+   const double edges[] = {1000, 1234.5678, 2756.24, 2756.25, 8000, 192000, 1234567.8, 1536000};
+   for (size_t i = 0; i < sizeof edges / sizeof *edges; ++i) {
+      Pair pair = open_pair(argv[1], argv[2]);
+      render(&pair, edges[i], i%2, edges[i] < 44100 ? 8 : 64);
       close_pair(&pair);
    }
    CHECK(clean_settings(), "settings");

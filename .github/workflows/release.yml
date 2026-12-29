@@ -22,7 +22,7 @@ jobs:
           - system: linux-x64
             runner: ubuntu-22.04
           - system: macos-universal
-            runner: macos-15
+            runner: macos-26
           - system: windows-x64
             runner: windows-2022
     steps:

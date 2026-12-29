@@ -63,6 +63,21 @@ void parent_capture(const char *file) {
    int n = 0;
    for (int i = 0; i < r.right*r.bottom; ++i) n += (pixels[i]&0xffffff) != (pixels[0]&0xffffff);
    if (n < 40000) abort();
+   /* The left-aligned version and centered first pad should both have
+    * visible ink. A shared GDI+ string format once shifted both right. */
+   if (file && strstr(file,"-panel") && r.right == 1368 && r.bottom == 552) {
+      int label = 0, pad = 0;
+      for (int y = 1; y < 14; ++y)
+         for (int x = 15; x < 90; ++x)
+            label += (pixels[(551-y)*1368+x] & 255) > 50;
+      for (int y = 365; y < 382; ++y)
+         for (int x = 38; x <= 48; ++x)
+            pad += (pixels[(551-y)*1368+x] & 255) > 70;
+      if (label < 10 || pad < 3) {
+         fprintf(stderr,"misaligned text: version %d, pad %d\n",label,pad);
+         abort();
+      }
+   }
    if (file) {
       char name[4096];
       snprintf(name,sizeof name,"%s.bmp",file);

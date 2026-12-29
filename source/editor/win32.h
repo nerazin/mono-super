@@ -259,12 +259,15 @@ bool mt_gui_set_parent(void *gui, void *parent) {
    if (GdiplusStartup(&p->gdip,&input,NULL) != Ok) goto fail;
    if (GdipCreateFontFamilyFromName(L"Consolas",NULL,&p->family) != Ok &&
        GdipGetGenericFontFamilyMonospace(&p->family) != Ok) goto fail;
+   /* GenericTypographic returns a shared format. Each alignment needs
+    * an independently owned object, including across plug-in instances. */
+   const INT flags = StringFormatFlagsNoWrap | StringFormatFlagsNoFitBlackBox;
    for (int i = 0; i < 3; ++i) {
-      if (GdipStringFormatGetGenericTypographic(&p->format[i]) != Ok) goto fail;
-      GdipSetStringFormatFlags(p->format[i],StringFormatFlagsNoWrap | StringFormatFlagsNoFitBlackBox);
-      GdipSetStringFormatTrimming(p->format[i],StringTrimmingNone);
-      GdipSetStringFormatAlign(p->format[i],i == CENTER ? StringAlignmentCenter : i == RIGHT ? StringAlignmentFar : StringAlignmentNear);
-      GdipSetStringFormatLineAlign(p->format[i],StringAlignmentCenter);
+      const StringAlignment align = i == CENTER ? StringAlignmentCenter : i == RIGHT ? StringAlignmentFar : StringAlignmentNear;
+      if (GdipCreateStringFormat(flags,LANG_NEUTRAL,&p->format[i]) != Ok ||
+          GdipSetStringFormatTrimming(p->format[i],StringTrimmingNone) != Ok ||
+          GdipSetStringFormatAlign(p->format[i],align) != Ok ||
+          GdipSetStringFormatLineAlign(p->format[i],StringAlignmentCenter) != Ok) goto fail;
    }
    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            title,&p->module)) goto fail;

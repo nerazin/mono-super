@@ -21,7 +21,10 @@ set(root "${CMAKE_CURRENT_BINARY_DIR}/plugins")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS Info.plist)
 execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-if(NOT revision)
+if(DEFINED ENV{GITHUB_SHA} AND "$ENV{GITHUB_SHA}" MATCHES "^[0-9a-f]+$")
+  # A UCRT64 shell need not contain the Windows runner's git executable.
+  string(SUBSTRING "$ENV{GITHUB_SHA}" 0 7 revision)
+elseif(NOT revision)
   set(revision unknown)
 else()
   execute_process(COMMAND git diff --quiet HEAD -- WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" RESULT_VARIABLE dirty)

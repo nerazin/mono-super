@@ -44,7 +44,8 @@ def clap_validator(tools):
         else:
             compressed, = z.namelist()
             with tarfile.open(fileobj=io.BytesIO(z.read(compressed)), mode="r:gz") as t:
-                data = t.extractfile("binaries/clap-validator").read()
+                member = "binaries/clap-validator" if sys.platform == "darwin" else "clap-validator"
+                data = t.extractfile(member).read()
     program.write_bytes(data)
     program.chmod(0o755)
     return program
