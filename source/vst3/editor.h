@@ -20,6 +20,9 @@ static bool push_edit(const clap_output_events_t *out, const clap_event_header_t
 }
 static void dispatch(Instrument *s) {
    if (s->dispatching || !s->p) return;
+   if (!atomic_load(&s->callback) && !atomic_load(&s->edits) && !atomic_load(&s->restart) && !atomic_load(&s->dirty)) return;
+   /* restartComponent can synchronously close the view. */
+   retain(&s->component);
    s->dispatching = true;
    if (atomic_exchange(&s->callback, false)) s->p->on_main_thread(s->p);
    if (atomic_exchange(&s->edits, false)) {
@@ -41,6 +44,7 @@ static void dispatch(Instrument *s) {
       handler->lpVtbl->release(handler);
    }
    s->dispatching = false;
+   drop(&s->component);
 }
 static void request_callback(const clap_host_t *h) { Instrument *s = h->host_data; atomic_store(&s->callback, true); }
 static void request_flush(const clap_host_t *h) { Instrument *s = h->host_data; atomic_store(&s->edits, true); }
@@ -96,9 +100,14 @@ static const void *host_extension(const clap_host_t *h, const char *name) {
 }
 static Result VCALL handler_set(void *self, IComponentHandler *h) {
    Instrument *s = CONTROLLER(self);
+   IComponentHandler *old = s->handler;
    if (h) h->lpVtbl->addRef(h);
-   if (s->handler) s->handler->lpVtbl->release(s->handler);
    s->handler = h;
+   if (old) old->lpVtbl->release(old);
+   /* Automation, kit changes and incoming SysEx need the main thread
+    * even when the editor has never been opened. */
+   if (s->p && h) start_clock(s);
+   else if (!s->editor || !s->editor->attached) stop_clock(s);
    return OK;
 }
 
@@ -163,6 +172,7 @@ static Result VCALL density_set(void *ptr, float factor) {
 #if defined(__APPLE__)
 static void pulse(CFRunLoopTimerRef timer, void *info) { (void)timer; dispatch(info); }
 static bool start_clock(Instrument *s) {
+   if (s->timer) return true;
    CFRunLoopTimerContext ctx = {0, s, NULL, NULL, NULL};
    s->timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.02, 1.0 / 60, 0, 0, pulse, &ctx);
    if (!s->timer) return false;
@@ -176,16 +186,21 @@ static void stop_clock(Instrument *s) {
    s->timer = NULL;
 }
 #elif defined(_WIN32)
-static void CALLBACK pulse(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
-   (void)msg; (void)id; (void)time;
-   Instrument *s = (Instrument *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-   if (s) dispatch(s);
+static LRESULT CALLBACK pulse(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+   if (msg == WM_TIMER) {
+      Instrument *s = (Instrument *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+      if (s) dispatch(s);
+      return 0;
+   }
+   return DefWindowProcW(hwnd,msg,w,l);
 }
 static bool start_clock(Instrument *s) {
+   if (s->timer) return true;
    s->timer = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
    if (!s->timer) return false;
    SetWindowLongPtrW(s->timer, GWLP_USERDATA, (LONG_PTR)s);
-   if (SetTimer(s->timer, 1, 16, pulse)) return true;
+   /* Leave no callback pointer in queued timer messages on unload. */
+   if (SetWindowLongPtrW(s->timer,GWLP_WNDPROC,(LONG_PTR)pulse) && SetTimer(s->timer,1,16,NULL)) return true;
    stop_clock(s);
    return false;
 }
@@ -197,8 +212,14 @@ static void stop_clock(Instrument *s) {
    s->timer = NULL;
 }
 #else
-static uint32_t VCALL timer_add(void *ptr) { return view_retain(OWNER(Editor, ptr, timer)); }
-static uint32_t VCALL timer_drop(void *ptr) { return view_drop(OWNER(Editor, ptr, timer)); }
+static Linux_IRunLoop *host_loop(FUnknown *host) {
+   Linux_IRunLoop *loop = NULL;
+   if (!host || host->lpVtbl->queryInterface(host,Steinberg_Linux_IRunLoop_iid,(void **)&loop) != OK)
+      return NULL;
+   return loop;
+}
+static uint32_t VCALL timer_add(void *ptr) { return retain(&OWNER(Instrument,ptr,tick)->component); }
+static uint32_t VCALL timer_drop(void *ptr) { return drop(&OWNER(Instrument,ptr,tick)->component); }
 static Result VCALL timer_query(void *ptr, const UID iid, void **out) {
    if (!out) return INVALID;
    *out = NULL;
@@ -208,43 +229,52 @@ static Result VCALL timer_query(void *ptr, const UID iid, void **out) {
    return OK;
 }
 static void VCALL pulse(void *ptr) {
-   Editor *e = OWNER(Editor, ptr, timer);
-   Instrument *s = e->s;
-   if (!s->p || !e->attached) return;
-   view_retain(e);
-   if (s->timer) {
+   Instrument *s = OWNER(Instrument,ptr,tick);
+   if (!s->p || !s->loop) return;
+   timer_add(ptr);
+   if (s->timer && s->editor && s->editor->attached) {
       const clap_plugin_timer_support_t *timer = s->p->get_extension(s->p, CLAP_EXT_TIMER_SUPPORT);
       timer->on_timer(s->p, 1);
    }
    dispatch(s);
-   view_drop(e);
+   timer_drop(ptr);
 }
 static bool start_clock(Instrument *s) {
    static Steinberg_Linux_ITimerHandlerVtbl vt = {timer_query, timer_add, timer_drop, pulse};
-   Editor *e = s->editor;
-   Linux_IRunLoop *loop = NULL;
-   if (!e || !e->frame || e->frame->lpVtbl->queryInterface(e->frame, Steinberg_Linux_IRunLoop_iid, (void **)&loop) != OK || !loop)
-      return false;
-   e->timer.lpVtbl = &vt;
-   if (loop->lpVtbl->registerTimer(loop, &e->timer, 16) != OK) { loop->lpVtbl->release(loop); return false; }
-   e->loop = loop;
+   if (s->loop) return true;
+   s->tick.lpVtbl = &vt;
+   if (s->context && s->context->lpVtbl->registerTimer(s->context,&s->tick,16) == OK) {
+      s->loop = s->context;
+      s->loop->lpVtbl->addRef(s->loop);
+      return true;
+   }
+   Linux_IRunLoop *loop = s->editor ? host_loop((FUnknown *)s->editor->frame) : NULL;
+   if (!loop) return false;
+   if (loop->lpVtbl->registerTimer(loop,&s->tick,16) != OK) { loop->lpVtbl->release(loop); return false; }
+   s->loop = loop;
    return true;
 }
 static void stop_clock(Instrument *s) {
-   Editor *e = s->editor;
-   if (!e || !e->loop) return;
-   Linux_IRunLoop *loop = e->loop;
-   e->loop = NULL;
-   loop->lpVtbl->unregisterTimer(loop, &e->timer);
+   Linux_IRunLoop *loop = s->loop;
+   if (!loop) return;
+   s->loop = NULL;
+   loop->lpVtbl->unregisterTimer(loop,&s->tick);
    loop->lpVtbl->release(loop);
 }
 #endif
+static void release_view_clock(Instrument *s) {
+#if defined(__linux__)
+   if (!s->handler || s->loop != s->context) stop_clock(s);
+#else
+   if (!s->handler) stop_clock(s);
+#endif
+}
 static Result VCALL frame_set(void *self, IPlugFrame *frame) {
    Editor *e = self;
    if (e->frame == frame) return OK;
    if (frame) frame->lpVtbl->addRef(frame);
 #if defined(__linux__)
-   if (e->attached) stop_clock(e->s);
+   if (e->attached) release_view_clock(e->s);
 #endif
    if (e->frame) e->frame->lpVtbl->release(e->frame);
    e->frame = frame;
@@ -270,7 +300,7 @@ static Result VCALL attach(void *self, void *parent, const char *type) {
 #endif
    if (!start_clock(s)) return NO;
    if (!s->gui->set_parent(s->p, &w) || !s->gui->show(s->p)) {
-      stop_clock(s);
+      release_view_clock(s);
       s->gui->destroy(s->p);
       e->created = false;
       return NO;
@@ -283,7 +313,7 @@ static Result VCALL detach(void *self) {
    Instrument *s = e->s;
    if (!e->attached || !s->p) return NO;
    e->attached = false;
-   stop_clock(s);
+   release_view_clock(s);
    s->gui->hide(s->p);
    /* Recreate lazily if the host reuses this view with another parent. */
    s->gui->destroy(s->p);

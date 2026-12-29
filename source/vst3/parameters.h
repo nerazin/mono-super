@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-only */
 
 /* UTF-8 readouts include note symbols, the minus sign and microseconds. */
-static void to_utf16(String128 dst, const char *src) {
+static void utf16(TChar *dst, size_t capacity, const char *src) {
    const unsigned char *p = (const unsigned char *)src;
    size_t n = 0;
-   while (*p && n < 127) {
+   while (*p && n+1 < capacity) {
       unsigned a = *p++;
       if (a >= 128) {
          unsigned more = a < 194 || a > 244 ? 0 : a < 224 ? 1 : a < 240 ? 2 : 3;
@@ -17,7 +17,7 @@ static void to_utf16(String128 dst, const char *src) {
          if ((a >= 0xd800 && a <= 0xdfff) || a > 0x10ffff) a = 0xfffd;
       }
       if (a > 65535) {
-         if (n >= 126) break;
+         if (n+2 >= capacity) break;
          a -= 65536;
          dst[n++] = (TChar)(0xd800 + (a >> 10));
          a = 0xdc00 + (a & 1023);
@@ -26,6 +26,7 @@ static void to_utf16(String128 dst, const char *src) {
    }
    dst[n] = 0;
 }
+static void to_utf16(String128 dst, const char *src) { utf16(dst,128,src); }
 static bool from_utf16(char dst[512], const TChar *src) {
    int n = 0;
    for (int i = 0; i < 128; ++i) {

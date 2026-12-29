@@ -180,6 +180,17 @@ static void check_density(IPlugView *v) {
    CHECK(!apply_scale(v,2),"host declined a scale change");
    decline = false;
    check_size(v,1710,690,true);
+   /* Fit a 1366-pixel laptop at 125% using the editor's 75% menu item.
+    * Keep that zoom when moving to another monitor and back. */
+   click(28,27); click(98,86);
+   check_size(v,1283,518,true);
+   capture("125-compact");
+   CHECK(apply_scale(v,1),"move compact view to 100%%");
+   check_size(v,1026,414,true);
+   CHECK(apply_scale(v,1.25f),"return compact view to 125%%");
+   check_size(v,1283,518,true);
+   click(28,27); click(98,110);
+   check_size(v,1710,690,true);
    const int factors[] = {100,150,175,200,125,100};
    for (size_t i = 0; i < sizeof factors / sizeof *factors; ++i) {
       const int percent = factors[i], n = resizes;
@@ -310,6 +321,30 @@ static void test_vst3(void) {
    CHECK(!pair.edit->lpVtbl->setComponentHandler(pair.edit,NULL) && refs == 0,"host refs %d",refs);
    CHECK(restarts > 0,"no host rescan on machine or track change");
 }
+static void closed_editor(const char *clap, const char *vst3) {
+   /* Linux hosts may offer their UI loop on the factory before they
+    * create any plug-in view. No frame or native window exists here. */
+   pair = open_pair_with_context(clap,vst3,(FUnknown *)&frame);
+   CHECK(!pair.edit->lpVtbl->setComponentHandler(pair.edit,&handler),"closed editor handler");
+   for (int i = 0; i < 2; ++i) {
+      int before = restarts;
+      CHECK(!pair.edit->lpVtbl->setParamNormalized(pair.edit,EDIT_ID,i ? 0 : 1),"select track without a window");
+      for (int j = 0; j < 50 && restarts == before; ++j) {
+#ifdef __linux__
+         CHECK(pulse,"no host context timer");
+         pulse->lpVtbl->onTimer(pulse);
+#else
+         parent_idle();
+#endif
+      }
+      CHECK(restarts > before && read_value(EDIT_ID) == (i ? 0 : 5),"no track rescan with editor closed");
+   }
+   close_pair(&pair);
+   CHECK(!refs,"context refs after termination %d",refs);
+#ifdef __linux__
+   CHECK(!pulse,"host context timer leak");
+#endif
+}
 int editor_test(int argc, char **argv) {
    CHECK(argc == 3 && temporary_settings(),"usage: editor_test CLAP VST3");
 #ifdef _WIN32
@@ -322,6 +357,7 @@ int editor_test(int argc, char **argv) {
    test_clap();
    test_vst3();
    close_pair(&pair);
+   closed_editor(argv[1],argv[2]);
    CHECK(clean_settings(),"clean editor settings");
    puts("PASS native CLAP and VST3 views, host gestures, edits, resizing and reattachment");
    return 0;

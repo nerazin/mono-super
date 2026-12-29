@@ -41,7 +41,13 @@ static Result VCALL initialize(void *self, FUnknown *context) {
       s->setup = (ProcessSetup){0, V_F32, 1024, 44100};
       s->input = s->output[0] = s->notes = s->replies = true;
       s->output[1] = s->output[2] = false;
-      if (s->gui && s->state && s->params && index_controls(s)) return OK;
+      if (s->gui && s->state && s->params && index_controls(s)) {
+#if defined(__linux__)
+         if (!s->context && context) s->context = host_loop(context);
+#endif
+         if (s->handler) start_clock(s);
+         return OK;
+      }
    }
    s->p->destroy(s->p);
    s->p = NULL;
@@ -53,6 +59,10 @@ static Result VCALL terminate(void *self) {
    if (s->editor && s->editor->attached) detach(s->editor);
    if (s->active) active_set(self, 0);
    handler_set(&s->controller, NULL);
+#if defined(__linux__)
+   if (s->context) s->context->lpVtbl->release(s->context);
+   s->context = NULL;
+#endif
    s->p->destroy(s->p);
    s->p = NULL;
    return OK;
@@ -136,6 +146,9 @@ static uint32_t VCALL drop(void *self) {
    if (!n) {
       if (s->p) terminate(self);
       handler_set(&s->controller, NULL);
+#if defined(__linux__)
+      if (s->context) s->context->lpVtbl->release(s->context);
+#endif
       free(s);
    }
    return n;
@@ -190,20 +203,35 @@ static Result VCALL create_instance(void *self, const char *cid, const char *iid
    s->mapping.lpVtbl = &mapping;
    s->groups.lpVtbl = &units;
    s->requirements.lpVtbl = &context;
+#if defined(__linux__)
+   s->context = ((Factory *)self)->context;
+   if (s->context) s->context->lpVtbl->addRef(s->context);
+#endif
    atomic_init(&s->refs, 1);
    Result result = query(&s->component, iid, out);
    drop(&s->component);
    return result;
 }
 
-/* The factory lives for the lifetime of the loaded module. */
-static _Atomic uint32_t factory_refs = 1;
-static uint32_t VCALL factory_add(void *self) { (void)self; return atomic_fetch_add(&factory_refs, 1) + 1; }
-static uint32_t VCALL factory_drop(void *self) { (void)self; return atomic_fetch_sub(&factory_refs, 1) - 1; }
+/* Keep the host context local to the factory which received it. A host
+ * can release that factory while its instruments are still running. */
+static uint32_t VCALL factory_add(void *self) { return atomic_fetch_add(&((Factory *)self)->refs, 1) + 1; }
+static uint32_t VCALL factory_drop(void *self) {
+   Factory *f = self;
+   uint32_t n = atomic_fetch_sub(&f->refs, 1) - 1;
+   if (!n) {
+#if defined(__linux__)
+      if (f->context) f->context->lpVtbl->release(f->context);
+#endif
+      free(f);
+   }
+   return n;
+}
 static Result VCALL factory_query(void *self, const UID iid, void **out) {
    if (!out) return INVALID;
    *out = NULL;
-   if (!iid || (!UID_IS(iid, FUnknown) && !UID_IS(iid, IPluginFactory) && !UID_IS(iid, IPluginFactory2))) return UNSUPPORTED;
+   if (!iid || (!UID_IS(iid, FUnknown) && !UID_IS(iid, IPluginFactory) && !UID_IS(iid, IPluginFactory2) &&
+                !UID_IS(iid, IPluginFactory3))) return UNSUPPORTED;
    factory_add(self);
    *out = self;
    return OK;
@@ -232,18 +260,44 @@ static Result VCALL class_info2(void *self, int32_t index, PClassInfo2 *out) {
    snprintf(out->sdkVersion, sizeof out->sdkVersion, "%s", Steinberg_Vst_SDKVersionString);
    return OK;
 }
+static Result VCALL class_unicode(void *self, int32_t index, PClassInfoW *out) {
+   PClassInfo2 info;
+   if (!out || class_info2(self,index,&info) != OK) return INVALID;
+   *out = (PClassInfoW){.cardinality = info.cardinality, .classFlags = info.classFlags};
+   memcpy(out->cid, info.cid, sizeof info.cid);
+   memcpy(out->category, info.category, sizeof info.category);
+   memcpy(out->subCategories, info.subCategories, sizeof info.subCategories);
+   utf16(out->name,64,info.name);
+   utf16(out->vendor,64,info.vendor);
+   utf16(out->version,64,info.version);
+   utf16(out->sdkVersion,64,info.sdkVersion);
+   return OK;
+}
+static Result VCALL factory_context(void *self, FUnknown *context) {
+#if defined(__linux__)
+   Factory *f = self;
+   Linux_IRunLoop *old = f->context;
+   f->context = host_loop(context);
+   if (old) old->lpVtbl->release(old);
+#else
+   (void)self; (void)context;
+#endif
+   return OK;
+}
 #ifdef _WIN32
 #define VEXPORT __declspec(dllexport)
 #else
 #define VEXPORT __attribute__((visibility("default")))
 #endif
 VEXPORT IPluginFactory *VCALL GetPluginFactory(void) {
-   static Steinberg_IPluginFactory2Vtbl methods = {factory_query, factory_add, factory_drop, factory_info,
-                                                   class_count, class_info, create_instance, class_info2};
-   static IPluginFactory2 factory = {&methods};
+   static Steinberg_IPluginFactory3Vtbl methods = {factory_query, factory_add, factory_drop, factory_info,
+      class_count, class_info, create_instance, class_info2, class_unicode, factory_context};
    if (!clap_entry.init(NULL)) return NULL;
-   factory_add(&factory);
-   return (IPluginFactory *)&factory;
+   Factory *f = calloc(1,sizeof *f);
+   if (!f) return NULL;
+   f->factory.lpVtbl = &methods;
+   atomic_init(&f->refs,1);
+   return (IPluginFactory *)f;
 }
 #if defined(__APPLE__)
 VEXPORT bool bundleEntry(CFBundleRef bundle) { (void)bundle; return clap_entry.init(NULL); }

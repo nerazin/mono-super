@@ -23,7 +23,7 @@ static void idle(const clap_host_t *h) { (void)h; }
 static const void *no_extension(const clap_host_t *h, const char *id) { (void)h; (void)id; return NULL; }
 static clap_host_t host = {CLAP_VERSION_INIT, NULL, "Mono Super tests", "Independent DSP", MT_REPO, MT_VERSION,
                            no_extension, idle, idle, idle};
-static Pair open_pair(const char *clap, const char *vst3) {
+static Pair open_pair_with_context(const char *clap, const char *vst3, FUnknown *context) {
    Pair t = {0};
    void *a = module_open(clap), *b = module_open(vst3);
    CHECK(a && b, "module load");
@@ -59,13 +59,24 @@ static Pair open_pair(const char *clap, const char *vst3) {
    CHECK(t.f->lpVtbl->countClasses(t.f) == 1 && !t.f->lpVtbl->getClassInfo2(t.f, 0, &info) &&
          !memcmp(info.cid, mono_super_cid, 16) && !strcmp(info.version, MT_VERSION) && !strcmp(info.name, MT_NAME) &&
          !strcmp(info.subCategories, "Instrument|Synth"), "VST3 identity");
+   IPluginFactory3 *modern = NULL;
+   PClassInfoW unicode;
+   CHECK(!t.f->lpVtbl->queryInterface(t.f,Steinberg_IPluginFactory3_iid,(void **)&modern) && modern,"factory3");
+   CHECK(!modern->lpVtbl->getClassInfoUnicode(modern,0,&unicode) && !memcmp(info.cid,unicode.cid,16) &&
+         !strcmp(info.category,unicode.category) && !strcmp(info.subCategories,unicode.subCategories),"Unicode identity");
+   for (size_t i = 0; i <= strlen(info.name); ++i) CHECK(info.name[i] == unicode.name[i],"Unicode name");
+   for (size_t i = 0; i <= strlen(info.version); ++i) CHECK(info.version[i] == unicode.version[i],"Unicode version");
+   CHECK(!modern->lpVtbl->setHostContext(modern,context),"supply host context");
    CHECK(!t.f->lpVtbl->createInstance(t.f, info.cid, Steinberg_Vst_IComponent_iid, (void **)&t.c), "component");
+   CHECK(!modern->lpVtbl->setHostContext(modern,NULL),"release host context");
+   modern->lpVtbl->release(modern);
    CHECK(!t.c->lpVtbl->initialize(t.c, NULL), "initialize");
    CHECK(!t.c->lpVtbl->queryInterface(t.c, Steinberg_Vst_IEditController_iid, (void **)&t.edit), "controller");
    CHECK(!t.c->lpVtbl->queryInterface(t.c, Steinberg_Vst_IAudioProcessor_iid, (void **)&t.proc), "processor");
    CHECK(!t.edit->lpVtbl->queryInterface(t.edit, Steinberg_Vst_IMidiMapping_iid, (void **)&t.map), "MIDI mapping");
    return t;
 }
+static Pair open_pair(const char *clap, const char *vst3) { return open_pair_with_context(clap,vst3,NULL); }
 static void close_pair(Pair *t) {
    t->p->destroy(t->p);
    t->entry->deinit();

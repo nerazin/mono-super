@@ -57,6 +57,13 @@ typedef struct {
 
 typedef struct Instrument Instrument;
 typedef struct {
+   IPluginFactory3 factory;
+   _Atomic uint32_t refs;
+#if defined(__linux__)
+   Linux_IRunLoop *context;
+#endif
+} Factory;
+typedef struct {
    IPlugView view;
    _Atomic uint32_t refs;
    Instrument *s;
@@ -65,10 +72,6 @@ typedef struct {
 #if !defined(__APPLE__)
    IPlugViewContentScaleSupport density;
    double scale;
-#endif
-#if defined(__linux__)
-   Linux_ITimerHandler timer;
-   Linux_IRunLoop *loop;
 #endif
 } Editor;
 
@@ -108,6 +111,8 @@ struct Instrument {
 #elif defined(_WIN32)
    HWND timer;
 #else
+   Linux_ITimerHandler tick;
+   Linux_IRunLoop *context, *loop;
    bool timer;
 #endif
 };
