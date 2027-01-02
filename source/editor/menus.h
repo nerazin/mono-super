@@ -21,7 +21,7 @@ static void ui_closePanel(View *v) {
    if (d->outgoing) mt_ui_export_free(d->outgoing);
    free(d->bytes);
    free(d->report.lines);
-   freeListing(&d->list);
+   if (d->picker) pickerDismiss(d->picker);
    memset(d,0,sizeof *d);
    v->dirty = true;
 }

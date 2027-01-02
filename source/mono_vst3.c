@@ -100,6 +100,7 @@ struct Instrument {
    _Atomic bool callback, edits, dirty;
    _Atomic int restart;
    bool dispatching;
+   unsigned gestures;           /* open beginEdit/endEdit pairs on the controller thread */
    ProcessSetup setup;
    bool active;
    _Atomic bool processing;

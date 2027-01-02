@@ -267,7 +267,13 @@ uint8_t *mt_ui_sysex_waves(const clap_plugin_t *p, size_t *size);   /* the user'
 void mt_ui_waves_erase(const clap_plugin_t *p);   /* the factory's waveforms again: one undo step */
 /* DigiPRO Manager. Slots are zero based. The editor numbers them 01–64. */
 enum { MT_WAVE_SLOTS = 64, MT_WAVE_CYCLE = 1024, MT_WAVE_DUMP = 19 + 2044 * 3 / 7 * 8 };
-typedef struct { int slot, octave; bool automatic, open; } MtWaveBrowser;
+typedef struct {
+   int slot, octave;
+   bool automatic, open;
+#ifndef __APPLE__
+   char folder[4096];   /* last SysEx folder for this instance, shared across editor rebuilds */
+#endif
+} MtWaveBrowser;
 MtWaveBrowser *mt_ui_wave_browser(const clap_plugin_t *p);   /* main thread, shared by the six editors */
 bool mt_ui_wave_info(const clap_plugin_t *p, int slot, char label[5], float *cycle);   /* true for a user slot */
 bool mt_ui_wave_rename(const clap_plugin_t *p, int slot, const char *name);
@@ -306,6 +312,7 @@ int mt_ui_sysex_kit(const clap_plugin_t *p, uint8_t *out);   /* the kit being pl
 void mt_gui_rebind(void *gui, const clap_plugin_t *p, MtUi *ui);
 #ifdef MT_VST3
 void *mt_vst3_window(const clap_plugin_t *instrument);
+void mt_vst3_drag(const clap_plugin_t *track);
 bool mt_gui_host_key(void *gui, bool down, uint16_t ch, int code, unsigned mods);
 void mt_gui_host_focus(void *gui, bool focused);
 bool mt_gui_host_wheel(void *gui, double distance);

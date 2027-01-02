@@ -1,5 +1,5 @@
-/* Embedded Mono Super editor for Win32 and X11. All interaction and drawing
- * runs on the host's UI thread. SPDX-License-Identifier: GPL-3.0-only */
+/* Embedded Mono Super editor for Win32 and X11. The host UI thread owns
+ * the view and all edits. SPDX-License-Identifier: GPL-3.0-only */
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -37,6 +37,9 @@ static void ui_openKitLink(View *view, const Ctl *c);
 static void ui_openTrackMenu(View *view, const Ctl *c, Point pt);
 static void ui_openMenu(View *view, const Ctl *c);
 static void ui_openBend(View *view, Point pt);
+static FilePicker *pickerStart(View *v, const char *title, const char *saveAs);
+static int pickerPoll(View *v, FilePicker *picker, char *path);
+static void pickerDismiss(FilePicker *picker);
 static void ui_closePanel(View *view);
 static void ui_refreshPanel(View *view);
 #include "editor/layout.h"

@@ -3410,7 +3410,7 @@ int main(int argc, char **argv) {
       {  /* EDIT KIT as in Extra 0.20.4, including a reselect and a machine with no visible SYN knobs. */
          enum { BASE = 2 * 256, MACHINE = OWN + 2 * SU_PER + SU_MACHINE };
          const int input = MACHINE + SU_INPUT;
-         CHECK(val(input) == 0, "new FX input is NEIBOR");
+         CHECK(val(input) == 3, "new FX input is INP A+B");
          setp(input, 5);
          setp(BASE + P_LEVEL, 87);
          double kept[P_LEVEL];
@@ -3463,7 +3463,7 @@ int main(int argc, char **argv) {
                CHECK(PA->get_info(P, 2 * NPARAM + id, &pi), "parameter %d", id);
                CHECK(val(BASE + id) == (id < P_AMP ? pi.default_value : kept[id]), "SYN ONLY machine %d parameter %d at %g", machine, id, val(BASE + id));
             }
-            CHECK(val(BASE + P_LEVEL) == 87 && val(input) == 0 && atomic_load(&ui_of()->active[P_SYN]) == -1 &&
+            CHECK(val(BASE + P_LEVEL) == 87 && val(input) == (machine == 13 ? 3 : 0) && atomic_load(&ui_of()->active[P_SYN]) == -1 &&
                   atomic_load(&ui_of()->active[P_FILT]) == 87, "SYN ONLY should clear only the sounding SYN locks");
             NSData *now = superMade;
             CHECK([now isEqualToData:saveSuper()], "incomplete SYN ONLY snapshot");
@@ -3475,7 +3475,8 @@ int main(int argc, char **argv) {
          /* RESET TRACK via click, drag, Shift+Return and Shift+keypad Enter. */
          for (int pick = 0; pick < 5; ++pick) {
             const int machine = pick == 1 ? 12 : 13;
-            setp(input, 3);
+            const int source = (int[]){0, 5, 1, 2, 3}[pick];
+            setp(input, source);
             setp(BASE, 22.25);
             setp(BASE + P_FILT, 100);
             atomic_store(&ui_of()->active[P_FILT], 87);
@@ -3500,7 +3501,7 @@ int main(int argc, char **argv) {
             flush();
             P->on_main_thread(P);
             V = W.contentView.subviews.firstObject;
-            CHECK(undoSteps == 7 + pick && !strcmp(undoName, "Reset Track") && val(MACHINE) == machine && val(input) == 3 && val(BASE + P_LEVEL) == 87 &&
+            CHECK(undoSteps == 7 + pick && !strcmp(undoName, "Reset Track") && val(MACHINE) == machine && val(input) == source && val(BASE + P_LEVEL) == 87 &&
                   atomic_load(&ui_of()->active[P_FILT]) == -1, "RESET TRACK, routing and history");
             for (int id = 0; id < P_LEVEL; ++id) {
                CHECK(PA->get_info(P, 2 * NPARAM + id, &pi), "parameter %d", id);

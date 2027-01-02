@@ -1,4 +1,4 @@
-Mono Super 1.0.1
+Mono Super 1.0.2
 ================
 
 Choose the CLAP or VST3 download for your system. Quit your DAW, extract the
@@ -19,8 +19,10 @@ Linux x86_64 with glibc 2.35 or later
   CLAP    ~/.clap/
   VST3    ~/.vst3/
   The editor uses X11 or XWayland. Install the X11 and Cairo runtime
-  libraries and a sans-serif font such as DejaVu Sans. On Debian or Ubuntu
-  the packages are libx11-6, libcairo2 and fonts-dejavu-core.
+  libraries, libsystemd and a sans-serif font. On Debian or Ubuntu the
+  packages are libx11-6, libcairo2, libsystemd0 and fonts-dejavu-core.
+  SysEx file dialogs use xdg-desktop-portal and the file chooser for
+  your desktop, such as xdg-desktop-portal-gtk or xdg-desktop-portal-kde.
 
 macOS 11 or later, Apple silicon and Intel
   CLAP    ~/Library/Audio/Plug-Ins/CLAP/
@@ -35,7 +37,7 @@ Long delays at a falling tempo can produce sustained loud noise. Some
 Extended Ranges feedback settings can run away.
 
 Save a copy of your project before updating. Keep using the same format as
-the original project. Mono Super 1.0.1 keeps both 1.0.0 plug-in IDs and all
+the original project. Mono Super 1.0.2 keeps both 1.0.0 plug-in IDs and all
 1,596 automation IDs. Hosts treat CLAP and VST3 as different instruments.
 The optional Windows "Mono Super Test" instrument has its own IDs. These
 release downloads contain the regular Mono Super and omit the test logger.

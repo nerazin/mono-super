@@ -1,4 +1,4 @@
-/* SysEx placement, file selection and DigiPRO audition.
+/* SysEx placement, export review and DigiPRO audition.
  * SPDX-License-Identifier: GPL-3.0-only */
 static void drawPages(View *v, int count, int rows, double y) {
    Panel *d = &v->panel;
@@ -28,40 +28,6 @@ static const char *tailText(const char *text, int len) {
    text += n - len;
    while (((unsigned char)*text & 0xc0) == 0x80) ++text;
    return text;
-}
-static void editLine(View *v, Rect r, int edit, const char *value) {
-   Panel *d = &v->panel;
-   bool input = d->edit == edit;
-   bool hot = buttonHot(d,r,A_EDIT,edit);
-   fillRound(v->canvas,r,4,C(input && d->selecting ? NOTE : DARK,1));
-   strokeRound(v->canvas,r,4,1,C(input ? NOTE : hot ? LABEL : LINE,1));
-   char text[256];
-   snprintf(text,sizeof text,"%.254s%s",tailText(input ? d->text : value,(int)(r.size.width/7.4)-3),
-            input && !d->selecting ? "|" : "");
-   labelAt(v,text,minX(r)+7,minY(r)+6,r.size.width-14,11.5,input && d->selecting ? DARK : VALUE);
-}
-static void drawFiles(View *v) {
-   Panel *d = &v->panel;
-   bool save = d->fileKind == FILE_OUT;
-   frameDialog(v,save ? "Save SysEx" : d->fileKind == FILE_WAVE ? "Load a DigiPRO waveform" : "Import SysEx");
-   button(v,rect(222,83,74,27),"HOME",A_HOME,0,false);
-   button(v,rect(303,83,55,27),"UP",A_UP,0,false);
-   editLine(v,rect(365,83,706,27),E_FOLDER,d->dir);
-   button(v,rect(1078,83,68,27),"GO",A_EDIT,E_FOLDER,false);
-   drawPages(v,d->list.count,12,396);
-   if (!d->list.count) labelAt(v,"No subfolders or .syx files here.",235,140,600,12,MUTED);
-   for (int i = 0; i < 12 && i+d->offset < d->list.count; ++i) {
-      int id = i+d->offset;
-      Entry *e = &d->list.entries[id];
-      Rect r = rect(222,121+i*22,924,21);
-      bool hot = buttonHot(d,r,A_FILE,id), on = id == d->focus;
-      fillRound(v->canvas,r,3,C(hot ? VALUE : on ? NOTE : BG,hot || on ? 1 : 0.6));
-      labelAt(v,e->dir ? "FOLDER" : "SYX",232,minY(r)+3,72,11,hot || on ? DARK : e->dir ? NOTE : MUTED);
-      labelAt(v,e->name,300,minY(r)+3,830,11.5,hot || on ? DARK : VALUE);
-   }
-   labelAt(v,save ? "NAME" : "FILE",222,445,62,11,MUTED);
-   editLine(v,rect(289,439,856,27),E_NAME,d->name);
-   button(v,rect(980,476,165,31),save ? "SAVE" : "OPEN",A_APPLY,0,true);
 }
 static bool incomingSelected(const Panel *d, int k) {
    const MtImportItem *r = &d->incoming->item[d->group][k];
@@ -209,8 +175,12 @@ static void drawWaves(View *v) {
       }
       button(v,rect(870,309,128,27),"LOAD...",A_LOAD,0,false);
       button(v,rect(1006,309,140,27),"EXPORT...",user ? A_SAVE : 0,0,false);
-      if (d->edit == E_WAVE) {
-         editLine(v,rect(870,344,128,27),E_WAVE,name);
+      if (d->edit) {
+         Rect r = rect(870,344,128,27);
+         fillRound(v->canvas,r,4,C(d->selecting ? NOTE : DARK,1));
+         strokeRound(v->canvas,r,4,1,C(NOTE,1));
+         snprintf(line,sizeof line,"%s%s",d->text,d->selecting ? "" : "|");
+         labelAt(v,line,877,350,114,11.5,d->selecting ? DARK : VALUE);
          button(v,rect(1006,344,140,27),"ACCEPT",A_APPLY,0,true);
       } else {
          button(v,rect(870,344,128,27),"RENAME",user ? A_RENAME : 0,0,false);

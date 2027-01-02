@@ -26,7 +26,7 @@ static void drawEditor(View *v, Canvas *g) {
 }
 static void pointer(View *v, int type, int buttonCode, UiEvent e) {
    Panel *d = &v->panel;
-   if (!v->visible) return;
+   if (!v->visible || d->mode == D_PICKER) return;
    if (d->mode == D_SLOTS) {
       int hit = kitHit(&d->kits,e.pos.x,e.pos.y);
       if (type == POINTER_DOWN && e.clickCount <= 1) kitChoose(v,buttonCode == 3 ? KG_CANCEL : hit);
@@ -39,7 +39,7 @@ static void pointer(View *v, int type, int buttonCode, UiEvent e) {
       d->mouse = type == POINTER_LEAVE ? point(-1,-1) : e.pos;
       d->hot = -1;
       v->dirty = true;
-      if (type == POINTER_WHEEL && (d->mode == D_REPORT || d->mode == D_FILES || d->mode == D_IMPORT))
+      if (type == POINTER_WHEEL && (d->mode == D_REPORT || d->mode == D_IMPORT))
          scrollRows(d,e.scrollingDeltaY > 0 ? -3 : 3);
       if (type != POINTER_DOWN) return;
       if (buttonCode == 3) { cancelPanel(v); return; }
@@ -86,7 +86,7 @@ static void typeText(View *v, const char *input) {
    if ((!v->field && !d->edit) || !*input) return;
    char *s = d->edit ? d->text : v->typed;
    bool *selected = d->edit ? &d->selecting : &v->selected;
-   size_t cap = d->edit ? (d->edit == E_WAVE ? 5 : sizeof d->text) : sizeof v->typed;
+   size_t cap = d->edit ? sizeof d->text : sizeof v->typed;
    size_t n = *selected ? 0 : strlen(s);
    if (n + strlen(input) >= cap) return;
    for (const char *p = input; *p; ++p) if ((unsigned char)*p < 32 || *p == 127) return;
@@ -150,9 +150,8 @@ static bool handleKey(View *v, UiEvent e, bool down) {
       else if (d->mode == D_DEST && (dx || dy)) {
          int next = d->slot + dx + 16*dy;
          if ((unsigned)next < MT_KITS) d->slot = next;
-      } else if (d->mode == D_REPORT || d->mode == D_IMPORT || d->mode == D_FILES) {
+      } else if (d->mode == D_REPORT || d->mode == D_IMPORT) {
          if (dy || k == UI_PREV || k == UI_NEXT) scrollRows(d,dy ? dy : k == UI_PREV ? -8 : 8);
-         else if (k == '\r' && d->mode == D_FILES && !e.isARepeat) fileAction(v,false);
       } else if (d->mode <= D_BEND && d->count && dy)
          d->hot = d->hot < 0 ? (dy < 0 ? d->count-1 : 0) : (d->hot+dy+d->count)%d->count;
       else if (k == '\r' && !e.isARepeat) {

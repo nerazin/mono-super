@@ -169,6 +169,17 @@ int child_count(void) {
    return (int)n;
 }
 void parent_idle(void) { XSync(display,False); }
+/* A WM can give the host focus while the pointer lies over the child.
+ * The child's first click then produces this pair on the same window. */
+void pointer_focus_transition(void) {
+   XEvent e = {0};
+   e.xfocus = (XFocusChangeEvent){.type=FocusOut,.window=current,.mode=NotifyNormal,.detail=NotifyPointer};
+   if (!XSendEvent(display,current,False,FocusChangeMask,&e)) abort();
+   e.xfocus.type = FocusIn;
+   e.xfocus.detail = NotifyAncestor;
+   if (!XSendEvent(display,current,False,FocusChangeMask,&e)) abort();
+   XSync(display,False);
+}
 void parent_input(int type, int x, int y) {
    XWindowAttributes attr;
    if (child_count() != 1 || !XGetWindowAttributes(display,current,&attr)) abort();

@@ -5,6 +5,7 @@
 enum { LEVEL_ID = 56, MACHINE_ID = 1536, EDIT_ID = 1536+31 };
 static Pair pair;
 static bool vst;
+#include "gestures.h"
 static int refs, started, moved, ended, restarts;
 static double last_level;
 static uint32_t VCALL add(void *self) { (void)self; return ++refs; }
@@ -21,14 +22,27 @@ static Result VCALL resize(void *self, IPlugView *v, ViewRect *r) {
 #endif
    return v->lpVtbl->onSize(v,r);
 }
-static Result VCALL begin(void *self, ParamID id) { (void)self; if (id == LEVEL_ID) ++started; return OK; }
-static Result VCALL end(void *self, ParamID id) { (void)self; if (id == LEVEL_ID) ++ended; return OK; }
+static Result VCALL begin(void *self, ParamID id) { (void)self; observe_begin(id); if (id == LEVEL_ID) ++started; return OK; }
+static Result VCALL end(void *self, ParamID id) { (void)self; observe_end(id); if (id == LEVEL_ID) ++ended; return OK; }
 static Result VCALL perform(void *self, ParamID id, double value) {
    (void)self;
+   if (edits.watch) observe_move(id,pair.edit->lpVtbl->normalizedParamToPlain(pair.edit,id,value));
    if (id == LEVEL_ID) { ++moved; last_level = value; CHECK(value >= 0 && value <= 1,"invalid normalized gesture"); }
    return OK;
 }
-static Result VCALL restart(void *self, int32_t flags) { (void)self; if (flags) ++restarts; return OK; }
+static Result VCALL restart(void *self, int32_t flags) {
+   (void)self;
+   if (flags) ++restarts;
+   if (edits.open && flags) ++edits.restarts;
+   return OK;
+}
+static Result VCALL dirty(void *self, VBool state) {
+   (void)self;
+   if (edits.watch && state) ++edits.dirty;
+   return OK;
+}
+static Steinberg_Vst_IComponentHandler2Vtbl handler2_vt = {query,add,drop,dirty,NULL,NULL,NULL};
+static IComponentHandler2 handler2 = {&handler2_vt};
 static Steinberg_Vst_IComponentHandlerVtbl handler_vt = {query,add,drop,begin,perform,end,restart};
 static IComponentHandler handler = {&handler_vt};
 static Steinberg_IPlugFrameVtbl frame_vt = {query,add,drop,resize};
@@ -89,6 +103,7 @@ static const void *extensions(const clap_host_t *h, const char *name) {
 static Result VCALL query(void *self, const UID id, void **out) {
    *out = NULL;
    if (UID_IS(id,FUnknown)) *out = self;
+   else if (VST_IS(id,IComponentHandler2) && self == &handler) *out = &handler2;
 #ifdef __linux__
    if (UID_IS(id,Linux_IRunLoop) && self == &frame) *out = &loop;
 #endif
@@ -251,6 +266,11 @@ static bool host_key(IPlugView *v, int ch, int code, int mods) {
    CHECK(a == b, "key down/up mismatch");
    return a == OK;
 }
+static void history_keys(IPlugView *v) {
+   CHECK(!host_key(v,'z',0,4) && !host_key(v,'y',0,4) && !host_key(v,'Z',0,5) &&
+         !host_key(v,26,0,4) && !host_key(v,0,128+'Z'-'0',4) && !host_key(v,0,128+'Y'-'0',4),
+         "host undo or redo consumed");
+}
 static void typing_rows(IPlugView *v) {
    const char *silent = "90-=op[]\\fghjkl;'zxcvbnm,.`";
    uint64_t before = state_digest();
@@ -310,14 +330,17 @@ static void capture_shortcut(IPlugView *v) {
 }
 static void forwarded_keys(IPlugView *v) {
    CHECK(!v->lpVtbl->onFocus(v,true),"focus");
+   history_keys(v);
    typing_rows(v);
    capture_shortcut(v);
    CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0),"disable capture");
    CHECK(!host_key(v,'q',0,0),"capture off");
+   history_keys(v);
    select_and_wait(236,453);
    CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"held shortcut across track change");
    CHECK(!host_key(v,'1',0,0),"capture re-enabled on track change");
    CHECK(host_key(v,'/',0,0) && host_key(v,'j',0,0),"shortcut after changing track");
+   history_keys(v);
    native_key(VK_OEM_2);
    CHECK(!host_key(v,'j',0,0),"native shortcut after changing track");
    select_and_wait(55,453);
@@ -339,6 +362,7 @@ static void forwarded_keys(IPlugView *v) {
    CHECK(!host_key(v,0,6,0) && state_digest() == changed,"kit Esc leaked or changed the project");
 }
 static void wheel_input(void) {
+   const int begins = started, ends = ended;
    double before = read_value(LEVEL_ID);
    for (int i = 0; i < 6; ++i) child_wheel(1280,37,120,false);
    double fast = read_value(LEVEL_ID);
@@ -361,6 +385,12 @@ static void wheel_input(void) {
       CHECK(!pair.edit->lpVtbl->setParamNormalized(pair.edit,LEVEL_ID,before/127),"host update");
       for (int i = 0; i < 12 && moved == n; ++i) pump();
       CHECK(moved > n && fabs(last_level*127-target) < 1e-5,"stale edit %g instead of %g",last_level*127,target);
+      for (int i = 0; i < 20 && ended == ends; ++i) pump();
+      CHECK(started == begins+1 && ended == ends+1,"wheel burst split or never closed");
+      child_wheel(1280,37,-120,false);
+      CHECK(started == begins+2 && ended == ends+1,"second wheel burst did not begin independently");
+      for (int i = 0; i < 20 && ended == ends+1; ++i) pump();
+      CHECK(ended == ends+2,"wheel never closed");
    }
    pump();
 }
@@ -401,26 +431,121 @@ static void check_density(IPlugView *v) {
       }
    }
 }
+#include "chooser.h"
+static void check_export(const char *suggestion, int type) {
+   choose_file("Save SysEx",suggestion,false);
+   FILE *file = open_selection();
+   uint8_t head[14];
+   CHECK(file && fread(head,1,sizeof head,file) == sizeof head && head[0] == 0xf0 &&
+         (!type || head[6] == type) && !fseek(file,-1,SEEK_END) && fgetc(file) == 0xf7 && !fclose(file),
+         "invalid export: %s",suggestion);
+   if (type == 0x5d) CHECK(!head[9] && !memcmp(head+10,"TEST",4),"wrong waveform or slot");
+   remove_selection();
+}
 static void file_round_trip(void) {
-   char path[4352];
-   snprintf(path,sizeof path,"%s/Mono Super Kit.syx",test_home);
    click(28,27); capture("menu");
    click(132,374); capture("review");
-   click(1050,493); capture("save");
+   if (!getenv("MONO_TEST_DIALOGS")) { native_key(27); pump(); return; }
+   const double before = read_value(LEVEL_ID);
    click(1050,493);
-   FILE *file = fopen(path,"rb");
+   choose_file("Save SysEx","Mono Super Kit.syx",false);
+   FILE *file = open_selection();
    CHECK(file,"missing kit export in test directory");
    CHECK(fgetc(file) == 0xf0 && !fseek(file,-1,SEEK_END) && fgetc(file) == 0xf7 && !fclose(file),"kit dump framing");
+   parent_input(DOWN,1256,37); parent_input(DRAG,1300,37); parent_input(UP,1300,37); pump();
+   double changed = read_value(LEVEL_ID);
+   CHECK(fabs(changed-before) > 5,"change before reimport");
    click(28,27); click(120,350);
-   click(319,129); click(1050,493); capture("import");
+   choose_file("Import SysEx",NULL,true);
+   CHECK(read_value(LEVEL_ID) == changed,"cancel changed the kit");
+   click(28,27); click(120,350);
+   choose_file("Import SysEx",NULL,false);
+   capture("import");
+   CHECK(read_value(LEVEL_ID) == changed,"selection skipped review");
    click(1050,493);
-   CHECK(!remove(path),"cleanup kit export");
+   CHECK(fabs(read_value(LEVEL_ID)-before) < 1.01,"imported kit did not restore level");
+   remove_selection();
    click(28,27); click(122,450); capture("waves");
-   click(333,106); click(1098,53);
+   click(930,322); choose_file("Load a DigiPRO waveform",NULL,true);
+   /* Load a silent wave from slot 6 into 1. Both wave exports should
+    * contain slot 1, with the original name and a valid frame. */
+   enum { N = 14 + 2044 * 3 / 7 * 8 + 5, SUM = 'T'+'E'+'S'+'T' };
+   uint8_t wave[N] = {0xf0,0,0x20,0x3c,3,0,0x5d,1,1,5,'T','E','S','T',
+      [N-5] = SUM >> 7,SUM & 127,0x1b69 >> 7,0x1b69 & 127,0xf7};
+#ifdef _WIN32
+   file = _wfopen(selected_name,L"wbx");
+#else
+   file = fopen(selected_name,"wbx");
+#endif
+   CHECK(file && fwrite(wave,1,N,file) == N && !fclose(file),"wave fixture");
+   click(930,322); choose_file("Load a DigiPRO waveform",NULL,false);
+   click(1050,187); remove_selection();
+   click(1060,322); check_export("Mono Super Wave 01.syx",0x5d);
+   click(1098,53);
+   click(28,27); click(132,473);
+   check_export("Mono Super Waves.syx",0x5d);
+   click(28,27); click(132,398); click(1050,493);
+   check_export("Mono Super Pattern.syx",0x67);
+   click(28,27); click(132,422); click(1050,493); click(1050,493);
+   check_export("Mono Super Bank.syx",0);
+   puts("PASS Unicode kit round trip, cancellation, DigiPRO load, wave, pattern and bulk exports");
+}
+static void track_menu(void) {
+   parent_input(RIGHT_DOWN,55,453);
+   parent_input(RIGHT_UP,55,453);
+   pump();
+}
+static void paste_fx(void) {
+   /* Pasting a machine or a whole track leaves the destination's
+    * routing in place. A synth with no source needs the FX default. */
+   for (int kind = 0; kind < 2; ++kind) {
+      click(115,28); select_and_wait(91,199);
+      if (vst) watch_edits(FILTER_BASE);
+      track_menu();
+      click(144,kind ? 390 : 230);
+      if (vst) {
+         CHECK(!edits.begins && !edits.dirty,"copy added history");
+         edits.watch = false;
+      }
+      click(115,28); select_and_wait(91,55);
+      CHECK(!read_value(MACHINE_ID) && !read_value(MACHINE_ID+4),"synth should have no assigned input");
+      if (vst) watch_edits(FILTER_BASE);
+      track_menu();
+      select_and_wait(144,kind ? 414 : 254);
+      CHECK(read_value(MACHINE_ID) == 8 && read_value(MACHINE_ID+4) == 3,
+            "pasted FX machine %g, input %g",read_value(MACHINE_ID),read_value(MACHINE_ID+4));
+      if (vst) {
+         CHECK(!edits.begins && edits.dirty == 1,"paste added %d dirty notifications",edits.dirty);
+         edits.watch = false;
+      }
+      click(115,28); select_and_wait(91,55);
+   }
 }
 #endif
 static void exercise(void) {
    pump(); capture("panel");
+   gesture_test();
+   routing_test();
+   lock_test();
+#ifndef __APPLE__
+   if (vst) {
+      /* Host project recall can also replace the whole active bank
+       * of automation IDs before the mouse button comes back up. */
+      State normal = project_snapshot();
+      click(28,27); click(120,238);
+      State other = project_snapshot();
+      CHECK(other.size > normal.size && other.data[7] == 17,"extended project fixture");
+      recall(&normal);
+      interrupted_drag();
+      recall(&other);
+      check_interrupted_drag();
+      parent_input(UP,529,89);
+      pump();
+      recall(&normal);
+      free(other.data);
+      free(normal.data);
+   }
+#endif
    double before = read_value(LEVEL_ID);
    parent_input(DOWN,1300,37);
    parent_input(DRAG,1256,37);
@@ -442,6 +567,9 @@ static void exercise(void) {
    file_round_trip();
 #endif
    click(115,28); capture("machine");
+#ifdef __linux__
+   pointer_focus_transition(); pump();
+#endif
    select_and_wait(91,55);
    CHECK(read_value(MACHINE_ID) == 0,"choose GND SIN, got %g",read_value(MACHINE_ID));
    select_and_wait(236,453);
@@ -449,6 +577,22 @@ static void exercise(void) {
    capture("track");
    select_and_wait(55,453);
    CHECK(read_value(EDIT_ID) == 0,"switch to track 1");
+#ifndef __APPLE__
+   paste_fx();
+#endif
+   /* Both ways to load all seven effects, including re-entering FX after
+    * the preceding effect's input was cleared on return to a synth. */
+   for (int reset = 0; reset < 2; ++reset) {
+      for (int m = 8; m <= 14; ++m) {
+         click(115,28);
+         select_and_wait(reset ? 207 : 91,55 + 18*m);
+         CHECK(read_value(MACHINE_ID) == m && read_value(MACHINE_ID+4) == 3 && read_value(7) == 64,
+               "FX %d reset %d needs INP A+B, got %g",m,reset,read_value(MACHINE_ID+4));
+         click(115,28);
+         select_and_wait(91,55);
+         CHECK(read_value(MACHINE_ID) == 0,"return to a synth after FX %d",m);
+      }
+   }
 }
 static void test_clap(void) {
    void *parent = parent_open();
@@ -474,12 +618,27 @@ static void test_clap(void) {
    check_density(NULL);
 #endif
    exercise();
+   interrupted_drag();
    uint32_t width = 1026, height = 414;
    CHECK(g->can_resize(p) && g->adjust_size(p,&width,&height) && g->set_size(p,width,height),"CLAP resize");
    pump(); capture("scaled");
    CHECK(g->hide(p) && g->show(p),"CLAP reshow");
+   check_interrupted_drag();
    pump();
+#ifdef _WIN32
+   HWND dialog = NULL, owner = GetAncestor(child_window(),GA_ROOT);
+   if (getenv("MONO_TEST_DIALOGS")) {
+      click(28,27); click(120,350);
+      dialog = chooser_window("Import SysEx");
+   }
+#endif
    g->destroy(p);
+#ifdef _WIN32
+   if (dialog) {
+      for (int i = 0; i < 100 && (IsWindow(dialog) || !IsWindowEnabled(owner)); ++i) parent_idle();
+      CHECK(!IsWindow(dialog) && IsWindowEnabled(owner),"orphaned chooser or disabled owner after editor removal");
+   }
+#endif
    CHECK(!child_count(),"CLAP child left after destroy");
 #ifdef __linux__
    CHECK(!has_timer,"CLAP timer leak");
@@ -509,11 +668,13 @@ static void test_vst3(void) {
 #endif
 #endif
          exercise();
+         interrupted_drag();
          r = (ViewRect){0,0,1026,414};
          CHECK(!v->lpVtbl->checkSizeConstraint(v,&r) && !v->lpVtbl->onSize(v,&r),"VST3 resize");
       } else CHECK(r.right == 1026 && r.bottom == 414,"reattach size %d x %d",r.right,r.bottom);
       pump(); capture("scaled");
       CHECK(!v->lpVtbl->removed(v) && !v->lpVtbl->setFrame(v,NULL) && !child_count(),"VST3 detach");
+      if (!pass) check_interrupted_drag();
 #ifdef __linux__
       CHECK(!pulse,"VST3 timer leak");
 #endif
@@ -551,6 +712,8 @@ int editor_test(int argc, char **argv) {
    CHECK(argc == 3 && temporary_settings(),"usage: editor_test CLAP VST3");
 #ifdef _WIN32
    CHECK(!_putenv_s("USERPROFILE",test_home),"test profile");
+#elif defined(__linux__)
+   if (getenv("MONO_TEST_DIALOGS")) start_desktop();
 #endif
 #ifndef __APPLE__
    host.get_extension = extensions;
@@ -560,6 +723,9 @@ int editor_test(int argc, char **argv) {
    test_vst3();
    close_pair(&pair);
    closed_editor(argv[1],argv[2]);
+#ifdef __linux__
+   sd_bus_close_unref(desktop);
+#endif
    CHECK(clean_settings(),"clean editor settings");
    puts("PASS native CLAP and VST3 views, host gestures, edits, resizing and reattachment");
    return 0;

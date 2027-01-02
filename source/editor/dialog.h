@@ -2,17 +2,18 @@
  * waits in a nested event loop while a host can destroy or replace a view.
  * SPDX-License-Identifier: GPL-3.0-only */
 #include <stdarg.h>
-enum { D_CLOSED, D_MENU, D_KIT, D_TRACK, D_BEND, D_SLOTS, D_WAVES, D_FILES, D_IMPORT,
+enum { D_CLOSED, D_MENU, D_KIT, D_TRACK, D_BEND, D_SLOTS, D_WAVES, D_PICKER, D_IMPORT,
        D_DEST, D_BULK, D_REPORT, D_WAVE_SOURCE, D_CONFIRM, D_NOTICE };
 enum { A_NONE, A_CLOSE, A_SIZE, A_DEFAULT, A_PRECISE, A_EXTENDED, A_TRACK, A_BEND,
        A_KIT, A_SLOT, A_APPLY, A_WAVES, A_EXPORT_WAVES, A_CLEAR_WAVES,
        A_WAVE, A_PREVIEW, A_AUTO, A_OCTAVE, A_LOAD, A_RENAME, A_MOVE, A_SAVE, A_ERASE,
        A_IMPORT, A_EXPORT, A_BULK, A_TYPE, A_RANGE, A_GROUP, A_INCLUDE, A_LOAD_KIT,
-       A_SELECT, A_TOGGLE, A_DEST, A_PLACE, A_BACK, A_HOME, A_UP, A_FILE, A_EDIT,
+       A_SELECT, A_TOGGLE, A_DEST, A_PLACE, A_BACK,
        A_SCROLL, A_YES, A_NO, A_LOG };
 #include "../mono_kit_grid.h"
 enum { FILE_IN, FILE_WAVE, FILE_OUT };
-enum { E_NONE, E_NAME, E_FOLDER, E_WAVE };
+enum { PICK_WAIT, PICK_OK, PICK_CANCEL, PICK_ERROR };
+typedef struct FilePicker FilePicker;
 typedef struct { Rect box; int action, arg; } Button;
 typedef struct { char (*lines)[144]; int n, cap; bool failed; } Report;
 typedef struct {
@@ -22,10 +23,10 @@ typedef struct {
    Button buttons[180];
    int count, hot, track, slot, from;
    KitGrid kits;
-   bool playing, load, valid, selecting;
-   int fileKind, edit, offset, maximum, focus;
-   char dir[PATH_CAP], name[PATH_CAP], text[PATH_CAP];
-   Listing list;
+   bool playing, load, valid, selecting, edit;
+   int fileKind, offset, maximum;
+   char path[PATH_CAP], text[5];
+   FilePicker *picker;
    int group, first, last, kind, range, destination;
    MtImport *incoming;
    MtImportMap map;

@@ -1,0 +1,137 @@
+/* Integration helpers for editor_test. Only enabled on an isolated test
+ * desktop. No real user's files, keystrokes or dialog automation hooks.
+ * SPDX-License-Identifier: GPL-3.0-only */
+#ifdef _WIN32
+static BOOL CALLBACK dialog_window(HWND w, LPARAM arg) {
+   DWORD pid = 0;
+   WCHAR cls[64];
+   GetWindowThreadProcessId(w,&pid);
+   if (pid != GetCurrentProcessId() || GetWindow(w,GW_OWNER) != GetAncestor(child_window(),GA_ROOT) ||
+       !IsWindowVisible(w) || !GetClassNameW(w,cls,64) || wcscmp(cls,L"#32770")) return TRUE;
+   *(HWND *)arg = w;
+   return FALSE;
+}
+static BOOL CALLBACK filename_edit(HWND w, LPARAM arg) {
+   WCHAR cls[64];
+   if (!GetClassNameW(w,cls,64) || wcscmp(cls,L"Edit") || !IsWindowVisible(w) || !IsWindowEnabled(w)) return TRUE;
+   GetClassNameW(GetParent(w),cls,64);
+   if (wcscmp(cls,L"ComboBox") && GetDlgCtrlID(w) != 0x480) return TRUE;
+   *(HWND *)arg = w;
+   return FALSE;
+}
+static HWND chooser_window(const char *title) {
+   HWND w = NULL;
+   for (int i = 0; i < 300 && !w; ++i) {
+      pump();
+      EnumWindows(dialog_window,(LPARAM)&w);
+   }
+   char actual[128];
+   CHECK(w && GetWindowTextA(w,actual,sizeof actual) && !strcmp(actual,title),"expected owned Windows dialog: %s",title);
+   return w;
+}
+static WCHAR selected_name[4352];
+static void choose_file(const char *title, const char *suggestion, bool cancel) {
+   HWND w = chooser_window(title);
+   if (!cancel) {
+      HWND edit = NULL;
+      for (int i = 0; i < 80 && !edit; ++i) {
+         pump();
+         EnumChildWindows(w,filename_edit,(LPARAM)&edit);
+      }
+      CHECK(edit,"Windows file name field");
+      if (suggestion) {
+         char initial[128];
+         CHECK(GetWindowTextA(edit,initial,sizeof initial) && !strcmp(initial,suggestion),"save name: %s",initial);
+      }
+      WCHAR dir[4096];
+      CHECK(MultiByteToWideChar(CP_ACP,0,test_home,-1,dir,4096),"test directory");
+      swprintf(selected_name,4352,L"%ls\\Kit + \u00c9\u0436.syx",dir);
+      WCHAR actual[4352];
+      SendMessageW(edit,WM_SETTEXT,0,(LPARAM)selected_name);
+      CHECK(SendMessageW(edit,WM_GETTEXT,4352,(LPARAM)actual) && !wcscmp(actual,selected_name),
+            "set Unicode filename (%lu)",(unsigned long)GetLastError());
+   }
+   int button = cancel ? IDCANCEL : IDOK;
+   PostMessageW(w,WM_COMMAND,MAKEWPARAM(button,BN_CLICKED),(LPARAM)GetDlgItem(w,button));
+   for (int i = 0; i < 300 && IsWindow(w); ++i) pump();
+   CHECK(!IsWindow(w),"Windows chooser still open");
+   for (int i = 0; i < 4; ++i) pump();
+}
+static FILE *open_selection(void) { return _wfopen(selected_name,L"rb"); }
+static void remove_selection(void) { CHECK(!_wremove(selected_name),"remove kit"); }
+#else
+#include <systemd/sd-bus.h>
+/* Under dbus-run-session, supply just the desktop end of the protocol.
+ * The actual plug-in must send and parse the same requests used by GTK/KDE. */
+static sd_bus *desktop;
+static sd_bus_message *request;
+static char selected_name[4352];
+static int receive_file(sd_bus_message *m, void *data, sd_bus_error *error) {
+   (void)data; (void)error;
+   if (!sd_bus_message_is_method_call(m,"org.freedesktop.portal.FileChooser",NULL)) return 0;
+   CHECK(!request,"second portal request");
+   request = sd_bus_message_ref(m);
+   return 1;
+}
+static void start_desktop(void) {
+   CHECK(sd_bus_open_user(&desktop) >= 0 &&
+         sd_bus_add_object(desktop,NULL,"/org/freedesktop/portal/desktop",receive_file,NULL) >= 0 &&
+         sd_bus_request_name(desktop,"org.freedesktop.portal.Desktop",0) > 0,"use a private dbus-run-session");
+   snprintf(selected_name,sizeof selected_name,"%s/Kit + \u00c9\u0436.syx",test_home);
+}
+static void choose_file(const char *title, const char *suggestion, bool cancel) {
+   for (int i = 0; i < 300 && !request; ++i) {
+      pump();
+      CHECK(sd_bus_process(desktop,NULL) >= 0,"portal connection");
+      usleep(3000);
+   }
+   const char *parent, *actual;
+   CHECK(request && !strcmp(sd_bus_message_get_member(request),suggestion ? "SaveFile" : "OpenFile") &&
+         sd_bus_message_read(request,"ss",&parent,&actual) > 0 &&
+         !strncmp(parent,"x11:",4) && strtoul(parent+4,NULL,16) && !strcmp(actual,title),"portal: %s",title);
+   bool filters = false, name = false, folder = false;
+   CHECK(sd_bus_message_enter_container(request,'a',"{sv}") > 0,"options");
+   while (sd_bus_message_enter_container(request,'e',"sv") > 0) {
+      const char *key, *value;
+      CHECK(sd_bus_message_read(request,"s",&key) > 0,"option");
+      if (!strcmp(key,"filters")) {
+         CHECK(sd_bus_message_enter_container(request,'v',"a(sa(us))") > 0 &&
+               sd_bus_message_enter_container(request,'a',"(sa(us))") > 0 &&
+               sd_bus_message_read(request,"(sa(us))",&value,1,NULL,&key) > 0 &&
+               !strcmp(key,"*.[sS][yY][xX]") && sd_bus_message_skip(request,"(sa(us))") > 0 &&
+               sd_bus_message_exit_container(request) >= 0 && sd_bus_message_exit_container(request) >= 0,
+               "SysEx and All files filters");
+         filters = true;
+      } else if (!strcmp(key,"current_name")) {
+         CHECK(suggestion && sd_bus_message_read(request,"v","s",&value) > 0 && !strcmp(value,suggestion),"save name");
+         name = true;
+      } else if (!strcmp(key,"current_folder")) {
+         size_t n;
+         const void *dir;
+         CHECK(sd_bus_message_enter_container(request,'v',"ay") > 0 &&
+               sd_bus_message_read_array(request,'y',&dir,&n) > 0 &&
+               n == strlen(test_home)+2 && !memcmp(dir,test_home,n-2) && !memcmp((const char *)dir+n-2,"/",2) &&
+               sd_bus_message_exit_container(request) >= 0,"remember folder");
+         folder = true;
+      } else CHECK(sd_bus_message_skip(request,"v") > 0,"skip option");
+      CHECK(sd_bus_message_exit_container(request) >= 0,"end option");
+   }
+   CHECK(filters && name == (suggestion != NULL) && (cancel || suggestion || folder),"missing options");
+   const char *handle = "/org/freedesktop/portal/desktop/request/test/selection";
+   /* Exercise both possible orders, including immediate cancellation. */
+   if (!cancel) CHECK(sd_bus_reply_method_return(request,"o",handle) > 0,"portal handle");
+   char uri[4608];
+   snprintf(uri,sizeof uri,"file://%s/Kit%%20+%%20%%C3%%89%%D0%%B6.syx",test_home);
+   sd_bus_message *response = NULL;
+   CHECK(sd_bus_message_new_signal(desktop,&response,handle,"org.freedesktop.portal.Request","Response") >= 0 &&
+         sd_bus_message_set_destination(response,sd_bus_message_get_sender(request)) >= 0 &&
+         sd_bus_message_append(response,"ua{sv}",cancel ? 1U : 0U,1,"uris","as",1,uri) >= 0 &&
+         sd_bus_send(desktop,response,NULL) >= 0,"selection");
+   sd_bus_message_unref(response);
+   if (cancel) CHECK(sd_bus_reply_method_return(request,"o",handle) > 0,"late portal handle");
+   request = sd_bus_message_unref(request);
+   for (int i = 0; i < 10; ++i) { pump(); usleep(3000); }
+}
+static FILE *open_selection(void) { return fopen(selected_name,"rb"); }
+static void remove_selection(void) { CHECK(!remove(selected_name),"remove kit"); }
+#endif

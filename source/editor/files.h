@@ -11,14 +11,11 @@
 #include <direct.h>
 #include <io.h>
 #else
-#include <dirent.h>
 #include <strings.h>
 #include <unistd.h>
 #endif
 
-enum { PATH_CAP = 4096 };
-typedef struct { char *name; bool dir; } Entry;
-typedef struct { Entry *entries; int count, cap; } Listing;
+enum { PATH_CAP = sizeof ((MtWaveBrowser *)0)->folder };
 static bool joinPath(char *dest, const char *dir, const char *leaf) {
    size_t n = strlen(dir), m = strlen(leaf);
    bool sep = n && dir[n-1] != '/';
@@ -32,32 +29,7 @@ static bool isSyx(const char *s) {
    size_t n = strlen(s);
    return n > 4 && !strcasecmp(s+n-4, ".syx");
 }
-static void freeListing(Listing *l) {
-   for (int i = 0; i < l->count; ++i) free(l->entries[i].name);
-   free(l->entries);
-   *l = (Listing){0};
-}
-static bool addEntry(Listing *l, const char *name, bool dir) {
-   if (name[0] == '.' || (!dir && !isSyx(name))) return true;
-   if (l->count == l->cap) {
-      if (l->cap >= 65536) return false;
-      int next = l->cap ? l->cap * 2 : 64;
-      Entry *v = realloc(l->entries, (size_t)next * sizeof(*v));
-      if (!v) return false;
-      l->entries = v;
-      l->cap = next;
-   }
-   size_t n = strlen(name) + 1;
-   char *copy = malloc(n);
-   if (!copy) return false;
-   memcpy(copy, name, n);
-   l->entries[l->count++] = (Entry){copy,dir};
-   return true;
-}
-static int entryOrder(const void *a, const void *b) {
-   const Entry *x = a, *y = b;
-   return x->dir == y->dir ? strcasecmp(x->name, y->name) : x->dir ? -1 : 1;
-}
+
 #ifdef _WIN32
 static bool toWide(const char *s, WCHAR *w) {
    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, PATH_CAP) > 0;
@@ -67,8 +39,8 @@ static bool fromWide(const WCHAR *w, char *s) {
    for (char *p = s; *p; ++p) if (*p == '\\') *p = '/';
    return true;
 }
-static bool homeDir(char *out, bool config) {
-   const WCHAR *p = _wgetenv(config ? L"APPDATA" : L"USERPROFILE");
+static bool configDir(char *out) {
+   const WCHAR *p = _wgetenv(L"APPDATA");
    return p && *p && fromWide(p,out);
 }
 static FILE *openFile(const char *name, const char *mode) {
@@ -80,47 +52,26 @@ static bool fileExists(const char *path) {
    WCHAR w[PATH_CAP];
    return toWide(path,w) && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
 }
-static bool listDir(const char *path, Listing *l) {
-   char temp[PATH_CAP];
-   WCHAR w[PATH_CAP];
-   if (!joinPath(temp,path,"*") || !toWide(temp,w)) return false;
-   WIN32_FIND_DATAW data;
-   HANDLE h = FindFirstFileW(w,&data);
-   if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
-   bool ok = true;
-   do {
-      if (fromWide(data.cFileName,temp) && !addEntry(l,temp,(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) { ok = false; break; }
-   } while (FindNextFileW(h,&data));
-   FindClose(h);
-   return ok;
-}
 #else
-static bool homeDir(char *out, bool config) {
-   const char *home = getenv("HOME"), *xdg = config ? getenv("XDG_CONFIG_HOME") : NULL;
+static bool configDir(char *out) {
+   const char *home = getenv("HOME"), *xdg = getenv("XDG_CONFIG_HOME");
    if (xdg && xdg[0] == '/') home = xdg;
-   else if (config) return home && joinPath(out,home,".config");
+   else return home && joinPath(out,home,".config");
    if (!home || home[0] != '/' || strlen(home) >= PATH_CAP) return false;
    strcpy(out,home);
    return true;
 }
 static FILE *openFile(const char *name, const char *mode) { return fopen(name,mode); }
 static bool fileExists(const char *path) { struct stat s; return !lstat(path,&s); }
-static bool listDir(const char *path, Listing *l) {
-   DIR *d = opendir(path);
-   if (!d) return false;
-   struct dirent *e;
-   bool ok = true;
-   while ((e = readdir(d))) {
-      if (e->d_name[0] == '.') continue;
-      char name[PATH_CAP];
-      struct stat s;
-      if (!joinPath(name,path,e->d_name) || stat(name,&s) || !(S_ISDIR(s.st_mode) || S_ISREG(s.st_mode))) continue;
-      if (!addEntry(l,e->d_name,S_ISDIR(s.st_mode))) { ok = false; break; }
-   }
-   closedir(d);
-   return ok;
-}
 #endif
+/* Keep the last selection with this instance, outside projects and settings. */
+static void rememberFolder(char *folder, const char *path) {
+   const char *slash = strrchr(path,'/');
+   if (!slash) return;
+   size_t n = (size_t)(slash-path) + 1;
+   memcpy(folder,path,n);
+   folder[n] = 0;
+}
 /* Write a complete sibling before replacing the destination. A cancelled
  * export never changes a file or stores the working kit. */
 static bool writeFile(const char *path, const void *bytes, size_t size, bool replace) {
@@ -163,7 +114,7 @@ static uint8_t *readDump(const char *path, size_t *size) {
 }
 static bool preferencesPath(char *out, bool create) {
    char home[PATH_CAP];
-   if (!homeDir(home,true)) return false;
+   if (!configDir(home)) return false;
    if (create) {
 #ifdef _WIN32
       WCHAR path[PATH_CAP];

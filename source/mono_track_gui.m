@@ -37,17 +37,17 @@
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
 #ifdef MT_VST3
-#define MTEditorView MonoSuperVST3EditorView_1_0_1_50
-#define MTBulkView MonoSuperVST3BulkView_1_0_1_50
-#define MTWaveView MonoSuperVST3WaveView_1_0_1_50
-#define MTKitView MonoSuperVST3KitView_1_0_1_50
-#define MTImportView MonoSuperVST3ImportView_1_0_1_50
+#define MTEditorView MonoSuperVST3EditorView_1_0_2_51
+#define MTBulkView MonoSuperVST3BulkView_1_0_2_51
+#define MTWaveView MonoSuperVST3WaveView_1_0_2_51
+#define MTKitView MonoSuperVST3KitView_1_0_2_51
+#define MTImportView MonoSuperVST3ImportView_1_0_2_51
 #else
-#define MTEditorView MonoSuperEditorView_1_0_1_50
-#define MTBulkView MonoSuperBulkView_1_0_1_50
-#define MTWaveView MonoSuperWaveView_1_0_1_50
-#define MTKitView MonoSuperKitView_1_0_1_50
-#define MTImportView MonoSuperImportView_1_0_1_50
+#define MTEditorView MonoSuperEditorView_1_0_2_51
+#define MTBulkView MonoSuperBulkView_1_0_2_51
+#define MTWaveView MonoSuperWaveView_1_0_2_51
+#define MTKitView MonoSuperKitView_1_0_2_51
+#define MTImportView MonoSuperImportView_1_0_2_51
 #endif
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_MENU, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
@@ -2223,12 +2223,14 @@ static BOOL rhythmValue(NSString *input, double *value) {
    } else if (ok && _fieldSteps) {
       const int8_t x = (int8_t)lrint([self clampTo:_fieldId value:v]);
       MtPattern *q = [self pat];
+      bool changed = false;
       for (int t = 0; t < UI_STEPS; ++t)
          if (_fieldSteps >> t & 1) {
-            mt_ui_set_lock(_p, q, t, _fieldId, x);
-            if (cycle && mult != [self multOf:_fieldId step:t]) mt_ui_set_lock(_p, q, t, _fieldId - 1, mult);
+            changed |= mt_ui_set_lock(_p, q, t, _fieldId, x) != x;
+            if (cycle && mult != [self multOf:_fieldId step:t])
+               changed |= mt_ui_set_lock(_p, q, t, _fieldId - 1, mult) != mult;
          }
-      [self changed:"Lock" param:_fieldId];
+      if (changed) [self changed:"Lock" param:_fieldId];
    } else if (ok && [self turns:_fieldId]) {
       if (cycle && mult != (int)lrint([self sounding:_fieldId - 1])) mt_ui_rec_turn(_p, _fieldId - 1, mult);
       mt_ui_rec_turn(_p, _fieldId, v);
@@ -3511,9 +3513,10 @@ static uint64_t mixText(uint64_t h, const char *t) {
 /* x: the lock, or -1 to unlock. */
 - (void)lock:(int)ident steps:(uint64_t)steps value:(int)x {
    MtPattern *q = [self pat];
+   bool changed = false;
    for (int t = 0; t < UI_STEPS; ++t)
-      if (steps >> t & 1) mt_ui_set_lock(_p, q, t, ident, x);
-   [self changed:x < 0 ? "Unlock" : "Lock" param:ident];
+      if (steps >> t & 1) changed |= mt_ui_set_lock(_p, q, t, ident, x) != x;
+   if (changed) [self changed:x < 0 ? "Unlock" : "Lock" param:ident];
 }
 - (void)writeLock:(int)ident value:(double)v {
    _edited |= [self held];

@@ -42,7 +42,7 @@ enum { NPARAM = 81, TRACKS = 6, STRIDE = 256, OWN = TRACKS * STRIDE, MACHINE = 0
        SCENE = 20 + 16 * TRACKS + ARP_PER * TRACKS + 16 * TRACKS,   /* a pattern's record: settings, swing masks, slide masks, arpeggiators, rhythm tracks */
        HEAD = 8 + 8 * OWNED + 2 + 128 * SCENE,   /* the parameters, the record's size, the records */
        AMP_DEC = 10, AMP_REL = 11, AMP_VOL = 13, AMP_PORT = 15, LEVEL = 56, BEND = 59, LOCK_END = 65, BANK = 78, PAT_CHANGE = 79, NUMBER = 80, FRAMES = 22050 };
-enum { SAW = 2, PULS = 3, THRU = 8, VO6 = 15, SID = 16, WAVE = 17, BBOX = 18, DDRW = 19, DENS = 20 };
+enum { SAW = 2, PULS = 3, THRU = 8, FLANGER = 14, VO6 = 15, SID = 16, WAVE = 17, BBOX = 18, DDRW = 19, DENS = 20 };
 #define T(t, id) ((t) * STRIDE + (id))
 #define O(t, k) (OWN + (t) * PER + (k))
 
@@ -1642,15 +1642,16 @@ int main(int argc, char **argv) {
       }
       CHECK(start[0] == start[1] + 32 && start[0] < FRAMES, "track 3 into 4 starts at %d, track 4 into 5 at %d", start[0], start[1]);
    }
-   {  /* the input through an FX machine, no note */
+   for (int fx = THRU; fx <= FLANGER; ++fx) {  /* stereo input through every fresh effect, no note */
       const clap_plugin_t *p = create(44100);
-      set(p, O(4, MACHINE), THRU);
+      set(p, O(4, MACHINE), fx);
+      CHECK(get(p, O(4, INPUT)) == 3 && get(p, T(4, 7)) == 64, "FX %d input defaults", fx);
       set(p, O(4, OUT_AB), 0);
       set(p, O(4, OUT_CD), 1);
       render(p, 0, -1, 0);
-      CHECK(loud() == 0, "no input: outputs %x", loud());
+      CHECK(loud() == 0, "FX %d no input: outputs %x", fx, loud());
       render(p, 0, -1, 1);
-      CHECK(loud() == 0xc, "the input on CD: outputs %x", loud());
+      CHECK(loud() == 0xc, "FX %d input on CD: outputs %x", fx, loud());
       done(p);
    }
    {  /* MACHINE */

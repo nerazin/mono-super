@@ -3,6 +3,24 @@
  * SPDX-License-Identifier: GPL-3.0-only */
 enum { KEY_FREE, KEY_HANDLED, KEY_RESERVED, KEY_HOST_SYMBOL, KEY_TOGGLE };
 
+/* A host menu, Alt+Tab or another child can take capture without an up.
+ * End edits at the last move. A synthesized mouse-up would also toggle
+ * a pad, pick a list entry or drop a lock. */
+static void winCancelDrag(View *v) {
+   if (v->dragId >= 0) ui_endDrag(v);
+   if (v->ownDrag >= 0) ui_endOwn(v);
+   if (v->trackingId || v->rhythmDrag || (v->dragCtl >= 0 && v->c[v->dragCtl].kind == C_LEN))
+      mt_ui_change_end(v->p);
+   if (v->pin >= 0 && !v->pinLoose) ui_endPin(v,false);
+   ui_endLane(v);
+   v->trackingId = 0;
+   v->rhythmDrag = v->listPress = false;
+   v->heldMouse = 0;
+   v->dragCtl = -1;
+   ui_erase(v,false,1);
+   ui_rec(v,false,1);
+}
+
 static void winFocus(View *v, bool focused) {
    Platform *p = v->platform;
    if (!focused) {
@@ -22,7 +40,7 @@ static void winFocus(View *v, bool focused) {
    }
 }
 static bool winKey(View *v, int key, unsigned mods, bool down, bool repeat, bool host, WCHAR ch) {
-   if (!v->visible || key < 0 || key > UI_PREV) return false;
+   if (!v->visible || v->panel.mode == D_PICKER || key < 0 || key > UI_PREV) return false;
    Platform *p = v->platform;
    const unsigned owner = p->pressed[key];
    const bool entry = v->field || v->panel.edit;

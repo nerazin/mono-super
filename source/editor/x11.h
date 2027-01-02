@@ -21,6 +21,7 @@ struct Platform {
    int lastX, lastY;
    Time click;
 };
+#include "portal.h"
 static double seconds(void) {
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -161,9 +162,20 @@ static void xEvent(View *v, XEvent *event) {
    if (event->xany.window != p->child) return;
    switch (event->type) {
    case Expose: v->dirty = true; break;
-   case DestroyNotify: p->child = 0; v->visible = false; break;
+   case DestroyNotify: p->child = 0; v->visible = false; ui_closeEditing(v); break;
    case FocusIn: focusChanged(v,true); break;
-   case FocusOut: memset(p->keys,0,sizeof p->keys); focusChanged(v,false); break;
+   case FocusOut:
+      /* Switching from implicit pointer focus to explicit keyboard
+       * focus on this same child must not close the just-opened menu. */
+      if (event->xfocus.detail == NotifyPointer) {
+         Window focus;
+         int revert;
+         XGetInputFocus(p->display,&focus,&revert);
+         if (focus == p->child) break;
+      }
+      memset(p->keys,0,sizeof p->keys);
+      focusChanged(v,false);
+      break;
    case ClientMessage:
       if (event->xclient.message_type == p->embed) {
          if (event->xclient.data.l[1] == 4) focusChanged(v,true);
@@ -180,6 +192,7 @@ static void xEvent(View *v, XEvent *event) {
    }
    case ButtonPress: case ButtonRelease: {
       XButtonEvent *b = &event->xbutton;
+      if (v->panel.mode == D_PICKER) break;
       bool down = event->type == ButtonPress;
       UiEvent e = {.pos = toDesign(v,b->x,b->y), .modifierFlags = modifiers(b->state), .clickCount = 1};
       if (b->button == 4 || b->button == 5) {
@@ -209,7 +222,7 @@ void mt_gui_pump(void *gui, clap_id timer) {
       XNextEvent(p->display,&event);
       xEvent(v,&event);
    }
-   if (v->visible) { ui_tick(v); repaint(v); }
+   if (v->visible) { pollFiles(v); ui_tick(v); repaint(v); }
 }
 static void *wakeHost(void *arg) {
    Platform *p = arg;

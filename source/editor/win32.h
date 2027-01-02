@@ -34,6 +34,7 @@ struct Platform {
    bool awaitingPaint;
 #endif
 };
+#include "win_picker.h"
 #ifdef MT_DIAGNOSTICS
 #include "win_diagnostics.h"
 #endif
@@ -318,6 +319,7 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
    Platform *p = v->platform;
    switch (msg) {
    case WM_NCDESTROY:
+      ui_closeEditing(v);
       SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
       p->window = NULL;
       return DefWindowProcW(hwnd,msg,w,l);
@@ -353,6 +355,7 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       uint64_t before = mt_diag_clock();
 #endif
       checkMonitor(v);
+      pollFiles(v);
       ui_tick(v);
 #ifdef MT_DIAGNOSTICS
       if (v->diag) {
@@ -363,6 +366,9 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 #endif
       break;
    }
+   case WM_CAPTURECHANGED: case WM_CANCELMODE:
+      winCancelDrag(v);
+      return DefWindowProcW(hwnd,msg,w,l);
    case WM_SETFOCUS: case WM_KILLFOCUS: winFocus(v,msg == WM_SETFOCUS); break;
    case WM_GETDLGCODE: return DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS;
    case WM_KEYDOWN: case WM_KEYUP: {
@@ -392,6 +398,11 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             p->tracking = TrackMouseEvent(&track);
          }
          pointer(v,POINTER_MOVE,w & MK_LBUTTON ? 1 : w & MK_RBUTTON ? 3 : 0,e);
+#ifdef MT_VST3
+         /* Host timers can be delayed while dragging. Send each changed
+          * value on its mouse message, inside the original gesture. */
+         if ((w & MK_LBUTTON) && (v->dragGesture || v->ownDrag >= 0)) mt_vst3_drag(v->p);
+#endif
       } else if (msg == WM_MOUSEWHEEL) {
 #ifdef MT_DIAGNOSTICS
          if (v->diag) ++v->diag->ui.nativeWheel;

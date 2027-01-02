@@ -7,7 +7,7 @@ static bool winScroll(View *v, POINT pt, unsigned mods, double delta) {
    const int kind = i < 0 ? -1 : v->c[i].kind;
    if (!mode && (v->list >= 0 || v->pin >= 0 || v->field || (kind != C_KNOB && kind != C_SLIDER &&
        kind != C_FADER && kind != C_OKNOB && kind != C_OBOX && kind != C_RHYTHM && kind != C_LEN))) return false;
-   if (mode && mode != D_FILES && mode != D_REPORT && mode != D_IMPORT) return false;
+   if (mode && mode != D_REPORT && mode != D_IMPORT) return false;
    WinWheel *s = &v->platform->wheel;
    bool accel = !mode && !(mods & KEY_SHIFT) && kind != C_RHYTHM;
 #ifdef MT_DIAGNOSTICS

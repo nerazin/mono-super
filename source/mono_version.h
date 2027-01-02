@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
-#define MT_VERSION "1.0.1"
-#define MT_BUILD 50
+#define MT_VERSION "1.0.2"
+#define MT_BUILD 51
 #define MT_REPO "https://github.com/nerazin/mono-super"
 #define MT_VENDOR "Independent DSP"
 #ifdef MT_DIAGNOSTICS

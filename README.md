@@ -7,36 +7,36 @@ envelope, sample rate reduction, tempo-synced delay, level and three LFOs.
 Sequence up to 64 steps in each of 128 patterns. Mix to stereo or route the
 three stereo pairs separately.
 
-**[Download Mono Super 1.0.1](https://github.com/nerazin/mono-super/releases/tag/v1.0.1)** ·
-[What's new](#whats-new-in-101) · [Installation](#installation) · [Controls](#controls) ·
+**[Download Mono Super 1.0.2](https://github.com/nerazin/mono-super/releases/tag/v1.0.2)** ·
+[What's new](#whats-new-in-102) · [Installation](#installation) · [Controls](#controls) ·
 [Accuracy and limits](#accuracy) · [Build from source](#build)
 
 ![Mono Super with six track level sliders above the stereo meters and three LFO destinations](docs/screenshot.png)
 
-## What's new in 1.0.1
+## What's new in 1.0.2
 
-- **Windows keyboard and focus.** Press `/` to turn capture off or back
-  on. Switching tracks or machines keeps the existing window and its last
-  image until the next repaint. A thin light outline shows when Super has
-  focus, even with capture off. On Windows and macOS, capture also keeps
-  unused typing keys such as J, K and L from playing notes in the host.
-- **Windows controls.** Drag a side to resize the editor. Fast mouse-wheel
-  turns move farther, while small touchpad movements accumulate without
-  acceleration. Small numbers are brighter and aligned to the pixel grid.
-- **Kit selection.** All three platforms share a 128-slot grid for loading,
-  saving, clearing and linking kits. Use the arrow keys or type a number,
-  then press Enter. Esc cancels.
-- **Processing.** Windows spends less time converting control values.
-  The resampler skips work on silent inputs once their filter tails end.
-  The editor can redraw moving controls without repainting the full panel.
+- **System file dialogs.** Choose **Import SysEx…** from KIT or the
+  top-left menu. Windows opens the system file dialog and Linux uses
+  your desktop's file chooser. The same applies to exports and to loading
+  or exporting a DigiPRO waveform. macOS keeps its Finder panels. The
+  128-slot kit grid and the import and export reviews stay inside Super.
+- **New FX tracks.** When you change a synth to an effect without a
+  previous input assignment, it starts on **INP A+B**. This also applies
+  when pasting a machine or track. Connect a stereo
+  source in the DAW. Switching between effects keeps your chosen input.
+- **Editing and undo.** A continuous VST3 knob drag sends one start and
+  one end to the host. Fast successive drags stay separate, even when
+  the host delays its UI timer. Adjusting locks on several steps gives
+  the host one change when you let go. Repeating an unchanged lock
+  value leaves the history alone.
 
-**Windows testing is still in progress.** Keyboard routing, focus after
-track changes and flicker in Ableton Live and Reason still need native
-DAW checks. See [what was tested](#accuracy) and the [release notes](docs/releases/1.0.1.md).
+Native Windows testing in Ableton Live and Reason is still pending.
+See [what was tested](#accuracy), the [1.0.2 release notes](docs/releases/1.0.2.md)
+and [changes in 1.0.1](docs/releases/1.0.1.md).
 
 ## Installation
 
-Choose one ZIP from the [release page](https://github.com/nerazin/mono-super/releases/tag/v1.0.1).
+Choose one ZIP from the [release page](https://github.com/nerazin/mono-super/releases/tag/v1.0.2).
 **Keep the format used by your existing projects** when upgrading.
 If you're starting a new project, use either format supported by your host.
 
@@ -56,8 +56,10 @@ needed, add Mono Super as an instrument and play a note on MIDI channel 1.
   without Developer ID or notarization. The OS may block downloaded plug-ins.
   You can also [build locally](#build).
 - **Linux** downloads need glibc 2.35 or later, X11 or XWayland, Xlib,
-  Cairo and a sans-serif font. On Debian 12+ or Ubuntu 22.04+ install
-  `libx11-6 libcairo2 fonts-dejavu-core`.
+  Cairo, libsystemd and a sans-serif font. On Debian 12+ or Ubuntu 22.04+
+  install `libx11-6 libcairo2 libsystemd0 fonts-dejavu-core`. For file
+  dialogs, use a desktop session with `xdg-desktop-portal` and a file
+  chooser backend such as `xdg-desktop-portal-gtk` or `xdg-desktop-portal-kde`.
 - Each download includes [installation notes](INSTALL.txt) and licenses.
   Compare your ZIP's SHA-256 with `SHA256SUMS` on the release page.
 
@@ -102,15 +104,31 @@ patterns or user waves, see [SysEx files](#the-kit-memory-patterns-and-sysex).
   MIDI mapping adds 54 hidden parameters for pitch bend, CC1 and CC2 on all
   16 channels and CC3 on the first six. Enable the auxiliary output buses
   in your host for C/D and E/F. Host support for MIDI SysEx varies.
-- **Windows and Linux** use an embedded file browser for `.syx` files.
-  Open KIT or the menu at the top left. Use LOAD and MOVE in the DigiPRO
-  Manager. Drag and drop there is specific to macOS. Keyboard focus and
+- **Windows and Linux** use the system Open and Save dialogs for SysEx
+  files. Choose a local file, including a bank with several dumps, or
+  cancel to leave the project alone. The plug-in remembers the last
+  folder for this instance. Exports use the `.syx` extension.
+  DigiPRO Manager supports LOAD and MOVE. Drag and drop there is
+  specific to macOS. Keyboard focus and
   shortcut forwarding depend on the host. On Linux the VST3 editor needs
   the host's `IRunLoop` interface. If the host only provides it through
   the editor frame, incoming SysEx and parameter list updates may wait
   until the editor is opened or the host requests project state.
 - **macOS** keeps the AppKit editor and system file panels. The two
   formats can be open at the same time.
+
+### Undo and redo
+
+Use the DAW's Undo and Redo commands. For a knob, hold the button,
+drag and release. A single Undo should return to the value before the
+drag. Redo should restore the end value. The DAW owns the history and
+decides how to group edits and record automation.
+
+For changes outside the automation parameters, including step locks,
+machine assignments and SysEx imports, a CLAP host with the undo
+extension can save the whole edit as a snapshot. In VST3 Super flags
+the project as changed. Whether the DAW records those changes in its
+undo history depends on the host.
 
 ## Sound engine
 
@@ -141,7 +159,7 @@ data pages. See [Precise values](#precise-values) for the readouts added here.
 
 ## Upgrading
 
-**Upgrading from 1.0.0.** Save a copy of your project and replace the
+**Upgrading from 1.0.0 or 1.0.1.** Save a copy of your project and replace the
 plug-in with the same format. Both formats keep their instrument IDs,
 1,596 automation IDs, project format and reported latency. The optional
 Windows diagnostic instrument **Mono Super Test** has separate IDs.
@@ -210,8 +228,11 @@ input effects and machine changes can sound different. The plug-in also reports 
     both reset to 64. Return works like Enter. You can also press the selector
     and drag to either the name or RESET TRACK before releasing.
   - Both actions work on the current machine too. They leave LEVEL, KIT ASSIGN and the patterns intact,
-    including stored step locks. Only sounding locks on the reset pages are cleared. An effect with no
-    input assigned starts on NEIBOR. Switching between effects keeps the input. Leaving FX clears it.
+    including stored step locks. Only sounding locks on the reset pages are cleared.
+    A newly assigned effect defaults to **INP A+B** and its INP knob starts
+    at 64. Switching from one effect to another keeps the input, including
+    NEIBOR or a bus. Leaving FX clears the assignment. Loading a project
+    or a kit keeps the routing it saved.
   - Each edit in this list is one state change in hosts with CLAP undo. Undo restores the previous machine
     and settings together. To automate machine changes, use the host's **MACHINE** parameter directly.
     A new value there resets all seven pages using Super's host defaults. Repeating the same value does nothing.
@@ -1110,6 +1131,30 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 
 ## Accuracy
 
+### 1.0.2
+
+- The editor test host recorded one begin, 15 value changes and one
+  end for a continuous FILT BASE drag in both CLAP and VST3. Replaying
+  the start and end values through the host interfaces restored each
+  value. VST3 tests also covered consecutive drags between timer ticks,
+  interrupted edits, routing switches and a two-step lock edit with
+  byte-for-byte state recall. In the Windows VST3 test under Wine,
+  1.0.1 sent five parameter refreshes during that filter drag. In 1.0.2
+  the refresh waited until release.
+- The Windows system dialogs ran under Wine. Linux tests used the
+  desktop portal with its GTK backend on X11 and a separate test service
+  for checking request options and reply handling. Both formats exported
+  and reimported a kit using a Unicode filename, cancelled selections,
+  loaded a waveform and exported individual and bulk data.
+- The tests selected all seven effects using both the machine name and
+  RESET TRACK. The audio test routed stereo input through each effect to
+  C/D with no note played. The macOS comparison against 1.0.1 matched the
+  project data and audio of 68 waveform projects and 12 full banks.
+- These tests use plug-in hosts. The actual history list and Ctrl+Z in
+  Windows Ableton Live still need checking, as do focus, keyboard capture
+  and redraws after switching tracks in Live and Reason. Linux DAWs,
+  other portal backends and sandboxed desktop sessions remain unverified.
+
 ### 1.0.1
 
 - In a Windows VST3 test host under Wine, closing the editor's child
@@ -1835,8 +1880,8 @@ installed copy of the other format.
   bundles ad hoc. The older `./build_macos.sh` still builds just the CLAP
   bundle at `build/Mono Super.clap`.
 - **Linux x86_64** uses GCC or Clang. For example, on Ubuntu install
-  `build-essential cmake ninja-build pkg-config libx11-dev libcairo2-dev`.
-  For headless tests add `xvfb xauth fonts-dejavu-core`.
+  `build-essential cmake ninja-build pkg-config libx11-dev libcairo2-dev libsystemd-dev`.
+  For headless tests add `xvfb xauth fonts-dejavu-core dbus-daemon`.
 - **Windows x64** uses the MSYS2 UCRT64 shell. Install
   `mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja`
   with pacman. Run the configure command with `-G Ninja`.
@@ -1893,7 +1938,10 @@ UBSan on macOS or Linux, configure a separate build with `-DMONO_SANITIZE=ON`.
   gestures through the host, resizes and reattaches the views and checks
   VST3 callbacks without an open window. Windows checks include
   host-forwarded keys, repeats, unlabelled releases and focus changes.
-  On Windows and Linux it also exports and reloads a kit in a temporary directory.
+  The release workflow sets `MONO_TEST_DIALOGS=1` on isolated Windows and
+  Linux test desktops. This runs the SysEx and DigiPRO file tests in a
+  temporary folder. Windows drives the owned system dialogs. Linux uses
+  a private `dbus-run-session` with a test FileChooser service.
 - `tests/win_display_test.c` reads back physical pixels at 125%, checks
   rounding at 96 through 288 DPI and returns the view to the native display.
 - The [GitHub Actions workflow](.github/workflows/release.yml) builds and

@@ -3,20 +3,41 @@
 static bool push_edit(const clap_output_events_t *out, const clap_event_header_t *h) {
    Instrument *s = out->ctx;
    IComponentHandler *handler = s->handler;
-   if (!handler) return true;
    if (h->type == CLAP_EVENT_PARAM_VALUE) {
       const clap_event_param_value_t *e = (const void *)h;
       Control *c = control(s, e->param_id);
-      if (c) {
+      if (c && handler) {
          atomic_store(&c->pending, false);
          handler->lpVtbl->performEdit(handler, e->param_id, normalize(c, e->value));
       }
    } else if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) {
       ParamID id = ((const clap_event_param_gesture_t *)h)->param_id;
-      if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) handler->lpVtbl->beginEdit(handler, id);
-      else handler->lpVtbl->endEdit(handler, id);
+      if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) {
+         ++s->gestures;
+         if (handler) handler->lpVtbl->beginEdit(handler, id);
+      } else {
+         if (handler) handler->lpVtbl->endEdit(handler, id);
+         if (s->gestures) --s->gestures;
+      }
    }
    return true;
+}
+static void send_edits(Instrument *s) {
+   const clap_output_events_t out = {s, push_edit};
+   mt_vst3_edits(s->p, &out);
+}
+/* Send beginEdit before the first move and the last pending value before
+ * endEdit. Keep normal controller-rate updates in between. Never call
+ * restartComponent on the mouse event's stack, or in the middle of a drag. */
+void mt_vst3_boundary(const clap_host_t *host) {
+   Instrument *s = host->host_data;
+   if (s->dispatching || !s->p) { atomic_store(&s->edits,true); return; }
+   retain(&s->component);
+   s->dispatching = true;
+   atomic_store(&s->edits,false);
+   send_edits(s);
+   s->dispatching = false;
+   drop(&s->component);
 }
 static void dispatch(Instrument *s) {
    if (s->dispatching || !s->p) return;
@@ -25,12 +46,9 @@ static void dispatch(Instrument *s) {
    retain(&s->component);
    s->dispatching = true;
    if (atomic_exchange(&s->callback, false)) s->p->on_main_thread(s->p);
-   if (atomic_exchange(&s->edits, false)) {
-      const clap_output_events_t out = {s, push_edit};
-      mt_vst3_edits(s->p, &out);
-   }
+   if (atomic_exchange(&s->edits, false)) send_edits(s);
    IComponentHandler *handler = s->handler;
-   if (handler) {
+   if (handler && !s->gestures) {
       handler->lpVtbl->addRef(handler);
       int flags = atomic_exchange(&s->restart, 0);
       if (flags) handler->lpVtbl->restartComponent(handler, flags);

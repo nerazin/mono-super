@@ -175,12 +175,14 @@ static void ui_closeField(View *view, int how) {
    } else if (ok && view->fieldSteps) {
       const int8_t x = (int8_t)lrint(ui_clampTo(view, view->fieldId, v));
       MtPattern *q = ui_pat(view);
+      bool changed = false;
       for (int t = 0; t < UI_STEPS; ++t)
          if (view->fieldSteps >> t & 1) {
-            mt_ui_set_lock(view->p, q, t, view->fieldId, x);
-            if (cycle && mult != ui_multOf(view, view->fieldId, t)) mt_ui_set_lock(view->p, q, t, view->fieldId - 1, mult);
+            changed |= mt_ui_set_lock(view->p, q, t, view->fieldId, x) != x;
+            if (cycle && mult != ui_multOf(view, view->fieldId, t))
+               changed |= mt_ui_set_lock(view->p, q, t, view->fieldId - 1, mult) != mult;
          }
-      ui_changed(view, "Lock", view->fieldId);
+      if (changed) ui_changed(view, "Lock", view->fieldId);
    } else if (ok && ui_turns(view, view->fieldId)) {
       if (cycle && mult != (int)lrint(ui_sounding(view, view->fieldId - 1))) mt_ui_rec_turn(view->p, view->fieldId - 1, mult);
       mt_ui_rec_turn(view->p, view->fieldId, v);

@@ -243,7 +243,7 @@ typedef struct Plugin {
    _Atomic bool relock;              /* update the sequencer when the range changes */
    _Atomic uint8_t relock_byte[3][5]; /* list positions behind the recalled active locks */
    _Atomic bool pattern_loaded;       /* new state: the sounding locks are stale */
-   bool undo_long;                    /* the host's undo has a change open (main thread) */
+   bool undo_long;                    /* editor transaction open (main thread) */
    char undo_name[64];                /* the open change's last edit */
    _Atomic bool rec_edited;           /* something was recorded that the host's undo has not been told of */
    _Atomic bool rec_ended;            /* the host stopped, which ended the recording */
@@ -2514,6 +2514,7 @@ static bool state_take(Plugin *s, const uint8_t *buf, uint64_t got, uint32_t con
    atomic_store_explicit(&s->ui.rec, false, memory_order_relaxed);   /* what it recorded is not in this pattern */
    atomic_store_explicit(&s->rec_edited, false, memory_order_relaxed);
 #ifndef MT_CHECK
+   if (s->undo_long) mt_ui_change_cancel(&s->plugin);
    if (s->gui) mt_gui_loaded(s->gui);
 #endif
    rescan(s, CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT);
@@ -2576,25 +2577,42 @@ static const void *plug_extension(const clap_plugin_t *p, const char *id) {
 /* ---- the editor ------------------------------------------------------------- */
 
 #ifndef MT_CHECK
-static void ui_request_flush(const Plugin *s) {
+#ifdef MT_VST3
+void mt_vst3_boundary(const clap_host_t *host);
+#ifdef _WIN32
+void mt_vst3_drag(const clap_plugin_t *track) {
+   const Plugin *s = track->plugin_data;
+   mt_vst3_boundary(s->host);
+}
+#endif
+#endif
+static void ui_request_flush(const Plugin *s, bool boundary) {
+#ifdef MT_VST3
+   /* Only editor calls come here. A mouse press and its release must
+    * survive even when both arrive before the next controller tick. */
+   if (boundary) { mt_vst3_boundary(s->host); return; }
+#else
+   (void)boundary;
+#endif
    const clap_host_params_t *hp = s->host->get_extension ? s->host->get_extension(s->host, CLAP_EXT_PARAMS) : NULL;
    if (hp && hp->request_flush) hp->request_flush(s->host);
 }
 void mt_ui_begin(const clap_plugin_t *p, int id) {
    Plugin *s = p->plugin_data;
    atomic_fetch_or_explicit(&s->knobs[selected(s)].ui_flag[id], (uint8_t)(UI_WANT | UI_TOUCH), memory_order_acq_rel);
-   ui_request_flush(s);
+   ui_request_flush(s,true);
 }
-static double ui_write(Plugin *s, int id, double x) {
+static double ui_limit(int id, double x) {
    x = clamp(x, lo_of(id), hi_of(id));
-   if (stepped(id)) x = round(x);
+   return stepped(id) ? round(x) : x;
+}
+static void ui_write(Plugin *s, int id, double x) {
    const double was = value(s, id);
    if (id < MT_LOCKS && x != was) atomic_store_explicit(&s->ui.active[id], -1, memory_order_relaxed);
    set_value(s, id, x);
    text_follows(s, id, was, x);
-   return x;
 }
-void mt_ui_try(const clap_plugin_t *p, int id, double x) { ui_write(p->plugin_data,id,x); }
+void mt_ui_try(const clap_plugin_t *p, int id, double x) { ui_write(p->plugin_data,id,ui_limit(id,x)); }
 void mt_ui_cycle(const clap_plugin_t *p, int spd, int mult, char *out, uint32_t cap) {
    *out = 0;
    if (!mt_ui_precise_hidden()) cycle_text(knobs(p->plugin_data), spd, mult, true, out, cap);
@@ -2622,18 +2640,26 @@ void mt_ui_tried(const clap_plugin_t *p) {
 void mt_ui_set(const clap_plugin_t *p, int id, double x) {
    Plugin *s = p->plugin_data;
    MtKnobs *k = &s->knobs[selected(s)];
+   x = ui_limit(id,x);
 #ifdef MT_VST3
-   k->outgoing[id] = ui_write(s,id,x);
-#else
-   ui_write(s,id,x);
+   if (knob_at(k,id) == x) return;
+   /* A reset, typed value or list pick is a whole edit, even when
+    * another click arrives before the next controller tick. */
+   const bool single = !(atomic_load(&k->ui_flag[id]) & UI_WANT);
+   if (single) mt_ui_begin(p,id);
+   k->outgoing[id] = x;
 #endif
+   ui_write(s,id,x);
    atomic_fetch_or_explicit(&k->ui_flag[id], (uint8_t)UI_DIRTY, memory_order_acq_rel);
-   ui_request_flush(s);
+#ifdef MT_VST3
+   if (single) { mt_ui_end(p,id); return; }
+#endif
+   ui_request_flush(s,false);
 }
 void mt_ui_end(const clap_plugin_t *p, int id) {
    Plugin *s = p->plugin_data;
    atomic_fetch_and_explicit(&s->knobs[selected(s)].ui_flag[id], (uint8_t)~UI_WANT, memory_order_acq_rel);
-   ui_request_flush(s);
+   ui_request_flush(s,true);
 }
 /* The pattern is not parameters, so a host that rebuilds a plug-in from parameter moves
  * (Bitwig's crash recovery and undo) loses it unless each edit is an undo step with a
@@ -2650,7 +2676,7 @@ void mt_ui_pattern_changed(const clap_plugin_t *p, const char *what) {
    Plugin *s = p->plugin_data;
    const clap_host_undo_t *u = host_undo(s);
    atomic_store_explicit(&s->rec_edited, false, memory_order_relaxed);   /* the host's snapshot has what was recorded so far */
-   if (u && s->undo_long) snprintf(s->undo_name, sizeof s->undo_name, "%s", what);   /* named when it ends */
+   if (s->undo_long) snprintf(s->undo_name, sizeof s->undo_name, "%s", what);   /* named when it ends */
    else if (u) u->change_made(s->host, what, NULL, 0, false);
    else mark_dirty(s);
 }
@@ -2674,21 +2700,23 @@ void mt_ui_keep_keys(const clap_plugin_t *p, bool on) {
    ((Plugin *)p->plugin_data)->keys_off = !on;
    mt_ui_resized(p);   /* the host saves it as it saves the size */
 }
-/* A drag or a scroll: its edits are one undo step. */
+/* A drag or a scroll: one undo step, or one dirty notification when
+ * the host has no CLAP undo interface (including the VST3 adapter). */
 void mt_ui_change_begin(const clap_plugin_t *p) {
    Plugin *s = p->plugin_data;
    const clap_host_undo_t *u = host_undo(s);
-   if (!u || s->undo_long) return;
+   if (s->undo_long) return;
    s->undo_long = true;
    s->undo_name[0] = 0;
-   u->begin_change(s->host);
+   if (u) u->begin_change(s->host);
 }
 void mt_ui_change_end(const clap_plugin_t *p) {
    Plugin *s = p->plugin_data;
    const clap_host_undo_t *u = host_undo(s);
-   if (!u || !s->undo_long) return;
+   if (!s->undo_long) return;
    s->undo_long = false;
-   if (s->undo_name[0]) u->change_made(s->host, s->undo_name, NULL, 0, false);
+   if (!u) { if (s->undo_name[0]) mark_dirty(s); }
+   else if (s->undo_name[0]) u->change_made(s->host, s->undo_name, NULL, 0, false);
    else u->cancel_change(s->host);
 }
 void mt_ui_change_cancel(const clap_plugin_t *p) {
@@ -2834,6 +2862,7 @@ static void gui_unbind(Plugin *s) {
 static void gui_destroy(const clap_plugin_t *p) {
    Plugin *s = p->plugin_data;
    if (s->gui) mt_gui_destroy(s->gui);
+   if (s->undo_long) mt_ui_change_end(p);
    gui_unbind(s);
 }
 /* Zoom belongs to the project. Display density belongs to the host window.
@@ -2959,7 +2988,13 @@ static bool gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
 static bool gui_set_transient(const clap_plugin_t *p, const clap_window_t *w) { (void)p; (void)w; return false; }
 static void gui_suggest_title(const clap_plugin_t *p, const char *t) { (void)p; (void)t; }
 static bool gui_show(const clap_plugin_t *p) { Plugin *s = p->plugin_data; if (!s->gui) return false; mt_gui_show(s->gui); return true; }
-static bool gui_hide(const clap_plugin_t *p) { Plugin *s = p->plugin_data; if (!s->gui) return false; mt_gui_hide(s->gui); return true; }
+static bool gui_hide(const clap_plugin_t *p) {
+   Plugin *s = p->plugin_data;
+   if (!s->gui) return false;
+   mt_gui_hide(s->gui);
+   if (s->undo_long) mt_ui_change_end(p);
+   return true;
+}
 static const clap_plugin_gui_t gui_ext = {
    gui_supported, gui_preferred, gui_create, gui_destroy, gui_set_scale, gui_get_size, gui_can_resize, gui_hints,
    gui_adjust, gui_set_size, gui_set_parent, gui_set_transient, gui_suggest_title, gui_show, gui_hide,

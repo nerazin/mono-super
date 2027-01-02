@@ -7,7 +7,6 @@ static void drawPanel(View *v) {
    case D_SLOTS: kitDraw(v->canvas,&d->kits,v->p); break;
    case D_DEST: case D_BULK: drawGrid(v); break;
    case D_WAVES: case D_WAVE_SOURCE: drawWaves(v); break;
-   case D_FILES: drawFiles(v); break;
    case D_IMPORT: drawPlan(v); break;
    case D_REPORT: drawReport(v); break;
    case D_CONFIRM: case D_NOTICE: {
@@ -24,66 +23,38 @@ static void drawPanel(View *v) {
    }
    }
 }
-static bool changeDir(View *v, const char *path) {
-   Listing next = {0};
-   Panel *d = &v->panel;
-   if (!*path || strlen(path) >= PATH_CAP || !listDir(path,&next)) {
-      freeListing(&next);
-      notice(v,"Cannot open that folder.");
-      return false;
-   }
-   if (next.count) qsort(next.entries,(size_t)next.count,sizeof *next.entries,entryOrder);
-   freeListing(&d->list);
-   d->list = next;
-   memmove(d->dir,path,strlen(path)+1);
-   size_t n = strlen(d->dir);
-   while (n > 1 && d->dir[n-1] == '/' && d->dir[n-2] != ':') d->dir[--n] = 0;
-   d->offset = d->edit = 0;
-   d->focus = -1;
-   d->notice[0] = 0;
-   if (d->fileKind != FILE_OUT) d->name[0] = 0;
-   return true;
-}
-static void openFiles(View *v, int kind, const char *name) {
-   Panel *d = &v->panel;
-   switchPanel(v,D_FILES);
-   d->fileKind = kind;
-   snprintf(d->name,sizeof d->name,"%s",name);
-   char home[PATH_CAP];
-   if (*d->dir && changeDir(v,d->dir)) return;
-   if (!homeDir(home,false) || !changeDir(v,home)) notice(v,"Enter a folder path and press Return.");
-}
 static void leaveFiles(View *v) {
    Panel *d = &v->panel;
    if (!mt_ui_wave_browser(v->p)->open) { ui_closePanel(v); return; }
    free(d->bytes);
    d->bytes = NULL;
    memset(d->waves,0,sizeof d->waves);
-   freeListing(&d->list);
+   if (d->picker) { pickerDismiss(d->picker); d->picker = NULL; }
    openWaves(v);
 }
-static void goUp(View *v) {
-   char path[PATH_CAP];
-   strcpy(path,v->panel.dir);
-   char *sep = strrchr(path,'/');
+static void fileError(View *v, const char *why) {
+   leaveFiles(v);
+   if (v->panel.mode == D_WAVES) notice(v,why);
+   else message(v,why);
+}
+static void chooserError(View *v) {
 #ifdef _WIN32
-   if (sep && sep == path+2 && path[1] == ':') {
-      if (!sep[1]) return;
-      sep[1] = 0;
-   } else
+   fileError(v,"Windows could not open the file dialog or return a local file.");
+#else
+   fileError(v,"Could not choose a local file. Check xdg-desktop-portal and your desktop's file chooser backend.");
 #endif
-   if (!sep || sep == path) path[1] = 0;
-   else *sep = 0;
-   changeDir(v,path);
+}
+static void openFiles(View *v, int kind, const char *name) {
+   Panel *d = &v->panel;
+   switchPanel(v,D_PICKER);
+   d->fileKind = kind;
+   const char *title = kind == FILE_OUT ? "Save SysEx" : kind == FILE_WAVE ? "Load a DigiPRO waveform" : "Import SysEx";
+   d->picker = pickerStart(v,title,name);
+   if (!d->picker) chooserError(v);
 }
 static void previewWave(View *v, bool play) {
    MtWaveBrowser *b = mt_ui_wave_browser(v->p);
    if (!mt_ui_wave_play(v->p,play ? b->slot : -1,b->octave)) notice(v,"Preview is unavailable during offline rendering.");
-}
-static void editValue(Panel *d, int edit, const char *value) {
-   d->edit = edit;
-   d->selecting = true;
-   snprintf(d->text,sizeof d->text,"%s",value);
 }
 static void startExport(View *v, int kind) {
    Panel *d = &v->panel;
@@ -100,7 +71,7 @@ static void readInput(View *v, const char *path) {
    Panel *d = &v->panel;
    size_t n = 0;
    uint8_t *bytes = readDump(path,&n);
-   if (!bytes) { notice(v,"Choose a readable .syx file up to 64 MiB."); return; }
+   if (!bytes) { fileError(v,"Choose a readable .syx file up to 64 MiB."); return; }
    if (d->fileKind == FILE_WAVE) {
       int first = -1;
       for (size_t i = 0; i + MT_WAVE_DUMP <= n; ++i) if (bytes[i] == 0xf0) {
@@ -110,7 +81,7 @@ static void readInput(View *v, const char *path) {
          if (first < 0) first = k;
          i += MT_WAVE_DUMP-1;
       }
-      if (first < 0) { free(bytes); notice(v,"No DigiPRO waveforms found in this file."); return; }
+      if (first < 0) { free(bytes); fileError(v,"No DigiPRO waveforms found in this file."); return; }
       d->bytes = bytes;
       d->slot = first;
       switchPanel(v,D_WAVE_SOURCE);
@@ -120,7 +91,7 @@ static void readInput(View *v, const char *path) {
    free(bytes);
    if (!f || !(f->count[0] + f->count[1] + f->count[2])) {
       free(f);
-      notice(v,"No valid kits, patterns or DigiPRO waves in this file.");
+      fileError(v,"No valid kits, patterns or DigiPRO waves in this file.");
       return;
    }
    switchPanel(v,D_IMPORT);
@@ -130,42 +101,44 @@ static void readInput(View *v, const char *path) {
    d->offset = 0;
    reviewPlan(v);
 }
-static void fileAction(View *v, bool confirmed) {
+static void saveOutput(View *v, bool replace) {
    Panel *d = &v->panel;
-   bool save = d->fileKind == FILE_OUT;
-   if (d->edit == E_FOLDER) {
-#ifdef _WIN32
-      for (char *p = d->text; *p; ++p) if (*p == '\\') *p = '/';
-      if (strlen(d->text) < 3 || d->text[1] != ':' || d->text[2] != '/') { notice(v,"Enter a full folder path including the drive letter."); return; }
-#else
-      if (*d->text != '/') { notice(v,"Enter an absolute folder path."); return; }
-#endif
-      changeDir(v,d->text);
-      return;
-   }
-   if (d->edit == E_NAME) { strcpy(d->name,d->text); d->edit = 0; }
-   if (!*d->name || strpbrk(d->name,"/\\:") || strlen(d->name) >= PATH_CAP-5) {
-      notice(v,"Enter a filename without a directory."); return;
-   }
-   if (save && !isSyx(d->name)) strcat(d->name,".syx");
-   char path[PATH_CAP];
-   if (!joinPath(path,d->dir,d->name)) { notice(v,"Choose a shorter file path."); return; }
-   if (!save) { readInput(v,path); return; }
-   if (!confirmed && fileExists(path)) { confirm(v,A_APPLY,0,"Replace the existing file at this location?"); return; }
    MtExport *f = d->outgoing;
-   if (!writeFile(path,f ? f->bytes : d->bytes,f ? f->size : d->size,confirmed)) {
-      notice(v,"Could not save this file. Check the folder and filename."); return;
+   if (!writeFile(d->path,f ? f->bytes : d->bytes,f ? f->size : d->size,replace)) {
+      fileError(v,"Could not save this file. Check the folder and filename."); return;
    }
    bool stored = !f || mt_ui_export_store(v->p,f);
    leaveFiles(v);
    if (!stored) message(v,"File saved. The working kit changed during review and was left untouched.");
    else if (v->panel.mode) notice(v,"Waveform saved.");
 }
+/* Only this editor's UI timer consumes a selection. Closing or reloading
+ * the editor first drops the request and its pending export together. */
+static void pollFiles(View *v) {
+   Panel *d = &v->panel;
+   if (!d->picker) return;
+   int result = pickerPoll(v,d->picker,d->path);
+   if (result == PICK_WAIT) return;
+   pickerDismiss(d->picker);
+   d->picker = NULL;
+   if (result == PICK_CANCEL) { leaveFiles(v); return; }
+   if (result != PICK_OK) { chooserError(v); return; }
+   rememberFolder(mt_ui_wave_browser(v->p)->folder,d->path);
+   if (d->fileKind != FILE_OUT) { readInput(v,d->path); return; }
+
+   /* A native overwrite prompt only covers the exact name it returned. */
+   if (!isSyx(d->path)) {
+      if (strlen(d->path)+4 >= sizeof d->path) { fileError(v,"Choose a shorter file path."); return; }
+      strcat(d->path,".syx");
+      if (fileExists(d->path)) { confirm(v,A_APPLY,0,"Replace the existing file with the added .syx extension?"); return; }
+      saveOutput(v,false);
+   } else saveOutput(v,fileExists(d->path));
+}
 static void applyDialog(View *v, bool confirmed) {
    Panel *d = &v->panel;
    MtWaveBrowser *b = mt_ui_wave_browser(v->p);
    switch (d->mode) {
-   case D_FILES: fileAction(v,confirmed); return;
+   case D_PICKER: if (confirmed) saveOutput(v,true); return;
    case D_REPORT:
       openFiles(v,FILE_OUT,d->kind == MT_SX_ONE_KIT ? "Mono Super Kit.syx" :
          d->kind == MT_SX_ONE_PATTERN ? "Mono Super Pattern.syx" : "Mono Super Bank.syx");
@@ -183,7 +156,7 @@ static void applyDialog(View *v, bool confirmed) {
       else notice(v,"Nothing imported. Check whether a destination changed and reopen the file.");
       return;
    case D_WAVES:
-      if (d->edit == E_WAVE) {
+      if (d->edit) {
          if (mt_ui_wave_rename(v->p,b->slot,d->text)) d->edit = 0;
          else notice(v,"Use one to four printable ASCII characters.");
       }
@@ -203,9 +176,9 @@ static void applyDialog(View *v, bool confirmed) {
 static void cancelPanel(View *v) {
    Panel *d = &v->panel;
    if (d->edit) { d->edit = 0; return; }
-   if (d->mode == D_CONFIRM) switchPanel(v,d->prev);
+   if (d->mode == D_CONFIRM && d->prev != D_PICKER) switchPanel(v,d->prev);
    else if (d->mode == D_DEST) switchPanel(v,D_IMPORT);
-   else if (d->mode == D_WAVE_SOURCE || d->mode == D_FILES) leaveFiles(v);
+   else if (d->mode == D_WAVE_SOURCE || d->mode == D_PICKER || d->mode == D_CONFIRM) leaveFiles(v);
    else if (d->mode == D_WAVES && d->from >= 0) d->from = -1;
    else ui_closePanel(v);
 }
@@ -303,7 +276,10 @@ static void panelAction(View *v, int action, int arg, bool twice) {
    case A_LOAD: previewWave(v,false); openFiles(v,FILE_WAVE,""); return;
    case A_RENAME: {
       char name[5];
-      if (mt_ui_wave_info(v->p,b->slot,name,NULL)) editValue(d,E_WAVE,name);
+      if (mt_ui_wave_info(v->p,b->slot,name,NULL)) {
+         d->edit = d->selecting = true;
+         strcpy(d->text,name);
+      }
       return;
    }
    case A_MOVE: d->from = d->from < 0 ? b->slot : -1; return;
@@ -353,31 +329,6 @@ static void panelAction(View *v, int action, int arg, bool twice) {
    case A_PLACE:
       if (!placeItems(d,arg)) notice(v,"Not enough free slots. The plan is unchanged.");
       break;
-   case A_HOME: {
-      char home[PATH_CAP];
-      if (homeDir(home,false)) changeDir(v,home);
-      return;
-   }
-   case A_UP: goUp(v); return;
-   case A_EDIT:
-      if (d->edit == arg) { if (arg == E_FOLDER) fileAction(v,false); return; }
-      if (d->edit == E_NAME) strcpy(d->name,d->text);
-      editValue(d,arg,arg == E_FOLDER ? d->dir : d->name);
-      return;
-   case A_FILE: {
-      if (arg < 0 || arg >= d->list.count) return;
-      Entry *e = &d->list.entries[arg];
-      if (e->dir) {
-         char path[PATH_CAP];
-         if (joinPath(path,d->dir,e->name)) changeDir(v,path);
-         return;
-      }
-      d->edit = 0;
-      d->focus = arg;
-      snprintf(d->name,sizeof d->name,"%s",e->name);
-      if (twice && d->fileKind != FILE_OUT) fileAction(v,false);
-      return;
-   }
    case A_SCROLL: scrollRows(d,arg); return;
    default: return;
    }

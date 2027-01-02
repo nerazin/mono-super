@@ -2664,6 +2664,25 @@ void mt_vst3_edits(const clap_plugin_t *p, const clap_output_events_t *out) {
    for (int t = 0; t < SU_TRACKS; ++t) ui_flush(u->track[t], out);
    su_ui_flush(u, out);
 }
+#ifndef MT_CHECK
+/* Finish interrupted VST3 edits while their IDs still refer to the
+ * original range. The rebuilt view would end them on the new bank. */
+static void su_finish_edits(Super *u) {
+   if (!u->gui) return;
+   const int slot = su_slot(u);
+   for (int t = 0; t < SU_TRACKS; ++t) {
+      MtKnobs *v = &u->track[t]->knobs[slot];
+      for (int i = 0; i < NPARAM; ++i)
+         if (v->ui_open[i]) atomic_fetch_and(&v->ui_flag[i], (uint8_t)~UI_WANT);
+   }
+   SuControls *c = &u->controls[slot];
+   for (int i = 0; i < SU_PARAMS; ++i) if (c->own_open[i]) {
+      atomic_fetch_and(&c->own_flag[i], (uint8_t)~UI_WANT);
+      atomic_store(&c->own_any,true);
+   }
+   mt_vst3_boundary(u->host);
+}
+#endif
 #endif
 static const clap_plugin_params_t su_params = {su_params_count, su_params_info, su_params_get, su_params_to_text, su_params_from_text, su_params_flush};
 
@@ -3278,6 +3297,9 @@ static bool su_load_for(const clap_plugin_t *p, const clap_istream_t *st, uint32
    for (uint64_t i = waves, j = 0; ok && waves && j < buf[waves - 1]; ++j, i += 5 + MX_WAVE_BYTES)
       ok = su_wave_reserve(u, buf[i]);
    if (ok) {   /* from here on something is taken: a track's state that does not hold leaves the others loaded */
+#if defined(MT_VST3) && !defined(MT_CHECK)
+      su_finish_edits(u);
+#endif
       su_kit_enter(u);
       atomic_store(&u->changing_ranges, true);
       atomic_store(&u->kit_loaded, false);
@@ -3491,6 +3513,18 @@ void mt_ui_show_track(const clap_plugin_t *p, int t, int setup) {
    u->next_setup = setup;
    su_set(u, SU_EDIT, t);
 }
+/* Called inside a working-kit edit. New effects start on the host's
+ * stereo input. Keep a kit route or the source of an existing effect,
+ * including an explicit NEIBOR selection. */
+static bool su_assign_fx_input(Super *u, int t, bool was_fx) {
+   uint8_t *route = &u->kit_now[XK_ROUTE + t];
+   if (*route & (MK_AUX_IN | MK_BUS_IN)) return false;
+   *route |= was_fx ? MK_AUX_IN : MT_INP_AB;
+   u->kit_now[XK_BUS_SEL + (t < 4)] &= (uint8_t)~(3u << (2 * t & 7));
+   const int input = SU_PER * t + SU_INPUT;
+   if (!was_fx && su_value(u, input) == 0) su_set(u, input, su_def(input));
+   return true;
+}
 void mt_ui_set_machine(const clap_plugin_t *p, int m, bool reset_track) {
    const Plugin *s = p->plugin_data;
    Super *u = s->super;
@@ -3507,14 +3541,9 @@ void mt_ui_set_machine(const clap_plugin_t *p, int m, bool reset_track) {
       memcpy(raw, defaults, P_LEVEL - P_LFO);
       su_kit_lists(u->track[t], su_slot(u), raw);
    }
-   /* EDIT KIT starts an unrouted effect on NEIBOR. Leaving FX drops the old input. */
    uint8_t *route = &u->kit_now[XK_ROUTE + t];
-   if (MT_FX(m) && !(*route & (MK_AUX_IN | MK_BUS_IN))) {
-      *route |= MK_AUX_IN;
-      u->kit_now[XK_BUS_SEL + (t < 4)] &= (uint8_t)~(3u << (2 * t & 7));
-      if (!was_fx) su_set(u, input, 0);
-      edited = true;
-   } else if (!MT_FX(m) && (was_fx || (*route & ~7))) {
+   if (MT_FX(m)) edited |= su_assign_fx_input(u, t, was_fx);
+   else if (was_fx || (*route & ~7)) {
       *route &= 7;
       su_set(u, input, 0);
       edited = true;
@@ -3550,7 +3579,7 @@ static void su_own_flag(const Plugin *s, int k, unsigned set, unsigned clear) {
    if (set) atomic_fetch_or_explicit(&u->controls[su_slot(u)].own_flag[k], (uint8_t)set, memory_order_acq_rel);
    if (clear) atomic_fetch_and_explicit(&u->controls[su_slot(u)].own_flag[k], (uint8_t)~clear, memory_order_acq_rel);
    atomic_store_explicit(&u->controls[su_slot(u)].own_any, true, memory_order_release);
-   ui_request_flush(s);
+   ui_request_flush(s,((set | clear) & UI_WANT) != 0);
 }
 void mt_ui_own_begin(const clap_plugin_t *p, int k) { su_own_flag(p->plugin_data, k, UI_WANT | UI_TOUCH, 0); }
 void mt_ui_own_end(const clap_plugin_t *p, int k) { su_own_flag(p->plugin_data, k, 0, UI_WANT); }
@@ -3560,10 +3589,18 @@ void mt_ui_own_set(const clap_plugin_t *p, int k, int v) {
    if (!u || k < 0 || k >= SU_PARAMS) return;
    if (k % SU_PER == SU_MACHINE && k < SU_ROUTING) return;   /* a machine is mt_ui_set_machine's */
 #ifdef MT_VST3
-   u->controls[su_slot(u)].outgoing[k] = clamp(v,0,su_hi(k));
+   const double next = clamp(v,0,su_hi(k));
+   if (su_value(u,k) == next) return;
+   SuControls *c = &u->controls[su_slot(u)];
+   const bool single = !(atomic_load(&c->own_flag[k]) & UI_WANT);
+   if (single) mt_ui_own_begin(p,k);
+   c->outgoing[k] = next;
 #endif
    su_set(u, k, v);
    su_own_flag(s, k, UI_DIRTY, 0);
+#ifdef MT_VST3
+   if (single) mt_ui_own_end(p,k);
+#endif
 }
 void mt_ui_own_text(const clap_plugin_t *p, int k, int v, char *out, uint32_t cap) {
    const Plugin *s = p->plugin_data;
@@ -3740,6 +3777,11 @@ static void su_machine_get(const Super *u, int t, SuMachine *m) {
 }
 static void su_machine_put(Super *u, int t, const SuMachine *m) {
    Plugin *p = u->track[t];
+   if (MT_FX(m->machine) && !MT_FX(p->machine)) {
+      su_kit_enter(u);
+      su_assign_fx_input(u, t, false);
+      su_kit_leave(u);
+   }
    su_pick_machine(u, su_slot(u), t, m->machine, MACHINE_HOST);   /* another machine resets the pages; they are set next */
    for (int i = 0; i < P_LEVEL; ++i) {
       set_value(p, i, m->page[i]);

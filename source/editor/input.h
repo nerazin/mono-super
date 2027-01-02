@@ -9,6 +9,7 @@ static void ui_closeEditing(View *view) {
    view->tookSpace = false;
    view->pageSel = false;
    if (view->dragId >= 0) ui_endDrag(view);
+   if (view->dragCtl >= 0 && view->c[view->dragCtl].kind == C_LEN) mt_ui_change_end(view->p);
    view->dragCtl = -1;
    ui_endScroll(view);
    ui_endOwn(view);
@@ -223,9 +224,10 @@ static uint64_t ui_heldSteps(View *view) {
 /* x: the lock, or -1 to unlock. */
 static void ui_lock(View *view, int ident, uint64_t steps, int x) {
    MtPattern *q = ui_pat(view);
+   bool changed = false;
    for (int t = 0; t < UI_STEPS; ++t)
-      if (steps >> t & 1) mt_ui_set_lock(view->p, q, t, ident, x);
-   ui_changed(view, x < 0 ? "Unlock" : "Lock", ident);
+      if (steps >> t & 1) changed |= mt_ui_set_lock(view->p, q, t, ident, x) != x;
+   if (changed) ui_changed(view, x < 0 ? "Unlock" : "Lock", ident);
 }
 static void ui_writeLock(View *view, int ident, double v) {
    view->edited |= ui_held(view);

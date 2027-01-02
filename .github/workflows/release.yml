@@ -34,7 +34,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth libasound2
+          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev libsystemd-dev dbus-daemon fonts-dejavu-core xvfb xauth libasound2
 
       - name: Install MinGW-w64 with the Universal C Runtime
         if: runner.os == 'Windows'
@@ -101,12 +101,12 @@ jobs:
           build/ci/tests/vst3_test "${modules[@]}"
           if [[ "$RUNNER_OS" == Linux ]]; then
             mkdir -p build/verify-screens
-            MONO_CAPTURE_DIR=build/verify-screens xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' build/ci/tests/editor_test "${modules[@]}"
+            MONO_CAPTURE_DIR=build/verify-screens MONO_TEST_DIALOGS=1 xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' dbus-run-session -- build/ci/tests/editor_test "${modules[@]}"
             cmp build/verify-screens/clap-125.png build/verify-screens/vst3-125.png
             cmp build/verify-screens/clap-125-compact.png build/verify-screens/vst3-125-compact.png
           elif [[ "$RUNNER_OS" == Windows ]]; then
             mkdir -p build/verify-screens
-            MONO_CAPTURE_DIR=build/verify-screens build/ci/tests/editor_test "${modules[@]}"
+            MONO_CAPTURE_DIR=build/verify-screens MONO_TEST_DIALOGS=1 build/ci/tests/editor_test "${modules[@]}"
             build/ci/tests/win_display_test build/verify-screens/{clap,vst3}-125.bmp
             python -c 'import filecmp, sys; sys.exit(not filecmp.cmp(*sys.argv[1:], shallow=False))' \
               build/verify-screens/{clap,vst3}-125-compact.bmp
@@ -159,7 +159,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev fonts-dejavu-core xvfb xauth
+          sudo apt-get install -y --no-install-recommends libx11-dev libcairo2-dev libsystemd-dev fonts-dejavu-core xvfb xauth
           cmake -S . -B build/san -DMONO_SANITIZE=ON -DCMAKE_C_COMPILER=clang
           cmake --build build/san --parallel 3
           xvfb-run -a -s '-screen 0 3200x1400x24 -noreset' ctest --test-dir build/san --output-on-failure --parallel 2
