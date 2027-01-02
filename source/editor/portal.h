@@ -88,6 +88,15 @@ static int portalOwner(sd_bus_message *m, void *data, sd_bus_error *error) {
    return 0;
 }
 static void pickerDismiss(FilePicker *q) {
+   /* Close can overtake OpenFile on a running portal. Give it a bounded
+    * chance to export the object on this private connection. Never pump
+    * the host loop here or wait for a user's response. */
+   const double deadline = seconds() + 0.075;
+   while (q->status == PICK_WAIT && !q->pending && !*q->handle) {
+      int r = sd_bus_process(q->bus,NULL);
+      double left = deadline - seconds();
+      if (r < 0 || left <= 0 || (!r && sd_bus_wait(q->bus,(uint64_t)(left * 1e6)) <= 0)) break;
+   }
    /* If the host removes the view before the method reply, the request
     * can still be open. The portal defines its path from our bus name
     * and handle_token. Never wait for the connection on teardown. */
@@ -98,13 +107,25 @@ static void pickerDismiss(FilePicker *q) {
       if (n < 0 || (size_t)n >= sizeof q->handle) *q->handle = 0;
       for (char *s = q->handle; *s; ++s) if (*s == '.') *s = '_';
    }
-   if (q->status == PICK_WAIT && *q->handle) {
+   /* The desktop can return the handle before its chooser backend has
+    * registered it. Retry only that race within the same teardown limit. */
+   for (int i = 0; i < 16 && q->status == PICK_WAIT && *q->handle; ++i) {
       sd_bus_message *m = NULL;
-      if (sd_bus_message_new_method_call(q->bus,&m,PORTAL,q->handle,REQUEST,"Close") >= 0) {
+      if (sd_bus_message_new_method_call(q->bus,&m,PORTAL,q->handle,REQUEST,"Close") < 0) break;
+      double left = deadline - seconds();
+      if (left < 0.001) {
          sd_bus_message_set_expect_reply(m,0);
          sd_bus_send(q->bus,m,NULL);
+         sd_bus_message_unref(m);
+         break;
       }
+      sd_bus_error error = SD_BUS_ERROR_NULL;
+      sd_bus_call(q->bus,m,(uint64_t)(left * 1e6),&error,NULL);
       sd_bus_message_unref(m);
+      bool retry = sd_bus_error_has_name(&error,SD_BUS_ERROR_UNKNOWN_METHOD) ||
+                   sd_bus_error_has_name(&error,SD_BUS_ERROR_UNKNOWN_OBJECT);
+      sd_bus_error_free(&error);
+      if (!retry || seconds() + 0.005 >= deadline || sd_bus_wait(q->bus,5000) < 0) break;
    }
    sd_bus_message_unref(q->pending);
    sd_bus_message_unref(q->early);

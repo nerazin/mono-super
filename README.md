@@ -1140,10 +1140,11 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
   interrupted edits, routing switches and a two-step lock edit with
   byte-for-byte state recall. In the Windows VST3 test under Wine,
   1.0.1 sent five parameter refreshes during that filter drag. In 1.0.2
-  the refresh waited until release.
-- The Windows system dialogs ran under Wine. Linux tests used the
-  desktop portal with its GTK backend on X11 and a separate test service
-  for checking request options and reply handling. Both formats exported
+  the refresh waited until release. In a separate VST3 test, one minute
+  of simulated playback after release produced no further edits.
+- The Windows system dialogs ran on a Windows runner and under Wine.
+  Linux tests used the GTK and KDE desktop portal backends on X11 and
+  a separate service to check options and reply handling. Both formats exported
   and reimported a kit using a Unicode filename, cancelled selections,
   loaded a waveform and exported individual and bulk data.
 - The tests selected all seven effects using both the machine name and

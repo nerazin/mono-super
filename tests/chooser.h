@@ -2,6 +2,28 @@
  * desktop. No real user's files, keystrokes or dialog automation hooks.
  * SPDX-License-Identifier: GPL-3.0-only */
 #ifdef _WIN32
+#include <shellapi.h>
+/* The system chooser can create shell folders in the disposable
+ * USERPROFILE/APPDATA. Check for stray exports before removing those. */
+static bool clean_chooser_profile(void) {
+   if (clean_settings()) return true;
+   if (!getenv("MONO_TEST_DIALOGS")) return false;
+   char mask[MAX_PATH+4], profile[MAX_PATH+2] = {0};
+   snprintf(mask,sizeof mask,"%s\\*",test_home);
+   WIN32_FIND_DATAA item;
+   HANDLE search = FindFirstFileA(mask,&item);
+   if (search == INVALID_HANDLE_VALUE) return false;
+   bool ok = true;
+   do {
+      if (item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ||
+          (!(item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && strcasecmp(item.cFileName,"desktop.ini"))) ok = false;
+   } while (FindNextFileA(search,&item));
+   FindClose(search);
+   if (!ok || strlen(test_home) >= MAX_PATH) return false;
+   strcpy(profile,test_home);  /* double NUL for the shell */
+   SHFILEOPSTRUCTA op = {.wFunc=FO_DELETE,.pFrom=profile,.fFlags=FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI};
+   return !SHFileOperationA(&op) && !op.fAnyOperationsAborted && GetFileAttributesA(profile) == INVALID_FILE_ATTRIBUTES;
+}
 static BOOL CALLBACK dialog_window(HWND w, LPARAM arg) {
    DWORD pid = 0;
    WCHAR cls[64];

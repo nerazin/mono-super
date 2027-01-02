@@ -735,7 +735,11 @@ int editor_test(int argc, char **argv) {
 #ifdef __linux__
    sd_bus_close_unref(desktop);
 #endif
+#ifdef _WIN32
+   CHECK(clean_chooser_profile(),"clean editor settings and shell folders");
+#else
    CHECK(clean_settings(),"clean editor settings");
+#endif
    puts("PASS native CLAP and VST3 views, host gestures, edits, resizing and reattachment");
    return 0;
 }
