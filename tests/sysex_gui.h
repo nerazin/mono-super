@@ -211,11 +211,6 @@ static void testLibrary(const clap_plugin_factory_t *f, const char *home) {
    closeSuper(g);
 }
 
-static NSMenuItem *sxChoice(NSMenu *menu, int kit) {
-   for (NSMenuItem *item in menu.itemArray)
-      if (item.action && item.tag == kit) return item;
-   return nil;
-}
 static void sxFrame(int k) { right(774 + 28*(k%16), 61 + 22*(k/16)); }
 static void sxPlay(int k) {
    click(774 + 28*(k%16), 61 + 22*(k/16));
@@ -233,35 +228,36 @@ static void testLinks(const clap_plugin_factory_t *f) {
    setp(P_LEVEL, 112);
    sxReceive(sxPattern(16, 5, 58));    /* B01 has an unresolved link */
    NSData *before = saveSuper();
-   __block NSMenu *shown = nil;
-   Method menu = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
-   IMP wasMenu = method_setImplementation(menu, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *item, NSPoint o, NSView *v) {
-      (void)item; (void)o; (void)v;
-      shown = m;
-      return YES;
-   }));
    __block int answer = 0;
    __block NSData *recalled = nil;
-   Method ask = class_getInstanceMethod(NSAlert.class, @selector(runModal));
-   IMP wasAsk = method_setImplementation(ask, imp_implementationWithBlock(^NSModalResponse(NSAlert *alert) {
-      CHECK([alert.messageText containsString:@"H16"] && [alert.buttons[0].title isEqual:@"Save and Link"], "wrong target");
-      NSTextField *field = (NSTextField *)alert.accessoryView;
-      if (answer < 0) { restoreSuper(recalled); return NSAlertFirstButtonReturn; }
-      field.integerValue = answer;
-      return answer == 0 ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
-   }));
-   NSMenu *(^choices)(int) = ^NSMenu *(int pattern) {
-      shown = nil;
+   void (^openGrid)(int) = ^(int pattern) {
       click(950,245);
-      CHECK(shown && sxChoice(shown,-1) && [sxChoice(shown,-1).representedObject intValue] == pattern,
-            "wrong frame %d or missing link menu", pattern);
-      return shown;
+      CHECK(kitGridView() && kitProperty(@"pattern") == pattern, "wrong kit grid target %d",pattern);
+   };
+   int (^link)(int) = ^int(int pattern) {
+      openGrid(pattern);
+      int n = kitProperty(@"linked");
+      CHECK(!editorKey(53,0) && !kitGridView(),"Esc should return to patterns");
+      return n;
    };
    void (^choose)(int,int) = ^(int pattern,int kit) {
-      NSMenu *m = choices(pattern);
-      NSMenuItem *item = sxChoice(m,kit);
-      CHECK(item && item.enabled && item.target == V, "kit choice %d", kit);
-      [m performActionForItemAtIndex:[m indexOfItem:item]];
+      openGrid(pattern);
+      if (kit == -1) kitClick(645,94);
+      else if (kit == -2) {
+         kitClick(430,94);
+         if (answer < 0) restoreSuper(recalled);
+         else {
+            if (answer > 0) {
+               kitType(answer);
+               CHECK(!editorKey(36,0), "Enter passed through");
+            }
+            if (!answer || answer > 128) CHECK(kitGridView() && !editorKey(53,0), "invalid or cancelled save");
+         }
+      } else {
+         kitClick(248+58*(kit%16),140+37*(kit/16));
+         CHECK(kitProperty(@"slot") == kit && kitProperty(@"available") && !editorKey(36,0), "kit choice %d",kit);
+      }
+      CHECK(!kitGridView(),"kit grid stayed open");
       sxRefresh();
    };
    click(1288,PATTERN_Y);
@@ -275,10 +271,13 @@ static void testLinks(const clap_plugin_factory_t *f) {
    pump();
    CHECK(rectHash(NSMakeRect(922,16,254,21)) == oldHeader, "hover preview stayed after exit");
    sxFrame(16);
-   NSMenuItem *missing = sxChoice(choices(16),5);
-   CHECK(missing && !missing.enabled && missing.state && [missing.title containsString:@"missing"], "missing kit not marked");
+   openGrid(16);
+   CHECK(kitProperty(@"linked") == 5 && kitProperty(@"slot") == 5 && !kitProperty(@"available") &&
+         !editorKey(36,0) && kitGridView() && !editorKey(53,0), "missing kit allowed");
    sxFrame(0);
-   CHECK(sxChoice(choices(0),-1).state && !sxChoice(shown,5) && [sxChoice(shown,127).title containsString:@"playing"], "stored kit list");
+   openGrid(0);
+   CHECK(kitProperty(@"linked") == -1 && kitProperty(@"slot") == 127 && kitProperty(@"available") &&
+         !editorKey(53,0), "playing kit in unlinked pattern");
    undoSteps = 0;
    choose(0,0);
    choose(0,0);
@@ -288,29 +287,29 @@ static void testLinks(const clap_plugin_factory_t *f) {
    process(NULL, 0, false);
    CHECK(val(P_LEVEL) == 112, "assigning the playing pattern before processing dropped edits");
    restoreSuper(before);
-   CHECK(sxChoice(choices(0),-1).state && val(P_LEVEL) == 112, "link undo");
+   CHECK(link(0) == -1 && val(P_LEVEL) == 112, "link undo");
    restoreSuper(linked);
-   CHECK(sxChoice(choices(0),0).state && val(P_LEVEL) == 112, "link redo");
+   CHECK(link(0) == 0 && val(P_LEVEL) == 112, "link redo");
    /* Copy A01 with only a link. The hardware file of B01 should name
     * its new kit. The previous missing link must be gone. */
    click(777,245);
    sxFrame(16);
    click(811,245);
-   CHECK(sxChoice(choices(16),0).state && !sxChoice(shown,5), "paste did not carry link");
+   CHECK(link(16) == 0, "paste did not carry link");
    sxPlay(16);
-   CHECK(val(P_LEVEL) == 22 && sxChoice(choices(16),0).state, "linked playback");
+   CHECK(val(P_LEVEL) == 22 && link(16) == 0, "linked playback");
    uint8_t b[MX_PATTERN_SIZE];
    NSUInteger at = 0;
    bulkRead([V valueForKey:@"patternSysex"], &at, MX_PATTERN, 16, b);
    CHECK(b[XP_KIT] == 0, "kit absent from pattern export");
    choose(16,127);
    click(845,245);
-   CHECK(sxChoice(choices(16),127).state && val(P_LEVEL) == 22, "clear discarded the link or changed the sound");
+   CHECK(link(16) == 127 && val(P_LEVEL) == 22, "clear discarded the link or changed the sound");
    sxPlay(0);
    sxPlay(16);
    CHECK(val(P_LEVEL) == 79, "next selection at kit 128");
    choose(16,-1);
-   CHECK(!strcmp(undoName,"Unlink Pattern Kit") && sxChoice(choices(16),-1).state, "unlink");
+   CHECK(!strcmp(undoName,"Unlink Pattern Kit") && link(16) == -1, "unlink");
    sxPlay(0);
    sxPlay(16);
    CHECK(val(P_LEVEL) == 22, "unlinked pattern changed the kit");
@@ -321,11 +320,11 @@ static void testLinks(const clap_plugin_factory_t *f) {
    click(777,245);
    sxFrame(16);
    click(811,245);
-   CHECK(sxChoice(choices(16),-1).state && atomic_load(&ui_of()->pat[16].pitch[0]) == 43, "per-track paste");
+   CHECK(link(16) == -1 && atomic_load(&ui_of()->pat[16].pitch[0]) == 43, "per-track paste");
    setp(OWN+SU_PAT_LINK,1);
    sxFrame(17);
    click(811,245);
-   CHECK(sxChoice(choices(17),-1).state && atomic_load(&ui_of()->pat[17].pitch[0]) == 43, "stale whole-pattern paste");
+   CHECK(link(17) == -1 && atomic_load(&ui_of()->pat[17].pitch[0]) == 43, "stale whole-pattern paste");
    setp(OWN+SU_PAT_LINK,0);
    setp(OWN+SU_EDIT,1);
    sxRefresh();
@@ -346,20 +345,18 @@ static void testLinks(const clap_plugin_factory_t *f) {
    CHECK(!undoSteps && [working isEqual:saveSuper()], "cancel or invalid save mutated memory");
    answer = 64;
    choose(127,-2);
-   CHECK(undoSteps == 1 && !strcmp(undoName,"Save Kit and Link Pattern") && sxChoice(choices(127),63).state, "save and link");
+   CHECK(undoSteps == 1 && !strcmp(undoName,"Save Kit and Link Pattern") && link(127) == 63, "save and link");
    NSData *saved = saveSuper();
    restoreSuper(working);
-   CHECK(!sxChoice(choices(127),63), "save and link undo");
+   CHECK(link(127) != 63, "save and link undo");
    restoreSuper(saved);
-   CHECK(sxChoice(choices(127),63).state && sxKit(@"loadKitNumber:",64) && val(P_LEVEL) == 95, "save and link redo");
+   CHECK(link(127) == 63 && sxKit(@"loadKitNumber:",64) && val(P_LEVEL) == 95, "save and link redo");
    sxRefresh();
    answer = -1;
    choose(127,-2);
    CHECK([working isEqual:saveSuper()], "stale save dialog replaced recalled state");
    P->stop_processing(P);
    P->deactivate(P);
-   method_setImplementation(ask, wasAsk);
-   method_setImplementation(menu, wasMenu);
    closeSuper(g);
 }
 

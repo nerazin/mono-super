@@ -13,3 +13,8 @@ int child_count(void);
 void parent_size(int w, int h);
 bool child_size(int w, int h);
 #endif
+#ifdef _WIN32
+void *child_window(void);
+void child_wheel(int x, int y, int delta, bool fine);
+void child_double_click(int x, int y);
+#endif

@@ -349,6 +349,9 @@ static void ui_clearLocks(View *view) {
    mt_ui_pattern_changed(view->p, "Clear Locks");
 }
 static void ui_setKeys(View *view, bool on) {
+#ifdef MT_DIAGNOSTICS
+   if (view->diag && on != view->keys) ++view->diag->ui.captures;
+#endif
    view->keys = on;
    atomic_store_explicit(&view->ui->learn_input, !on && view->visible, memory_order_relaxed);
 
@@ -804,12 +807,12 @@ static void ui_scrollWheel(View *view, UiEvent e) {
    const bool lockEdit = ui_held(view) && ident < UI_LOCKS;
    if (view->scrollId != ident || view->scrollTarget != target) {       /* one scroll is one gesture, ended in tick: after a pause */
       ui_endScroll(view);
-      view->scrollId = ident;
-      view->scrollTarget = target;
       view->scrollIsLock = lockEdit;
       view->scrollRec = ui_turns(view, ident);
       view->switchTravel = 0;
       view->scrollValue = view->c[i].kind == C_FADER ? ui_levelOf(view, &view->c[i]) : view->scrollRec ? ui_take(view, ident) : ui_shown(view, ident);
+      view->scrollId = ident;
+      view->scrollTarget = target;
       if (lockEdit) mt_ui_change_begin(view->p);   /* ended by endScroll */
       else if (!view->scrollRec) mt_ui_begin(target, ident);
    }
@@ -852,7 +855,7 @@ static void ui_keyDown(View *view, UiEvent e) {
       return;
    }
    const int k = e.modifierFlags & mods ? -1 : ui_padForKey(view, e);
-   if (k < 0) { return; }   /* every other key stays the host's */
+   if (k < 0) return;       /* no pad action for this key */
    if (e.isARepeat) return;
    if (k < UI_PAGE) {
       view->heldKey |= 1u << k;

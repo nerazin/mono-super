@@ -4,7 +4,8 @@ static void drawPanel(View *v) {
    d->count = 0;
    switch (d->mode) {
    case D_MENU: case D_KIT: case D_TRACK: case D_BEND: drawPopup(v); break;
-   case D_SLOTS: case D_DEST: case D_BULK: drawGrid(v); break;
+   case D_SLOTS: kitDraw(v->canvas,&d->kits,v->p); break;
+   case D_DEST: case D_BULK: drawGrid(v); break;
    case D_WAVES: case D_WAVE_SOURCE: drawWaves(v); break;
    case D_FILES: drawFiles(v); break;
    case D_IMPORT: drawPlan(v); break;
@@ -197,20 +198,6 @@ static void applyDialog(View *v, bool confirmed) {
       if (b->automatic) previewWave(v,true);
       return;
    }
-   case D_SLOTS: {
-      const int slot = d->slot, op = d->operation;
-      if (!confirmed && op != K_LINK && op != K_LOAD && mt_ui_kit_info(v->p,slot,NULL)) {
-         confirm(v,A_APPLY,0,op == K_EMPTY ? "Clear this saved kit? The playing sound stays." :
-                 "Replace this saved kit for every pattern that uses it?");
-         return;
-      }
-      bool ok = op == K_LOAD ? mt_ui_kit_load(v->p,slot) : op == K_SAVE ? mt_ui_kit_save(v->p,slot) :
-                op == K_EMPTY ? mt_ui_kit_clear(v->p,slot) : op == K_LINK ? mt_ui_link_kit(v->p,d->pattern,slot) :
-                mt_ui_save_link(v->p,d->pattern,slot);
-      if (ok) { v->hasAt = 0; ui_closePanel(v); }
-      else notice(v,"The selected kit slot is unavailable.");
-      return;
-   }
    }
 }
 static void cancelPanel(View *v) {
@@ -278,13 +265,19 @@ static void panelAction(View *v, int action, int arg, bool twice) {
       if (arg%3 == 2) mt_ui_track_clear(v->p,d->track,arg/3);
       ui_closePanel(v);
       return;
-   case A_KIT:
-      switchPanel(v,D_SLOTS);
-      d->operation = arg;
-      d->slot = mt_ui_kit(v->p);
+#ifdef MT_DIAGNOSTICS
+   case A_LOG:
+      ui_closePanel(v);
+      if (!mt_diag_folder(v)) message(v,"Could not open the log folder. Check the 8 MB limit or write permission.");
       return;
-   case A_LINK_SAVE: d->operation = arg ? K_SAVE_LINK : K_LINK; return;
-   case A_UNLINK: mt_ui_link_kit(v->p,d->pattern,-1); v->hasAt = 0; ui_closePanel(v); return;
+#endif
+   case A_KIT:
+#ifdef MT_DIAGNOSTICS
+      if (v->diag) ++v->diag->ui.grid;
+#endif
+      switchPanel(v,D_SLOTS);
+      d->kits = kitGrid(v->p,arg,-1);
+      return;
    case A_SLOT:
       if (d->mode == D_BULK) {
          if (!d->range) { d->first = arg; if (arg > d->last) d->last = arg; }

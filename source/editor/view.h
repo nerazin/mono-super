@@ -43,6 +43,7 @@ static const double kSettingsPause = 0.5; /* seconds between looks at the settin
 enum { BG = 0x141518, PANEL = 0x1d1f24, LINE = 0x31343c, LABEL = 0xd5d8df, MUTED = 0x858a96, VALUE = 0xeef1f6,
                   LOCK = 0xffb020, MOD = 0xb18cff, TRIG = 0xff453a, TRIGLESS = 0x32d74b, NOTE_OFF = 0xffd60a, NOTE = 0x4cc9ff, DARK = 0x101114,
                   ROUTE = 0xff94c7, FAST = 0xff5fa2, PLUME = 0x8fd3ff };   /* an LFO too quick for its graph's dot to follow; the dot's plume */
+#include "dialog.h"
 static const double kListRow = 18, kResetTrackWidth = 94;
 /* The pin's handle in an LFO tab's top-left corner, and where PTCH, which has no knob, can be
  * dropped: beside the tabs, there only during a drag. */
@@ -155,9 +156,31 @@ typedef struct View {
 
    Canvas *canvas;
    Platform *platform;
+#ifdef _WIN32
+   unsigned animate;
+   bool deferMotion;
+#endif
+#ifdef MT_DIAGNOSTICS
+   MtDiagnostics *diag;
+#endif
    Panel panel;
-   uint32_t width, height;
+   uint32_t width, height, proposalW, proposalH;
+   int edge;
+   double proposedAt;
    bool visible, focused, dirty, field, fieldInitial, selected, invalid;
    char typed[CLAP_NAME_SIZE], initial[CLAP_NAME_SIZE];
    Rect fieldBox;
 } View;
+#ifdef _WIN32
+/* Combine adjacent tabs and page buttons whose outlines can overlap at
+ * fractional scale. Each meter and each pad has its own area. */
+enum { MOTION_COUNT = 2 + SU_TRACKS + UI_PAGE };
+_Static_assert(MOTION_COUNT <= 32, "animation mask");
+static int motionPart(const Ctl *c) {
+   if (c->kind == C_TAB) return 0;
+   if (c->kind == C_PAGE) return 1;
+   if (c->kind == C_METER) return 2+c->id;
+   if (c->kind == C_PAD) return 2+SU_TRACKS+c->id;
+   return -1;
+}
+#endif

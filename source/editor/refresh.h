@@ -342,6 +342,13 @@ static void ui_tick(View *view) {
       const uint64_t s = ui_signature(view, &view->c[i]);
       if (s != view->sig[i]) {
          view->sig[i] = s;
+#ifdef _WIN32
+         int k = motionPart(&view->c[i]);
+         if (k >= 0) {
+            view->animate |= 1u << k;
+            continue;
+         }
+#endif
          view->dirty = true;
       }
    }

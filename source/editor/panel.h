@@ -13,7 +13,9 @@ static int ui_paramOf(View *view, const Ctl *c) {
 static const clap_plugin_t * ui_targetOf(View *view, const Ctl *c) { return c->kind == C_FADER || c->kind == C_METER ? mt_ui_channel(view->p, c->id) : view->p; }
 static double ui_levelOf(View *view, const Ctl *c) {
    double v = 0;
-   view->params->get_value(ui_targetOf(view, c), P_LEVEL, &v);
+   const clap_plugin_t *target = ui_targetOf(view,c);
+   if (view->scrollId == P_LEVEL && view->scrollTarget == target) return view->scrollValue;
+   view->params->get_value(target,P_LEVEL,&v);
    return v;
 }
 static double ui_base(View *view, int ident) { double v = 0; view->params->get_value(view->p, (clap_id)ident, &v); return v; }
@@ -52,7 +54,10 @@ static double ui_mod(View *view, int ident) { return ident <= P_LEVEL ? atomic_l
 static double ui_shown(View *view, int ident) {
    if (ui_turning(view, ident)) return ui_clampTo(view, ident, ident == view->dragId ? view->dragValue : view->scrollValue);   /* the float is only the drag's memory: a stepped knob shows its step */
    const int lock = ui_heldLock(view, ident);
-   return lock >= 0 ? lock : ui_base(view, ident);
+   if (lock >= 0) return lock;
+   if (view->scrollId == ident && view->scrollTarget == view->p && !view->scrollIsLock)
+      return ui_clampTo(view,ident,view->scrollValue);
+   return ui_base(view,ident);
 }
 static double ui_clampTo(View *view, int ident, double v) {
    const clap_param_info_t *i = &view->info[ident];
@@ -100,7 +105,9 @@ static void ui_drawAll(View *view) {
    Canvas *g = view->canvas;
    setInk(view->canvas, C(BG, 1));
    paintRect(view->canvas, rect(0, 0, MT_GUI_W, MT_GUI_H));
+#ifndef _WIN32
    if (ui_focused(view)) strokeRound(view->canvas, rect(0, 0, MT_GUI_W, MT_GUI_H), 0, 1, C(VALUE, 0.45));
+#endif
    for (int s = 0; s < 5; ++s) {
       const Rect r = rect(16 + 240 * s, 44, 228, 222);
       fillRound(view->canvas, r, 6, C(PANEL, 1));
@@ -109,7 +116,11 @@ static void ui_drawAll(View *view) {
    for (int k = 0; k < (view->track >= 0 ? 5 : 3); ++k)   /* the names over groups of buttons; LANES and SWING are Mono Super's */
       drawText(view->canvas, kNames[k].text, rect(kNames[k].x, kNames[k].y, 188, 14), 10, MEDIUM, C(MUTED, 1), LEFT);
    char about[64];
-   snprintf(about, sizeof about, "Mono Super %s (%s)", view->p->desc->version, MT_COMMIT);
+#ifdef MT_DIAGNOSTICS
+   snprintf(about, sizeof about, MT_NAME " %s build %d", MT_VERSION, MT_BUILD);
+#else
+   snprintf(about, sizeof about, MT_NAME " %s (%s)", view->p->desc->version, MT_COMMIT);
+#endif
    drawText(view->canvas, about, kVersion, 9, REGULAR, C(MUTED, 0.55), LEFT);
    if (view->track >= 0) ui_drawBand(view);
    for (int i = 0; i < view->n; ++i)
@@ -283,7 +294,9 @@ static void ui_drawHeadings(View *view, Rect w) {
 }
 static void ui_drawCtl(View *view, int i, Canvas *g) {
    const Ctl *c = &view->c[i];
-
+#ifdef _WIN32
+   if (view->deferMotion && motionPart(c) >= 0) return;
+#endif
    {
       switch (c->kind) {
       case C_TITLE: case C_MACHINE: ui_drawTitle(view, c); break;

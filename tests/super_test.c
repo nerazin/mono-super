@@ -71,7 +71,7 @@ static int64_t buf_write(const clap_ostream_t *s, const void *p, uint64_t n) {
 static int64_t buf_read(const clap_istream_t *s, void *p, uint64_t n) { Buffer *b = s->ctx; if (n > b->size - b->pos) n = b->size - b->pos; memcpy(p, b->data + b->pos, n); b->pos += n; return (int64_t)n; }
 
 static const clap_plugin_t *create(double rate) {
-   const clap_plugin_t *p = factory->create_plugin(factory, &host, "works.reconstruction.monosuper");
+   const clap_plugin_t *p = factory->create_plugin(factory, &host, MT_CLAP_ID);
    CHECK(p && p->init(p) && p->activate(p, rate, 1, 4096), "create");
    return p;
 }

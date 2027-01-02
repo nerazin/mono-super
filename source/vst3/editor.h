@@ -343,14 +343,37 @@ static Result VCALL size_set(void *self, ViewRect *r) {
    return s->gui->set_size(s->p, (uint32_t)r->right - (uint32_t)r->left, (uint32_t)r->bottom - (uint32_t)r->top) ? OK : NO;
 }
 static Result VCALL can_resize(void *self) { (void)self; return OK; }
+#ifdef _WIN32
+/* A host may consume the window message and deliver the key solely via
+ * IPlugView. Resolve the current child on each call after track changes. */
+static void *current_view(Editor *e) {
+   return e->attached && e->s->p ? mt_vst3_window(e->s->p) : NULL;
+}
+static Result VCALL focus_view(void *self, VBool state) {
+   mt_gui_host_focus(current_view(self),state != 0);
+   return OK;
+}
+static Result VCALL wheel(void *self, float distance) {
+   return mt_gui_host_wheel(current_view(self),distance) ? OK : NO;
+}
+static Result VCALL view_down(void *self, TChar k, int16_t code, int16_t mods) {
+   return mt_gui_host_key(current_view(self),true,k,code,mods) ? OK : NO;
+}
+static Result VCALL view_up(void *self, TChar k, int16_t code, int16_t mods) {
+   return mt_gui_host_key(current_view(self),false,k,code,mods) ? OK : NO;
+}
+#else
 static Result VCALL focus_view(void *self, VBool state) { (void)self; (void)state; return OK; }
 static Result VCALL wheel(void *self, float distance) { (void)self; (void)distance; return NO; }
 static Result VCALL view_key(void *self, TChar k, int16_t code, int16_t mods) {
    (void)self; (void)k; (void)code; (void)mods;
    return NO; /* native editor handles keys while focused */
 }
+#define view_down view_key
+#define view_up view_key
+#endif
 static IPlugView *VCALL create_view(void *self, const char *name) {
-   static Steinberg_IPlugViewVtbl vt = {view_query, view_retain, view_drop, platform, attach, detach, wheel, view_key, view_key,
+   static Steinberg_IPlugViewVtbl vt = {view_query, view_retain, view_drop, platform, attach, detach, wheel, view_down, view_up,
                                          size_get, size_set, focus_view, frame_set, can_resize, size_check};
    Instrument *s = CONTROLLER(self);
    if (!s->p || s->editor || !name || strcmp(name, "editor")) return NULL;

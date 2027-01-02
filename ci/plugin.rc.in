@@ -10,11 +10,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "Independent DSP"
-      VALUE "FileDescription", "Mono Super @format@"
+      VALUE "FileDescription", "@product@ @format@"
       VALUE "FileVersion", "@PROJECT_VERSION@"
-      VALUE "InternalName", "Mono Super"
-      VALUE "OriginalFilename", "Mono Super.@format@"
-      VALUE "ProductName", "Mono Super"
+      VALUE "InternalName", "@product@"
+      VALUE "OriginalFilename", "@product@.@format@"
+      VALUE "ProductName", "@product@"
       VALUE "ProductVersion", "@PROJECT_VERSION@"
     END
   END

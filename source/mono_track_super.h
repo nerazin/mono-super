@@ -90,6 +90,9 @@ typedef struct {
    _Atomic uint64_t value[SU_PARAMS];
    _Atomic uint64_t env[5];          /* six kit bytes each for MULTI ENV's ADSR and transpose PORT */
    _Atomic uint8_t own_flag[SU_PARAMS];   /* the editor's moves of SUPER's own parameters, as a track's ui_flag */
+#ifdef MT_VST3
+   double outgoing[SU_PARAMS];       /* editor and main-thread dispatcher */
+#endif
    _Atomic bool own_any;              /* one of them is set */
    bool own_open[SU_PARAMS];          /* its gesture is open at the host (the thread that flushes) */
    _Atomic int8_t scene[UI_PATTERNS][SU_SCENE];   /* each pattern's TRANSPOSE settings and swing amount, as the unit keeps them in the pattern */
@@ -225,7 +228,20 @@ typedef struct {
    _Atomic bool wave_busy, wave_pending;
    MtWaveBrowser browser;    /* transient selection, never in the saved bank */
    SuPreview preview;
+#ifdef MT_DIAGNOSTICS
+   MtDiagnostics diag;
+#endif
 } Super;
+#ifdef MT_DIAGNOSTICS
+#include "mono_timing.h"
+MtDiagnostics *mt_diag_track(const clap_plugin_t *track) {
+   Super *u = ((Plugin *)track->plugin_data)->super;
+   return u ? &u->diag : NULL;
+}
+MtDiagnostics *mt_diag_instrument(const clap_plugin_t *instrument) {
+   return &((Super *)instrument->plugin_data)->diag;
+}
+#endif
 
 /* Only the controls and allocator change owners. Keep the CPU and DSP state,
  * including the delay, on the same six physical tracks throughout playback. */
@@ -1621,7 +1637,12 @@ static void su_ui_flush(Super *u, const clap_output_events_t *out) {
             bool ok = true;
             if (!controls->own_open[k]) controls->own_open[k] = ok = push_gesture(out, CLAP_EVENT_PARAM_GESTURE_BEGIN, (int)id);
             if (ok && (f & UI_DIRTY)) {
-               const clap_event_param_value_t e = {{sizeof e, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, id, NULL, -1, -1, -1, -1, su_at(u, slot, k)};
+#ifdef MT_VST3
+               const double edit = controls->outgoing[k];
+#else
+               const double edit = su_at(u,slot,k);
+#endif
+               const clap_event_param_value_t e = {{sizeof e, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, id, NULL, -1, -1, -1, -1, edit};
                ok = out->try_push(out, &e.header);
             }
             if (ok && !(f & UI_WANT) && (ok = push_gesture(out, CLAP_EVENT_PARAM_GESTURE_END, (int)id))) controls->own_open[k] = false;
@@ -1701,6 +1722,9 @@ static void su_destroy(const clap_plugin_t *p) {
    /* A strip gesture can still belong to any of the other five tracks. */
    if (u->gui) gui_destroy(&u->track[u->shown]->plugin);
 #endif
+#ifdef MT_DIAGNOSTICS
+   mt_diag_stop(&u->diag);
+#endif
    for (int t = 0; t < SU_TRACKS; ++t) plug_destroy(&u->track[t]->plugin);
    su_free(u);
    for (int k = 0; k < UI_PATTERNS; ++k) free(u->pat_raw[k]);
@@ -1750,6 +1774,9 @@ static void su_deactivate(const clap_plugin_t *p) {
    Super *u = p->plugin_data;
    su_preview_reset(&u->preview);
    atomic_store(&u->preview.request, 0);
+#ifdef MT_DIAGNOSTICS
+   mt_diag_stop(&u->diag);
+#endif
    su_free(u);
    u->active = false;
 }
@@ -2220,6 +2247,10 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       const clap_audio_buffer_t *o = &pr->audio_outputs[b];
       if (o->channel_count < 2 || (!o->data32 && !o->data64)) return CLAP_PROCESS_ERROR;
    }
+#ifdef MT_DIAGNOSTICS
+   unsigned logging = atomic_load_explicit(&u->diag.state,memory_order_acquire);
+   uint64_t start = logging ? mt_diag_clock() : 0;
+#endif
    su_wave_sync(u);
    su_preview_command(u);
    su_poly_sync(u);
@@ -2349,6 +2380,10 @@ static clap_process_status su_process(const clap_plugin_t *p, const clap_process
       atomic_store_explicit(&u->sx_out_size, 0, memory_order_release);
    }
    for (uint32_t b = 0; b < pr->audio_outputs_count; ++b) pr->audio_outputs[b].constant_mask = 0;
+#ifdef MT_DIAGNOSTICS
+   if (logging) mt_timing_block(&u->diag,pr,logging,start,u->track[0]->rate,count,run.playing,
+                                atomic_load_explicit(&u->preview.offline,memory_order_relaxed));
+#endif
    return CLAP_PROCESS_CONTINUE;
 }
 
@@ -3346,6 +3381,12 @@ static const clap_plugin_latency_t su_latency = {su_latency_get};
 
 #ifndef MT_CHECK
 static const clap_plugin_t *su_shown(const clap_plugin_t *p) { const Super *u = p->plugin_data; return &u->track[u->shown]->plugin; }
+#if defined(_WIN32) && defined(MT_VST3)
+void *mt_vst3_window(const clap_plugin_t *instrument) {
+   const Super *u = instrument->plugin_data;
+   return u->gui && !u->hidden ? u->track[u->shown]->gui : NULL;
+}
+#endif
 static bool su_gui_create(const clap_plugin_t *p, const char *api, bool floating) {
    Super *u = p->plugin_data;
    if (u->gui) return false;
@@ -3518,6 +3559,9 @@ void mt_ui_own_set(const clap_plugin_t *p, int k, int v) {
    Super *u = s->super;
    if (!u || k < 0 || k >= SU_PARAMS) return;
    if (k % SU_PER == SU_MACHINE && k < SU_ROUTING) return;   /* a machine is mt_ui_set_machine's */
+#ifdef MT_VST3
+   u->controls[su_slot(u)].outgoing[k] = clamp(v,0,su_hi(k));
+#endif
    su_set(u, k, v);
    su_own_flag(s, k, UI_DIRTY, 0);
 }
@@ -3997,6 +4041,21 @@ static void su_show(Super *u, int t) {
    Plugin *old = u->track[u->shown], *s = u->track[t];
    u->shown = t;
    if (!u->gui) return;
+#ifdef _WIN32
+   /* Some hosts bind keyboard forwarding to the child they attached.
+    * Destroying that child also discards its last presented frame. */
+   if (old != s) {
+      s->gui = old->gui;
+      s->gui_parented = old->gui_parented;
+      s->gui_opened = true;
+      s->gui_w = old->gui_w;
+      s->gui_h = old->gui_h;
+      s->gui_scale = old->gui_scale;
+      s->host_scale = old->host_scale;
+      gui_unbind(old);
+   }
+   mt_gui_rebind(s->gui,&s->plugin,&s->ui);
+#else
    const uint32_t w = old->gui_w, h = old->gui_h;
    const double scale = old->gui_scale;
    const bool host_scale = old->host_scale;
@@ -4014,6 +4073,7 @@ static void su_show(Super *u, int t) {
    if (u->hidden) mt_gui_hide(s->gui);
 #if !defined(__APPLE__)
    else if (u->parent) mt_gui_show(s->gui);
+#endif
 #endif
 }
 #endif
@@ -4080,7 +4140,7 @@ static const void *su_extension(const clap_plugin_t *p, const char *id) {
 }
 
 static const char *const su_features[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, CLAP_PLUGIN_FEATURE_STEREO, NULL};
-static const clap_plugin_descriptor_t su_descriptor = { .clap_version = CLAP_VERSION_INIT, .id = "works.reconstruction.monosuper",
+static const clap_plugin_descriptor_t su_descriptor = { .clap_version = CLAP_VERSION_INIT, .id = MT_CLAP_ID,
    .name = MT_NAME, .vendor = MT_VENDOR, .url = MT_REPO, .manual_url = MT_REPO "#readme", .support_url = MT_REPO "/issues", .version = MT_VERSION,
    .description = "Six Monomachine tracks on its two DSP kernels, with NEIBOR, the mix buses, AB=MIX and 6xMONO, ported from its code",
    .features = su_features };
@@ -4089,6 +4149,10 @@ static Plugin *plugin_new(const clap_host_t *host, int m);
 static const clap_plugin_t *su_new(const clap_host_t *host) {
    Super *u = calloc(1, sizeof *u);
    if (!u) return NULL;
+#ifdef MT_DIAGNOSTICS
+   mt_diag_init(&u->diag);
+   mt_diag_host(&u->diag,host ? host->name : NULL);
+#endif
    u->host = host;
    u->browser = (MtWaveBrowser){.slot = -1, .octave = 4};
    u->grid_cursor = -1;

@@ -42,6 +42,16 @@ static Result VCALL initialize(void *self, FUnknown *context) {
       s->input = s->output[0] = s->notes = s->replies = true;
       s->output[1] = s->output[2] = false;
       if (s->gui && s->state && s->params && index_controls(s)) {
+#ifdef MT_DIAGNOSTICS
+         Steinberg_Vst_IHostApplication *app = NULL;
+         if (context && !context->lpVtbl->queryInterface(context,Steinberg_Vst_IHostApplication_iid,(void **)&app) && app) {
+            String128 name = {0};
+            char text[512];
+            if (!app->lpVtbl->getName(app,name) && from_utf16(text,name))
+               mt_diag_host(mt_diag_instrument(s->p),text);
+            app->lpVtbl->release(app);
+         }
+#endif
 #if defined(__linux__)
          if (!s->context && context) s->context = host_loop(context);
 #endif
@@ -126,6 +136,7 @@ static Result VCALL state_get(void *self, IBStream *stream) {
 static Result VCALL state_set(void *self, IBStream *stream) {
    Instrument *s = COMPONENT(self);
    if (!s->p || !stream) return INVALID;
+   dispatch(s);  /* finish posted editor moves before recalling a project */
    const clap_istream_t in = {stream, stream_read};
    if (!s->state->load(s->p, &in)) return NO;
    for (int i = 0; i < V_IDS; ++i) atomic_store(&s->control[i].pending, false);

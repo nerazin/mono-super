@@ -173,7 +173,7 @@ static bool preferencesPath(char *out, bool create) {
       mkdir(home,0700);
 #endif
    }
-   return joinPath(out,home,"Mono Super.settings");
+   return joinPath(out,home,MT_NAME ".settings");
 }
 void mt_gui_read_settings(void) {
    char path[PATH_CAP], line[256];

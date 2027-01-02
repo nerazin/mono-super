@@ -13,7 +13,7 @@
  *  - a modulated knob keeps its needle at the base; turning a stepped knob shows no modulation
  *  - a MIDI note draws a line under its step, which fades
  *  - each of Super's six stereo meters shows the peak of its track since the previous refresh, then falls 24 dB/s
- *  - KIT commands go through the menu and the kit number field. Cancel leaves files, project state and undo alone.
+ *  - KIT commands go through the menu and the kit grid. Cancel leaves files, project state and undo alone.
  *  - a scroll up turns clockwise and raises, natural scrolling or not, by a wheel, by fingers and as they glide
  *  - a scroll or drag belongs to the trigs held when it began: momentum after a key
  *    is released moves neither the kit value nor the lock
@@ -441,6 +441,22 @@ static NSEvent *editorKey(unsigned short code, NSEventModifierFlags flags) {
    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:W.windowNumber context:nil
                                characters:@" " charactersIgnoringModifiers:@" " isARepeat:NO keyCode:code];
    return [V performSelector:NSSelectorFromString(@"escape:") withObject:e];
+}
+static NSView *kitGridView(void) { return [V valueForKey:@"kitChooser"]; }
+static int kitProperty(NSString *name) { return [[kitGridView() valueForKey:name] intValue]; }
+static void kitClick(int x,int y) {
+   CHECK(kitGridView(), "kit grid closed");
+   [kitGridView() mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:at(x,y)
+                modifierFlags:0 timestamp:0 windowNumber:W.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+}
+static void kitType(int number) {
+   NSString *digits = @(number).stringValue;
+   for (NSUInteger i=0; i<digits.length; ++i) {
+      NSString *s = [digits substringWithRange:NSMakeRange(i,1)];
+      NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
+                      windowNumber:W.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:18];
+      CHECK(![V performSelector:NSSelectorFromString(@"escape:") withObject:e],"kit digit passed to host");
+   }
 }
 static NSEvent *pressArrow(unsigned short code) { return editorKey(code, 0); }
 static CGFloat padx(int i) { return i < 8 ? 43 + 54 * i : 505 + 54 * (i - 8); }
@@ -2859,9 +2875,9 @@ int main(int argc, char **argv) {
    if (part("kit")) {
       const clap_plugin_gui_t *g = openSuper(f);
       /* Click KIT and let AppKit send the selected item's action while its menu
-       * is open. Answer the real NSAlert without starting a modal event loop. */
+       * is open, then operate the same grid as on Windows and Linux. */
       __block NSString *selected = nil;
-      __block int slot, playing = 1, alerts;
+      __block int playing = 1, alerts;
       __block BOOL cancel;
       Method menu = class_getInstanceMethod(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:));
       IMP wasMenu = method_setImplementation(menu, imp_implementationWithBlock(^BOOL(NSMenu *m, NSMenuItem *it, NSPoint o, NSView *v) {
@@ -2880,12 +2896,7 @@ int main(int argc, char **argv) {
          ++alerts;
          CHECK(ask.buttons.count == 2 && [selected hasPrefix:ask.buttons[0].title] && [ask.buttons[1].title isEqual:@"Cancel"],
                "wrong buttons for %s", selected.UTF8String);
-         if (slot) {
-            NSTextField *field = (NSTextField *)ask.accessoryView;
-            CHECK([field isKindOfClass:NSTextField.class] && ask.window.initialFirstResponder == field && field.integerValue == playing,
-                  "%s should offer playing kit %d", selected.UTF8String, playing);
-            field.stringValue = @(slot).stringValue;
-         } else CHECK(!ask.accessoryView && [selected hasPrefix:@"Erase User Waveforms"], "unexpected alert");
+         CHECK(!ask.accessoryView && [selected hasPrefix:@"Erase User Waveforms"], "unexpected alert");
          return cancel ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
       }));
       FilePanel *open = [FilePanel new], *save = [FilePanel new];
@@ -2898,7 +2909,6 @@ int main(int argc, char **argv) {
        * must leave even an unsaved sound, the stored kits and the undo list intact. */
       void (^choose)(NSString *, int, const char *) = ^(NSString *title, int number, const char *change) {
          selected = title;
-         slot = number;
          NSData *before = saveSuper();
          const int steps = undoSteps;
          const BOOL reading = [title hasPrefix:@"Import"], writing = [title hasPrefix:@"Export"];
@@ -2908,7 +2918,27 @@ int main(int argc, char **argv) {
             save.nameFieldStringValue = nil;
             NSView *old = V;
             click(1288, 12 + 53 * 5 + 29);
-            CHECK(open.runs == reading && save.runs == writing && alerts == (!reading && !writing),
+            if (number) {
+               CHECK(kitGridView() && W.firstResponder == kitGridView() && kitProperty(@"slot") == playing-1,
+                  "%s should offer playing kit %d",title.UTF8String,playing);
+               CHECK(!editorKey(playing == 1 ? 124 : 123,0) && kitProperty(@"slot") != playing-1, "kit arrow");
+               kitType(number);
+               CHECK(kitProperty(@"slot") == number-1, "kit number %d",number);
+               if (cancel && number == 128 && [title hasPrefix:@"Save"]) shot(dir,"kit-grid");
+               const BOOL clear = [title hasPrefix:@"Clear"];
+               const BOOL confirm = clear || ([title hasPrefix:@"Save"] && kitProperty(@"available"));
+               if (confirm) {
+                  CHECK(!editorKey(36,0) && kitProperty(@"confirm") && undoSteps == steps && [before isEqual:saveSuper()],
+                        "changed before separate confirmation");
+                  if (cancel && clear) shot(dir,"kit-clear");
+                  if (cancel) CHECK(!editorKey(53,0) && kitGridView() && !kitProperty(@"confirm"), "Esc skipped cancel");
+               }
+               if (cancel) CHECK(!editorKey(53,0), "Esc passed through");
+               else if (number == 128) kitClick(1050,490);
+               else CHECK(!editorKey(76,0), "Enter passed through");
+               CHECK(!kitGridView(),"kit chooser stayed open");
+            }
+            CHECK(open.runs == reading && save.runs == writing && alerts == (!number && !reading && !writing),
                   "wrong dialog for %s", title.UTF8String);
             CHECK(V == W.contentView.subviews.firstObject && !undoOpen, "editor replaced during %s", title.UTF8String);
             if (writing) CHECK([save.nameFieldStringValue isEqual:save.URL.lastPathComponent], "filename for %s", title.UTF8String);
@@ -8363,7 +8393,15 @@ int main(int argc, char **argv) {
       keyed = YES;
       pump();
 
-      /* A is REC, by its place, with Shift too; a repeat is nothing; with Cmd, Ctrl or Option it is the host's */
+      clean();
+      const uint64_t beforeTyping = trigs();
+      press(38); press(40); press(37);   /* J K L */
+      press(6); press(7); press(8); press(9); press(11); press(45); press(46);  /* Z to M */
+      CHECK(!kw.downs && !kw.ups && !armed() && !erasing() && trigs() == beforeTyping && !undoSteps,"unused keys reached host or changed pattern");
+      send(NSEventTypeKeyDown,38,shift,NO);
+      send(NSEventTypeKeyUp,38,shift,NO);
+      CHECK(kw.downs == 1 && kw.ups == 1,"modified J claimed");
+      /* A is REC, by its place, with Shift too. Cmd, Ctrl and Option go to the host. */
       clean();
       down(A);
       CHECK(armed() && !kw.downs, "A does not arm");
@@ -8692,6 +8730,9 @@ int main(int argc, char **argv) {
 
       /* off, or with a pin on its way, or a value being typed, they are not these keys */
       click(1288, ky0);
+      clean();
+      press(38); press(40); press(37); press(6); press(46);
+      CHECK(kw.downs == 5 && kw.ups == 5,"typing keys not returned with capture off");
       clean();
       press(A); press(D); press(SPACE);
       CHECK(!armed() && kw.downs == 3 && kw.ups == 3, "with capture off: %d %d passed on", kw.downs, kw.ups);

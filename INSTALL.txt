@@ -1,4 +1,4 @@
-Mono Super 1.0.0
+Mono Super 1.0.1
 ================
 
 Choose the CLAP or VST3 download for your system. Quit your DAW, extract the
@@ -34,9 +34,11 @@ track. Play a note on MIDI channel 1. Start at a low monitoring level.
 Long delays at a falling tempo can produce sustained loud noise. Some
 Extended Ranges feedback settings can run away.
 
-For projects made with earlier CLAP versions, keep using CLAP. Save a copy
-of a project before updating. Hosts treat CLAP and VST3 as different
-instruments. A DAW cannot generally replace one with the other automatically.
+Save a copy of your project before updating. Keep using the same format as
+the original project. Mono Super 1.0.1 keeps both 1.0.0 plug-in IDs and all
+1,596 automation IDs. Hosts treat CLAP and VST3 as different instruments.
+The optional Windows "Mono Super Test" instrument has its own IDs. These
+release downloads contain the regular Mono Super and omit the test logger.
 
 Manual, verification limits, source and issue tracker
 https://github.com/nerazin/mono-super

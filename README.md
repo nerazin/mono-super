@@ -7,16 +7,37 @@ envelope, sample rate reduction, tempo-synced delay, level and three LFOs.
 Sequence up to 64 steps in each of 128 patterns. Mix to stereo or route the
 three stereo pairs separately.
 
-**[Download Mono Super 1.0.0](https://github.com/nerazin/mono-super/releases/tag/v1.0.0)** ·
-[Installation](#installation) · [Controls](#controls) ·
+**[Download Mono Super 1.0.1](https://github.com/nerazin/mono-super/releases/tag/v1.0.1)** ·
+[What's new](#whats-new-in-101) · [Installation](#installation) · [Controls](#controls) ·
 [Accuracy and limits](#accuracy) · [Build from source](#build)
 
 ![Mono Super with six track level sliders above the stereo meters and three LFO destinations](docs/screenshot.png)
 
+## What's new in 1.0.1
+
+- **Windows keyboard and focus.** Press `/` to turn capture off or back
+  on. Switching tracks or machines keeps the existing window and its last
+  image until the next repaint. A thin light outline shows when Super has
+  focus, even with capture off. On Windows and macOS, capture also keeps
+  unused typing keys such as J, K and L from playing notes in the host.
+- **Windows controls.** Drag a side to resize the editor. Fast mouse-wheel
+  turns move farther, while small touchpad movements accumulate without
+  acceleration. Small numbers are brighter and aligned to the pixel grid.
+- **Kit selection.** All three platforms share a 128-slot grid for loading,
+  saving, clearing and linking kits. Use the arrow keys or type a number,
+  then press Enter. Esc cancels.
+- **Processing.** Windows spends less time converting control values.
+  The resampler skips work on silent inputs once their filter tails end.
+  The editor can redraw moving controls without repainting the full panel.
+
+**Windows testing is still in progress.** Keyboard routing, focus after
+track changes and flicker in Ableton Live and Reason still need native
+DAW checks. See [what was tested](#accuracy) and the [release notes](docs/releases/1.0.1.md).
+
 ## Installation
 
-Choose one ZIP from the [release page](https://github.com/nerazin/mono-super/releases/tag/v1.0.0).
-**Existing Bitwig projects use CLAP.** Keep that format when upgrading.
+Choose one ZIP from the [release page](https://github.com/nerazin/mono-super/releases/tag/v1.0.1).
+**Keep the format used by your existing projects** when upgrading.
 If you're starting a new project, use either format supported by your host.
 
 Quit the DAW, extract the ZIP and copy the **whole** `Mono Super.clap` or
@@ -59,6 +80,11 @@ DirectComposition to draw at the physical resolution. If that path is
 unavailable, the editor falls back to drawing at the window's resolution.
 A DAW or remote desktop that stretches the final image can still soften it.
 On macOS, AppKit handles Retina scaling.
+
+Drag a side to set the width or the top or
+bottom to set the height. The other dimension follows the panel's aspect
+ratio when the host asks Super to constrain the size. Small Windows
+readouts use brighter text and align to the physical pixel grid.
 
 ## Choosing a format
 
@@ -114,6 +140,12 @@ instrument; Mono Track keeps its SUPER as it is. Mono Track's README describes t
 data pages. See [Precise values](#precise-values) for the readouts added here.
 
 ## Upgrading
+
+**Upgrading from 1.0.0.** Save a copy of your project and replace the
+plug-in with the same format. Both formats keep their instrument IDs,
+1,596 automation IDs, project format and reported latency. The optional
+Windows diagnostic instrument **Mono Super Test** has separate IDs.
+Public downloads contain **Mono Super** with diagnostic logging disabled.
 
 **Upgrading from 0.34.1 to 1.0.0.** Keep using CLAP for earlier projects.
 The project format, automation IDs, sound engine and reported latency at
@@ -332,10 +364,10 @@ input effects and machine changes can sound different. The plug-in also reports 
   names the framed pattern.
   - Choose a stored kit to recall the next time you select that pattern.
     Changing a link leaves the current sound and unsaved edits alone.
-  - **Save Playing Kit and Link…** stores the working sound at the chosen
+  - **SAVE PLAYING + LINK** stores the working sound at the chosen
     number and links the pattern in one undo step. Saving over a kit affects
     every pattern that uses it.
-  - **Keep Current Kit (Unlink)** removes the link. Kits and links are shared
+  - **KEEP CURRENT / UNLINK** removes the link. Kits and links are shared
     by both ranges. In PER TRACK, track 1 selects the kit for all six tracks.
     For a pattern without trigs, use **NOW** to recall the saved link.
 - **The pattern grid's CPY and PST** take the whole pattern at PATTERNS = ALL TRACKS: all six tracks' steps and
@@ -448,11 +480,33 @@ page such as `VOL`. DEST also accepts a position from 1 to 8.
 
 #### Keyboard capture
 
-Press **`/`** while Super’s window has focus, or click anywhere on the
+Tap **`/`** while Super’s window has focus, or click anywhere on the
 **KEYBOARD CAPTURE** button, including the outlined **`/`** keycap.
 A gray **ON** means capture is enabled but the keys are going elsewhere.
 **DEFAULT** sets how capture starts. The shortcut leaves text fields
 and modified keys alone.
+
+**1.0.1 on Windows and macOS.** Click in the editor first. The thin
+light outline shows that the editor has focus. It stays lit when you
+turn keyboard capture off. On Windows, Super keeps the same window
+and focus when you change tracks or machines in Super.
+
+With capture on, use **1–8** and **Q–I** for trigs and **A**, **S** and
+**D** for REC, ERASE and clearing locks. Other unmodified typing keys,
+including **J K L** and **Z X C V B N M**, stay silent. Tap **`/`**
+to give those rows back to the DAW. Tap it again to resume capture.
+Holding **`/`** changes capture only once. Space still goes to the host
+unless you are holding a trig key.
+
+On Windows the editor also accepts keys forwarded by the VST3 host.
+Super can handle only events delivered to its window or plug-in view.
+If the DAW takes a key first, try turning off its computer MIDI keyboard
+and click in Super again.
+
+**Windows scrolling in 1.0.1.** A quick run of wheel notches speeds up
+an edit. Hold **Shift** for fine adjustment. Fractional touchpad motion
+accumulates without acceleration. Small reversals as you lift your fingers
+are filtered. Step pitches still move one semitone per notch.
 
 To enter C♯ with your DAW’s computer keyboard, press **`/`**, play and
 release C♯, then press **`/`** again and tap a trig key. Super remembers the
@@ -643,9 +697,13 @@ kit memory alone.
     Kits go first in slot order, then patterns in bank and number order.
     - **Empty slots are included.** Importing the file replaces the matching slots at the destination.
       Export user DigiPRO waveforms separately.
-  - **Load Kit…** and **Save Kit As…** ask for a number, 1 to 128: a kit of the memory becomes the one being
-    played (nothing happens if nothing was put there), or the kit being played is saved there. **Clear Kit…**
-    (since 0.23.0) empties a kit of the memory, as the unit's CLEAR KIT does; the kit being played stays as it is.
+  - **Load Kit…**, **Save Kit As…** and **Clear Kit…** use the same grid on
+    macOS, Windows and Linux in 1.0.1. Blue dots mark saved kits. Click a slot,
+    type 1–128 or use the arrow keys, then press **Enter** or click the
+    action at the bottom right. Loading replaces unsaved changes to the
+    playing sound. Clearing a saved kit leaves the playing sound alone.
+    Replacing or clearing a saved kit asks for confirmation. **Esc** cancels
+    the confirmation or closes the grid. The same grid handles pattern links.
   - **[DigiPRO Manager…](#digipro-manager)** opens the 64 slots even when all of them hold factory waves.
     **Export User Waveforms as SysEx…** and **Erase User Waveforms…** work on all user slots at once.
 
@@ -1051,6 +1109,54 @@ machine follows the track's AMP envelope: once that has fallen away, the vowel d
 - The analog stages after the DACs are not modelled.
 
 ## Accuracy
+
+### 1.0.1
+
+- In a Windows VST3 test host under Wine, closing the editor's child
+  window lost focus on six of six track switches before the fix. With
+  the same window kept open, the diagnostic build passed 60 consecutive
+  switches and 12 more during playback. Pixel checks covered every edge
+  of the focus outline at six sizes, with capture on, off and after
+  losing focus.
+- The VST3 view can receive a key release with no character or key code.
+  Eight slash taps with such releases toggled capture eight times. The
+  tests also covered repeats, mixed native and forwarded events, focus
+  loss, silent keys, modified shortcuts and typing into a value field.
+  macOS AppKit tests covered the unused keys with capture on and off.
+- Both processing builds again matched all 25,344,000 Normal output words
+  each against OS 1.32B in emulation. The six tracks keep running. The
+  resampler skips the multiply and add loop only when the entire input
+  window is silent. Its output matched the full loop on 2,836,621 stereo
+  frames, including impulse tails, fractional phases and ring wraparound.
+- On macOS, 1.0.0 and 1.0.1 matched project data and 13,759,200 audio
+  samples across 68 wave projects and 12 full banks. All 256 additional
+  kit exchanges passed. CLAP and VST3 matched 42,186,240 samples across
+  the 80 projects at three rates. The project format, 1,596 parameter
+  IDs and reported latency are unchanged. The Mac checks included Intel,
+  AppKit, ASan, UBSan and clap-trap at 44.1, 48 and 96 kHz.
+- Windows x64 modules were tested under Wine with a per-monitor-aware
+  test window. Checks covered native and host-forwarded keys, focus loss,
+  track changes, edge resizing, wheel acceleration, fractional motion and
+  delayed host updates. All 42 comparisons of partial and full animation
+  redraws matched pixel for pixel at six sizes. The kit grid and Esc were
+  exercised on all three platforms, including X11 on Linux. All six CTest
+  checks passed on macOS and Linux in both Release and ASan/UBSan builds.
+- In 168 paired VST3 renders under Wine, test build 47 and published
+  Windows 1.0.0 matched output hashes and nonzero sample counts at 44.1, 48
+  and 96 kHz with 64, 128, 256 and 512 frames. At 48 kHz and 128 frames
+  with one active voice, the median of five runs went from 11.19% to 4.15%
+  of the buffer duration. This measured processing after warmup with the
+  editor closed and logging inactive. Both binaries exceeded one buffer
+  on the first cold call in Wine. At the same rates and buffer sizes,
+  audio hashes and nonzero sample counts matched in 48 comparisons of
+  builds 47 and 48 and 48 more of builds 48 and 49. Native DAW timings
+  can differ.
+- The Wine tests used bitmap drawing and a fallback font. The Windows
+  CI test uses software Direct3D and reads back the image before it
+  reaches a physical screen. **Native Windows checks in Ableton Live
+  and Reason are pending** for the focus and redraw changes. FL Studio,
+  physical touchpad feel, laptop text clarity and a physical Monomachine
+  also remain unverified for this release.
 
 ### 1.0.0
 
@@ -1742,6 +1848,29 @@ cmake --build build/ci --parallel
 
 Use `build/ci/plugins/Mono Super.clap` and `build/ci/plugins/Mono Super.vst3`.
 
+### Optional Windows diagnostics
+
+Configure a separate build directory with `-DMONO_DIAGNOSTICS=ON` to
+build **Mono Super Test**. This Windows-only instrument has its own IDs
+and preferences. Use it in a temporary project. Normal builds omit the
+logger. Opening the test editor starts a local log. Play the same passage
+with the editor open and closed, then reopen it. The top-left display
+menu's **Show Diagnostic Log Folder...** opens the containing folder.
+
+The file is `%LOCALAPPDATA%\Mono Super Test\Mono Super Test.log`, with
+`%TEMP%` as a fallback. It records processing times as a fraction of each
+buffer's duration, display and draw timings, focus and input counts.
+The log counts shortcut presses, repeats, releases, silent typing keys
+and unlabelled releases separately. It also counts track switches,
+other control refreshes, focus losses during those changes and redraws.
+Each session starts with the build number and a DAW category (`Live`,
+`FL-Studio`, `Reason` or `other`). The full host name is discarded.
+Audio processing puts timing records in a bounded queue. The main thread
+writes the file. The file stops growing at about 8 MiB. Close the test
+instance and move the file to start fresh. The plug-in records no audio,
+note values, key names, typed text, project contents or file paths.
+It sends nothing automatically.
+
 ## Tests
 
 ```sh
@@ -1754,10 +1883,17 @@ UBSan on macOS or Linux, configure a separate build with `-DMONO_SANITIZE=ON`.
 
 - `tests/vst3_test.c` loads both formats, checks the VST3 factory,
   interfaces, parameters, state and audio against CLAP.
+- `tests/resampler_test.c` compares the resampler with the full interpolation
+  window in both directions at twelve rates. `win_display_test --raster`
+  checks native keyboard capture, wheel behavior and partial redraws
+  without a composition device.
+  A Windows diagnostic build adds `win_log_test` for the two modules,
+  including logging across editor close and reopen and checks on file content.
 - `tests/editor_test.c` embeds both native editors, checks changes and
   gestures through the host, resizes and reattaches the views and checks
-  VST3 callbacks without an open window. On Windows
-  and Linux it also exports and reloads a kit in a temporary directory.
+  VST3 callbacks without an open window. Windows checks include
+  host-forwarded keys, repeats, unlabelled releases and focus changes.
+  On Windows and Linux it also exports and reloads a kit in a temporary directory.
 - `tests/win_display_test.c` reads back physical pixels at 125%, checks
   rounding at 96 through 288 DPI and returns the view to the native display.
 - The [GitHub Actions workflow](.github/workflows/release.yml) builds and
@@ -1813,8 +1949,8 @@ UBSan on macOS or Linux, configure a separate build with `-DMONO_SANITIZE=ON`.
   copying locks without losing their original list values.
 - The "capture" and "switches" parts in `tests/editor_gui.h` check keyboard
   focus, MIDI pitch memory, two-position dials, automation and recorded locks.
-- The "kit" part of `tests/gui_test.m` clicks KIT and selects the menu commands. It fills in the kit number
-  field for Save Kit As, Load Kit and Clear Kit, checks slots 1 and 128, and undoes a clear. It exercises
+- The "kit" part of `tests/gui_test.m` clicks KIT and selects the menu commands. It drives the kit grid
+  for Save Kit As, Load Kit and Clear Kit, checks slots 1 and 128, and undoes a clear. It exercises
   SysEx import, single kit and pattern export, and user waveform export and erase. It checks cancellation,
   undo history and editor refreshes without opening modal windows.
 - The "waves" part opens DigiPRO Manager from both menus. It checks the preview and offline silence,

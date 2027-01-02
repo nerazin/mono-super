@@ -38,6 +38,7 @@
 #include "mono_pattern_upgrade.h"
 #include "mono_track_units.h"
 #include "mono_track_ui.h"
+#include "mono_diagnostics.h"
 
 typedef struct {
    const char *id, *name, *magic;
@@ -116,8 +117,6 @@ static const clap_plugin_descriptor_t descriptors[MT_MACHINES] = {
 };
 
 #define NATIVE 44100.0
-#define HISTORY 4096        /* resampler input ring */
-#define PHASES 128
 #define QUEUE 8192          /* FX at other rates: the output frames waiting (pending) */
 #define NOIS_START 2048     /* blocks: NOIS's red integrator filling */
 #define ENS_START 64        /* blocks: ENS's chorus unmuting */
@@ -171,60 +170,7 @@ static int list_field(int id) {
    return -1;
 }
 
-/* ---- sample-rate conversion (windowed sinc, as in Mono Delay) -------------- */
-
-typedef struct { double x[2]; } Frame;
-typedef struct {
-   float *kernel;
-   Frame history[HISTORY];
-   double ratio, offset;   /* output n is the input at n x ratio - offset */
-   int half, taps;
-   int64_t last;
-   uint64_t index;
-} Resampler;
-
-static bool rs_prepare(Resampler *r, double from, double to) {
-   r->ratio = from / to;
-   r->offset = 0;
-   r->half = (int)ceil(40.0 * fmax(1.0, r->ratio));
-   r->taps = 2 * r->half;
-   if (r->taps + 2 >= HISTORY) return false;
-   r->kernel = calloc((size_t)(PHASES + 1) * r->taps, sizeof(float));
-   if (!r->kernel) return false;
-   const double cutoff = 0.95 * fmin(1.0, to / from), pi = 3.14159265358979323846;
-   for (int p = 0; p <= PHASES; ++p) {
-      float *k = r->kernel + (size_t)p * r->taps;
-      double sum = 0.0;
-      for (int i = 0; i < r->taps; ++i) {
-         const double d = (double)(i - r->half + 1) - (double)p / PHASES, x = d / r->half, u = pi * cutoff * d;
-         const double window = fabs(x) <= 1.0 ? 0.42 + 0.5 * cos(pi * x) + 0.08 * cos(2.0 * pi * x) : 0.0;
-         k[i] = (float)(cutoff * (fabs(u) < 1e-14 ? 1.0 : sin(u) / u) * window);
-         sum += k[i];
-      }
-      for (int i = 0; i < r->taps; ++i) k[i] /= (float)sum;
-   }
-   return true;
-}
-static void rs_reset(Resampler *r) { memset(r->history, 0, sizeof r->history); r->last = -1; r->index = 0; }
-static void rs_push(Resampler *r, Frame f) { r->history[(size_t)(++r->last) & (HISTORY - 1)] = f; }
-static double rs_pos(const Resampler *r) { return (double)r->index * r->ratio - r->offset; }
-static bool rs_ready(const Resampler *r) { return (int64_t)floor(rs_pos(r)) + r->half <= r->last; }
-static Frame rs_pop(Resampler *r) {
-   const double pos = rs_pos(r), pp = (pos - floor(pos)) * PHASES;
-   r->index++;
-   const int64_t base = (int64_t)floor(pos);
-   const int phase = (int)fmin(PHASES - 1, (int)pp);
-   const float *a = r->kernel + (size_t)phase * r->taps, *b = a + r->taps;
-   Frame out = {{0, 0}};
-   for (int i = 0; i < r->taps; ++i) {
-      const int64_t at = base - r->half + 1 + i;
-      if (at < 0) continue;
-      const Frame *f = &r->history[(size_t)at & (HISTORY - 1)];
-      const double w = a[i] + (b[i] - a[i]) * (pp - phase);
-      for (int c = 0; c < 2; ++c) out.x[c] += f->x[c] * w;
-   }
-   return out;
-}
+#include "mono_resampler.h"
 
 /* ---- plug-in --------------------------------------------------------------- */
 
@@ -270,6 +216,11 @@ typedef struct {
    _Atomic double mod[NPARAM];
    _Atomic uint8_t ui_flag[NPARAM];
    bool ui_open[NPARAM];
+#ifdef MT_VST3
+   /* Only the editor and its main-thread dispatcher access these.
+    * A delayed host echo can overwrite the audio value in between. */
+   double outgoing[NPARAM];
+#endif
    _Atomic bool written[NPARAM];      /* automation before first selection */
 } MtKnobs;
 
@@ -1607,7 +1558,12 @@ static void knob_flush(MtKnobs *s, int base, const clap_output_events_t *out) {
          s->ui_open[i] = ok;
       }
       if (ok && (f & UI_DIRTY)) {
-         const clap_event_param_value_t e = {{sizeof e, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, (clap_id)(base + i), NULL, -1, -1, -1, -1, knob_at(s, i)};
+#ifdef MT_VST3
+         const double edit = s->outgoing[i];
+#else
+         const double edit = knob_at(s,i);
+#endif
+         const clap_event_param_value_t e = {{sizeof e, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0}, (clap_id)(base + i), NULL, -1, -1, -1, -1, edit};
          ok = out->try_push(out, &e.header);
       }
       if (ok && !(f & UI_WANT)) {
@@ -2629,15 +2585,16 @@ void mt_ui_begin(const clap_plugin_t *p, int id) {
    atomic_fetch_or_explicit(&s->knobs[selected(s)].ui_flag[id], (uint8_t)(UI_WANT | UI_TOUCH), memory_order_acq_rel);
    ui_request_flush(s);
 }
-void mt_ui_try(const clap_plugin_t *p, int id, double x) {
-   Plugin *s = p->plugin_data;
+static double ui_write(Plugin *s, int id, double x) {
    x = clamp(x, lo_of(id), hi_of(id));
    if (stepped(id)) x = round(x);
    const double was = value(s, id);
    if (id < MT_LOCKS && x != was) atomic_store_explicit(&s->ui.active[id], -1, memory_order_relaxed);
    set_value(s, id, x);
    text_follows(s, id, was, x);
+   return x;
 }
+void mt_ui_try(const clap_plugin_t *p, int id, double x) { ui_write(p->plugin_data,id,x); }
 void mt_ui_cycle(const clap_plugin_t *p, int spd, int mult, char *out, uint32_t cap) {
    *out = 0;
    if (!mt_ui_precise_hidden()) cycle_text(knobs(p->plugin_data), spd, mult, true, out, cap);
@@ -2664,8 +2621,13 @@ void mt_ui_tried(const clap_plugin_t *p) {
 }
 void mt_ui_set(const clap_plugin_t *p, int id, double x) {
    Plugin *s = p->plugin_data;
-   mt_ui_try(p, id, x);
-   atomic_fetch_or_explicit(&s->knobs[selected(s)].ui_flag[id], (uint8_t)UI_DIRTY, memory_order_acq_rel);
+   MtKnobs *k = &s->knobs[selected(s)];
+#ifdef MT_VST3
+   k->outgoing[id] = ui_write(s,id,x);
+#else
+   ui_write(s,id,x);
+#endif
+   atomic_fetch_or_explicit(&k->ui_flag[id], (uint8_t)UI_DIRTY, memory_order_acq_rel);
    ui_request_flush(s);
 }
 void mt_ui_end(const clap_plugin_t *p, int id) {
@@ -2862,14 +2824,17 @@ static bool gui_create(const clap_plugin_t *p, const char *api, bool floating) {
    if (s->gui) mt_gui_set_size(s->gui, s->gui_w, s->gui_h);
    return s->gui != NULL;
 }
+static void gui_unbind(Plugin *s) {
+   s->gui = NULL;
+   s->gui_parented = false;
+   if (s->gui_scale && s->gui_w) gui_fit(mt_ui_logical_width(&s->plugin), &s->gui_w, &s->gui_h);
+   s->gui_scale = 0;
+   s->host_scale = false;
+}
 static void gui_destroy(const clap_plugin_t *p) {
    Plugin *s = p->plugin_data;
    if (s->gui) mt_gui_destroy(s->gui);
-   s->gui = NULL;
-   s->gui_parented = false;
-   if (s->gui_scale && s->gui_w) gui_fit(mt_ui_logical_width(p), &s->gui_w, &s->gui_h);
-   s->gui_scale = 0;
-   s->host_scale = false;
+   gui_unbind(s);
 }
 /* Zoom belongs to the project. Display density belongs to the host window.
  * Compute each new extent from the logical width, so moving back and forth
@@ -2930,15 +2895,33 @@ static bool gui_adjust(const clap_plugin_t *p, uint32_t *w, uint32_t *h) {
    uint32_t fw, fh;
    gui_fit_pixels(s, *w, &fw, &fh);
    if (fw == *w && fh == *h) return true;   /* Bitwig asks about each answer again, until one stays as it is */
-   const int moved = s->gui ? mt_gui_dragged(s->gui, *w != s->gui_w, *h != s->gui_h) : 0;
+   const int moved = s->gui ? mt_gui_dragged(s->gui,*w,*h) : 0;
+#ifdef MT_DIAGNOSTICS
+   MtDiagnostics *d = mt_diag_track(p);
+   if (d) {
+      ++d->ui.resize[moved];
+      d->ui.requestW = *w;
+      d->ui.requestH = *h;
+   }
+#endif
    const double by_h = ceil((double)*h * MT_GUI_W / MT_GUI_H);   /* the width whose height is h exactly */
    gui_fit_pixels(s, moved == 1 ? *w : moved == 2 ? by_h :
            moved == 3 ? ((double)*w * MT_GUI_W + (double)*h * MT_GUI_H) * MT_GUI_W / (MT_GUI_W * MT_GUI_W + MT_GUI_H * MT_GUI_H) : fmin(*w, by_h), w, h);
+#ifdef MT_DIAGNOSTICS
+   if (d) { d->ui.resultW = *w; d->ui.resultH = *h; }
+#endif
    return true;
 }
 static bool gui_set_size(const clap_plugin_t *p, uint32_t w, uint32_t h) {
    Plugin *s = p->plugin_data;
    if (!s->gui || !w || !h || w > 16384 || h > 16384 || (uint64_t)w*h > 67108864) return false;
+#ifdef MT_DIAGNOSTICS
+   MtDiagnostics *d = mt_diag_track(p);
+   if (d) {
+      ++d->ui.setSize;
+      if (fabs((double)w*MT_GUI_H/MT_GUI_W-h) > 1) ++d->ui.distorted;
+   }
+#endif
    const bool changed = w != s->gui_w || h != s->gui_h;
    s->gui_w = w;
    s->gui_h = h;

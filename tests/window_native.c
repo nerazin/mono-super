@@ -28,6 +28,23 @@ void parent_close(void) {
    if (!SetThreadDpiAwarenessContext(caller)) abort();
 }
 static HWND child(void) { return GetWindow(parent,GW_CHILD); }
+void *child_window(void) { return child(); }
+void child_double_click(int x, int y) {
+   HWND h = child();
+   RECT r;
+   if (!h || !GetClientRect(h,&r)) abort();
+   LPARAM pt = MAKELPARAM(x*r.right/1368,y*r.bottom/552);
+   SendMessageW(h,WM_LBUTTONDBLCLK,MK_LBUTTON,pt);
+   SendMessageW(h,WM_LBUTTONUP,0,pt);
+}
+void child_wheel(int x, int y, int delta, bool fine) {
+   HWND h = child();
+   RECT r;
+   if (!h || !GetClientRect(h,&r)) abort();
+   POINT pt = {x*r.right/1368,y*r.bottom/552};
+   if (!ClientToScreen(h,&pt)) abort();
+   SendMessageW(h,WM_MOUSEWHEEL,MAKEWPARAM(fine ? MK_SHIFT : 0,delta),MAKELPARAM(pt.x,pt.y));
+}
 void parent_size(int w, int h) {
    DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
    if (!SetWindowPos(parent,NULL,0,0,w,h,SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) abort();
@@ -160,6 +177,8 @@ void parent_input(int type, int x, int y) {
    y = y*attr.height/552;
    long mask;
    if (type == KEY_DOWN || type == KEY_UP) {
+      if (x == 27) x = 0xff1b;  /* Escape */
+      if (x == 13) x = 0xff0d;  /* Return */
       mask = type == KEY_DOWN ? KeyPressMask : KeyReleaseMask;
       e.xkey = (XKeyEvent){.type = type == KEY_DOWN ? KeyPress : KeyRelease, .display = display, .window = current,
          .keycode = XKeysymToKeycode(display,x), .same_screen = True};

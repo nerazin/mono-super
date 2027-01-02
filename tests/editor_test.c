@@ -6,6 +6,7 @@ enum { LEVEL_ID = 56, MACHINE_ID = 1536, EDIT_ID = 1536+31 };
 static Pair pair;
 static bool vst;
 static int refs, started, moved, ended, restarts;
+static double last_level;
 static uint32_t VCALL add(void *self) { (void)self; return ++refs; }
 static uint32_t VCALL drop(void *self) { (void)self; CHECK(refs > 0,"unbalanced host release"); return --refs; }
 static Result VCALL query(void *,const UID,void **);
@@ -24,7 +25,7 @@ static Result VCALL begin(void *self, ParamID id) { (void)self; if (id == LEVEL_
 static Result VCALL end(void *self, ParamID id) { (void)self; if (id == LEVEL_ID) ++ended; return OK; }
 static Result VCALL perform(void *self, ParamID id, double value) {
    (void)self;
-   if (id == LEVEL_ID) { ++moved; CHECK(value >= 0 && value <= 1,"invalid normalized gesture"); }
+   if (id == LEVEL_ID) { ++moved; last_level = value; CHECK(value >= 0 && value <= 1,"invalid normalized gesture"); }
    return OK;
 }
 static Result VCALL restart(void *self, int32_t flags) { (void)self; if (flags) ++restarts; return OK; }
@@ -118,13 +119,25 @@ static double read_value(ParamID id) {
 }
 static void click(int x, int y) { parent_input(DOWN,x,y); parent_input(UP,x,y); pump(); }
 static void select_and_wait(int x, int y) {
-   /* The value changes on mouse-down. The new editor arrives later,
+   /* The value changes on mouse-down. The new controls arrive later,
     * with the VST3 parameter rescan, on the host's UI event loop. */
+#ifdef _WIN32
+   /* A numeric window handle can be recycled. The host property must
+    * also survive a track or machine change on this exact child. */
+   HWND beforeWindow = child_window();
+   CHECK(beforeWindow && SetPropW(beforeWindow,L"MonoSuperTestMarker",beforeWindow),"mark attached window");
+#endif
    const int before = restarts;
    click(x,y);
-   if (!vst) return;
-   for (int i = 0; i < 50 && restarts == before; ++i) pump();
-   CHECK(restarts > before,"no VST3 callback after selection at %d,%d",x,y);
+   if (vst) {
+      for (int i = 0; i < 50 && restarts == before; ++i) pump();
+      CHECK(restarts > before,"no VST3 callback after selection at %d,%d",x,y);
+   }
+#ifdef _WIN32
+   CHECK(child_window() == beforeWindow && RemovePropW(beforeWindow,L"MonoSuperTestMarker") == beforeWindow,
+         "replaced child at %d,%d",x,y);
+   CHECK(GetFocus() == beforeWindow,"lost focus at %d,%d",x,y);
+#endif
 }
 static void capture(const char *stage) {
    char path[4096];
@@ -171,9 +184,191 @@ static void initial_density(IPlugView *v) {
    CHECK(resizes == before,"resize request without a parent");
    parent_size(1710,690);
 }
+/* Hosts can constrain a side before they notify the plug-in of its
+ * new size. Exercise repeated inward and outward moves of each edge. */
+static void side_resize(IPlugView *v) {
+   const clap_plugin_gui_t *g = pair.p->get_extension(pair.p,CLAP_EXT_GUI);
+   const int shift[] = {2,3,-2,-1,0};
+   for (int edge = 0; edge < 4; ++edge) {
+      int oldW = 1710, oldH = 690;
+      for (size_t n = 0; n < sizeof shift/sizeof *shift; ++n) {
+         int wantW = 1710+57*shift[n], wantH = 690+23*shift[n];
+         uint32_t w = edge < 2 ? wantW : (edge == 2 ? 1710 : oldW);
+         uint32_t h = edge < 2 ? (edge == 0 ? 690 : oldH) : wantH;
+         int x = edge == 0 ? oldW-(int)w : 0, y = edge == 2 ? oldH-(int)h : 0;
+         if (v) {
+            ViewRect r = {x,y,x+(int)w,y+(int)h};
+            CHECK(!v->lpVtbl->checkSizeConstraint(v,&r) && r.left == x && r.top == y, "side origin");
+            w = r.right-r.left; h = r.bottom-r.top;
+            CHECK(!v->lpVtbl->onSize(v,&r),"VST3 apply size");
+         } else CHECK(g->adjust_size(pair.p,&w,&h) && g->set_size(pair.p,w,h),"CLAP apply size");
+         CHECK((int)w == wantW && (int)h == wantH,"side %d step %d got %ux%u, want %dx%d",edge,(int)n,w,h,wantW,wantH);
+         parent_size(wantW,wantH);
+         check_size(v,wantW,wantH,true);
+         oldW = wantW; oldH = wantH;
+      }
+   }
+}
+static void native_key(int k) {
+   parent_input(KEY_DOWN,k,0);
+   parent_input(KEY_UP,k,0);
+}
+static void kit_grid(void) {
+   const double before = read_value(LEVEL_ID);
+   click(28,27); click(120,294);  /* Save Kit As */
+   native_key('1'); native_key('2'); native_key('8'); pump(); capture("kit-grid");
+   native_key(13); pump();
+   parent_input(DOWN,1256,37); parent_input(DRAG,1300,37); parent_input(UP,1300,37); pump();
+   double edited = read_value(LEVEL_ID);
+   CHECK(fabs(edited-before) > 5,"kit test level change");
+   click(28,27); click(120,318);  /* Clear Kit */
+   click(1118,399); click(1046,490); capture("kit-confirm");
+   native_key(27); native_key(27); pump();
+   click(28,27); click(120,270);  /* Load Kit */
+   click(1118,399); native_key(27); pump();
+   CHECK(read_value(LEVEL_ID) == edited,"Escape loaded the selected kit");
+   click(28,27); click(120,270);
+   click(1118,399); native_key(13); pump();
+   CHECK(fabs(read_value(LEVEL_ID)-before) < 1.01,"cancelled clear lost kit 128 or load failed: %g / %g",before,read_value(LEVEL_ID));
+}
+#ifdef _WIN32
+typedef struct { IBStream stream; uint64_t hash; } EditorState;
+static Result VCALL digest(void *ctx, void *b, int32_t n, int32_t *done) {
+   EditorState *s = ctx;
+   for (int32_t i = 0; i < n; ++i) s->hash = (s->hash ^ ((uint8_t *)b)[i])*1099511628211ULL;
+   *done = n;
+   return OK;
+}
+static uint64_t state_digest(void) {
+   static Steinberg_IBStreamVtbl api = {.write = digest};
+   EditorState s = {{&api},14695981039346656037ULL};
+   CHECK(!pair.c->lpVtbl->getState(pair.c,&s.stream),"keyboard project");
+   return s.hash;
+}
+static bool host_key(IPlugView *v, int ch, int code, int mods) {
+   Result a = v->lpVtbl->onKeyDown(v,ch,code,mods);
+   Result b = v->lpVtbl->onKeyUp(v,ch,code,mods);
+   CHECK(a == b, "key down/up mismatch");
+   return a == OK;
+}
+static void typing_rows(IPlugView *v) {
+   const char *silent = "90-=op[]\\fghjkl;'zxcvbnm,.`";
+   uint64_t before = state_digest();
+   for (const char *k = silent; *k; ++k)
+      CHECK(host_key(v,*k,0,0),"typing key passed to host: %c",*k);
+   for (int c = 'J'; c <= 'L'; ++c) {
+      CHECK(host_key(v,0,128+c-'0',0),"virtual typing key %c",c);
+      for (int m = 1; m <= 8; m <<= 1)
+         CHECK(!host_key(v,c,0,m),"claimed a modified shortcut %c %d",c,m);
+   }
+   CHECK(!host_key(v,0,7,0) && !host_key(v,0,40,0) && !host_key(v,0,51,0) &&
+         !host_key(v,'q',0,4) && !host_key(v,'/',0,4),"host shortcut consumed");
+   CHECK(!v->lpVtbl->onKeyDown(v,',',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"unlabelled punctuation release");
+   CHECK(!host_key(v,',',0,4),"punctuation kept reserved after release");
+   CHECK(!v->lpVtbl->onKeyDown(v,'j',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"unlabelled silent release");
+   CHECK(!host_key(v,'j',0,4),"stale J blocked Ctrl+J");
+   CHECK(!v->lpVtbl->onKeyDown(v,'j',0,0) && !v->lpVtbl->onKeyDown(v,'k',0,0),"reserved chord");
+   CHECK(host_key(v,'/',0,0),"disable during chord");
+   CHECK(!v->lpVtbl->onKeyUp(v,0,128+'K'-'0',1) && !v->lpVtbl->onKeyUp(v,'J',0,0),"reserved releases");
+   for (const char *k = silent; *k; ++k)
+      CHECK(!host_key(v,*k,0,0),"typing key captured while off: %c",*k);
+   CHECK(!host_key(v,'a',0,0) && !host_key(v,'s',0,0) && !host_key(v,'1',0,0),"capture off");
+   CHECK(host_key(v,0,39,0),"keypad divide");
+   child_double_click(1339,18);
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"slash in text");
+   CHECK(host_key(v,'k',0,0) && host_key(v,0,6,0),"typing in a field, Escape");
+   CHECK(host_key(v,'j',0,0),"typing a slash disabled capture");
+   CHECK(host_key(v,'/',0,0) && !host_key(v,'k',0,0) && host_key(v,'/',0,0),"shortcut stuck after typing");
+   CHECK(state_digest() == before,"silent keys changed project");
+}
+static void capture_shortcut(IPlugView *v) {
+   /* Some hosts return no character and no virtual key for punctuation
+    * releases. A repeat before release must still be a single toggle. */
+   for (int i = 0; i < 8; ++i) {
+      CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0),"toggle down");
+      CHECK(v->lpVtbl->onKeyUp(v,0,40,0),"F1 release claimed");
+      CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0),"toggle repeat");
+      CHECK(!v->lpVtbl->onKeyUp(v,0,0,0),"unlabelled toggle release");
+      CHECK(v->lpVtbl->onKeyUp(v,0,0,0),"unmatched release claimed");
+      CHECK(host_key(v,'j',0,0) == (i%2 != 0),"toggle stuck on press %d",i+1);
+   }
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,'?',0,1),"shift during toggle");
+   CHECK(!host_key(v,'q',0,0) && host_key(v,'/',0,0),"re-enable after shifted release");
+   parent_input(KEY_DOWN,VK_OEM_2,0);
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"window down and VST3 release");
+   CHECK(!host_key(v,'j',0,0),"duplicate window and host press toggled twice");
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,UINT16_MAX,-1,0),"empty release");
+   CHECK(host_key(v,'k',0,0),"mixed delivery stuck");
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0),"VST3 down");
+   parent_input(KEY_UP,VK_OEM_2,0);
+   CHECK(!host_key(v,'j',0,0) && host_key(v,'/',0,0) && host_key(v,'j',0,0),"window release after VST3 down");
+   CHECK(!v->lpVtbl->onKeyDown(v,'q',0,0) && v->lpVtbl->onKeyUp(v,0,0,0),"orphan released trig");
+   CHECK(!v->lpVtbl->onFocus(v,false) && !v->lpVtbl->onFocus(v,true),"focus reset");
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onFocus(v,false),"blur during toggle");
+   CHECK(v->lpVtbl->onKeyUp(v,0,0,0) && !v->lpVtbl->onFocus(v,true),"stale shortcut after blur");
+   CHECK(host_key(v,'/',0,0) && host_key(v,'k',0,0),"capture after focus loss");
+}
+static void forwarded_keys(IPlugView *v) {
+   CHECK(!v->lpVtbl->onFocus(v,true),"focus");
+   typing_rows(v);
+   capture_shortcut(v);
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0),"disable capture");
+   CHECK(!host_key(v,'q',0,0),"capture off");
+   select_and_wait(236,453);
+   CHECK(!v->lpVtbl->onKeyDown(v,'/',0,0) && !v->lpVtbl->onKeyUp(v,0,0,0),"held shortcut across track change");
+   CHECK(!host_key(v,'1',0,0),"capture re-enabled on track change");
+   CHECK(host_key(v,'/',0,0) && host_key(v,'j',0,0),"shortcut after changing track");
+   native_key(VK_OEM_2);
+   CHECK(!host_key(v,'j',0,0),"native shortcut after changing track");
+   select_and_wait(55,453);
+   CHECK(host_key(v,'/',0,0),"enable capture");
+   uint64_t beforeHeld = state_digest();
+   CHECK(!v->lpVtbl->onKeyDown(v,'q',0,0),"hold step");
+   select_and_wait(236,453);
+   CHECK(!v->lpVtbl->onKeyDown(v,'q',0,0) && !v->lpVtbl->onKeyUp(v,'q',0,0),"hold through track switch");
+   select_and_wait(55,453);
+   CHECK(state_digest() == beforeHeld,"held key edited a step on track switch");
+   uint64_t initial = state_digest();
+   CHECK(host_key(v,'q',0,0) && state_digest() != initial,"forwarded press did not change the pattern");
+   uint64_t changed = state_digest();
+   CHECK(!v->lpVtbl->onKeyDown(v,0,129,0) && !v->lpVtbl->onKeyDown(v,0,129,0),"virtual key and repeat");
+   CHECK(!v->lpVtbl->onFocus(v,false) && v->lpVtbl->onKeyUp(v,0,129,0),"lost key release on blur");
+   CHECK(!v->lpVtbl->onFocus(v,true) && state_digest() == changed,"focus loss placed a step");
+   click(28,27); click(120,294);
+   CHECK(host_key(v,'j',0,0) && host_key(v,0,13,0) && host_key(v,0,6,0),"kit typing, arrow and Esc");
+   CHECK(!host_key(v,0,6,0) && state_digest() == changed,"kit Esc leaked or changed the project");
+}
+static void wheel_input(void) {
+   double before = read_value(LEVEL_ID);
+   for (int i = 0; i < 6; ++i) child_wheel(1280,37,120,false);
+   double fast = read_value(LEVEL_ID);
+   CHECK(fast-before > 10,"no acceleration: %g / %g",before,fast);
+   for (int i = 0; i < 8; ++i) child_wheel(1280,37,-120,true);
+   double fine = read_value(LEVEL_ID);
+   CHECK(fine < fast && fast-fine < 1.1,"fine wheel");
+   for (int i = 0; i < 40; ++i) child_wheel(1280,37,3,false);
+   double precise = read_value(LEVEL_ID);
+   CHECK(precise-fine > .99 && precise-fine < 1.04,"fractional wheel: %g",precise-fine);
+   child_wheel(1280,37,-3,false);
+   CHECK(read_value(LEVEL_ID) == precise,"touchpad bounce");
+   for (int i = 0; i < 9; ++i) child_wheel(1280,37,-3,false);
+   double target = read_value(LEVEL_ID);
+   CHECK(target < precise,"deliberate reversal");
+   if (vst) {
+      /* A delayed host update cannot replace the last editor move that
+       * performEdit is about to send on the next timer tick. */
+      int n = moved;
+      CHECK(!pair.edit->lpVtbl->setParamNormalized(pair.edit,LEVEL_ID,before/127),"host update");
+      for (int i = 0; i < 12 && moved == n; ++i) pump();
+      CHECK(moved > n && fabs(last_level*127-target) < 1e-5,"stale edit %g instead of %g",last_level*127,target);
+   }
+   pump();
+}
+#endif
 static void check_density(IPlugView *v) {
    check_size(v,1710,690,true);
    capture("125");
+   side_resize(v);
    const int before = resizes;
    CHECK(apply_scale(v,1.25f) && resizes == before,"redundant host resize");
    decline = true;
@@ -240,6 +435,10 @@ static void exercise(void) {
    click(97,363);
    click(1270,147); capture("patterns"); click(1270,147);
 #ifndef __APPLE__
+   kit_grid();
+#ifdef _WIN32
+   wheel_input();
+#endif
    file_round_trip();
 #endif
    click(115,28); capture("machine");
@@ -305,6 +504,9 @@ static void test_vst3(void) {
       if (!pass) {
 #ifndef __APPLE__
          check_density(v);
+#ifdef _WIN32
+         forwarded_keys(v);
+#endif
 #endif
          exercise();
          r = (ViewRect){0,0,1026,414};
@@ -324,7 +526,7 @@ static void test_vst3(void) {
 static void closed_editor(const char *clap, const char *vst3) {
    /* Linux hosts may offer their UI loop on the factory before they
     * create any plug-in view. No frame or native window exists here. */
-   pair = open_pair_with_context(clap,vst3,(FUnknown *)&frame);
+   pair = open_pair_with_context(clap,vst3,(FUnknown *)&frame,NULL);
    CHECK(!pair.edit->lpVtbl->setComponentHandler(pair.edit,&handler),"closed editor handler");
    for (int i = 0; i < 2; ++i) {
       int before = restarts;

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-only */
 #include <objidl.h>
 #include "win_surface.h"
+#include "win_wheel.h"
+#include "win_animation.h"
 #define Rect GdiRect
 #define Point GdiPoint
 #include <gdiplus/gdiplus.h>
@@ -16,15 +18,25 @@ struct Platform {
    ULONG_PTR gdip;
    GpGraphics *graphics;
    GpFontFamily *family;
-   GpFont *fonts[2][65];
+   GpFont *fonts[2][257];
+   REAL scaleX, scaleY;
+   MotionRows rows;
    GpStringFormat *format[3];
-   bool tracking;
+   bool tracking, warp, fallback;
+   uint8_t pressed[UI_PREV+1];
+   WinWheel wheel;
    WCHAR surrogate;
    UINT dpi;
    PixelBuffer buffer;
    Presenter presenter;
    double checkMonitor, retry;
+#ifdef MT_DIAGNOSTICS
+   bool awaitingPaint;
+#endif
 };
+#ifdef MT_DIAGNOSTICS
+#include "win_diagnostics.h"
+#endif
 static double seconds(void) {
    LARGE_INTEGER ticks, hz;
    QueryPerformanceCounter(&ticks);
@@ -91,27 +103,75 @@ static void drawText(Canvas *c, const char *s, Rect r, double size, Weight w, In
    WCHAR text[PATH_CAP];
    int count = MultiByteToWideChar(CP_UTF8,0,s,-1,text,PATH_CAP);
    if (!count) return;
-   bool bold = w >= SEMI;
-   int index = (int)lround(fmin(32,size)*2);
-   GpFont **font = &p->fonts[bold][index];
-   if (!*font && GdipCreateFont(p->family,(REAL)(index*0.53),bold ? FontStyleBold : FontStyleRegular,
+   /* Rasterize small numbers at an integer pixel size and align the
+    * layout rectangle on device pixels. Keep the fractional transform
+    * for geometry, where the half-pixel offset centers the outlines. */
+   const bool readout = w == REGULAR && size <= 10 && ink.a >= .95;
+   if (readout && ink.rgb == MUTED) ink.rgb = size >= 10 ? 0xbec5d0 : 0xa6aebb;
+   const bool bold = w >= SEMI;
+   int px = (int)lround(size*p->scaleY*(readout ? 1.10 : p->fallback ? 1.0 : 1.06));
+   px = MAX(1,MIN(256,px));
+   GpFont **font = &p->fonts[bold][px];
+   if (!*font && GdipCreateFont(p->family,(REAL)px,bold ? FontStyleBold : FontStyleRegular,
                                  UnitPixel,font) != Ok) return;
    GpBrush *brush = makeBrush(c,ink);
    if (!brush) return;
-   RectF box = {(REAL)minX(r),(REAL)minY(r)-2,(REAL)r.size.width,(REAL)r.size.height+4};
+   REAL x = (REAL)round(minX(r)*p->scaleX), y = (REAL)round((minY(r)-2)*p->scaleY);
+   RectF box = {x,y,(REAL)round(maxX(r)*p->scaleX)-x,(REAL)round((maxY(r)+2)*p->scaleY)-y};
+   GdipResetWorldTransform(p->graphics);
+   GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeNone);
    GdipDrawString(p->graphics,text,count-1,*font,&box,p->format[align],brush);
+   GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeHalf);
+   GdipScaleWorldTransform(p->graphics,p->scaleX,p->scaleY,MatrixOrderPrepend);
    GdipDeleteBrush(brush);
+}
+/* Keep the one-point Mac focus frame entirely inside the final image.
+ * A transformed GDI+ pen can land between pixels or clip the far edges.
+ * The four strips do not overlap, even at the corners. */
+static void focusFrame(Platform *p, PixelExtent size) {
+   const int w = (int)size.w, h = (int)size.h;
+   const int n = MAX(1,(int)lround(p->scaleY));
+   if (w < 2*n || h < 2*n) return;
+   GpSolidFill *ink = NULL;
+   if (GdipCreateSolidFill((115u<<24)|VALUE,&ink) != Ok) return;
+   GdipResetWorldTransform(p->graphics);
+   GdipSetSmoothingMode(p->graphics,SmoothingModeNone);
+   GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeNone);
+   GdipFillRectangleI(p->graphics,(GpBrush *)ink,0,0,w,n);
+   GdipFillRectangleI(p->graphics,(GpBrush *)ink,0,h-n,w,n);
+   GdipFillRectangleI(p->graphics,(GpBrush *)ink,0,n,n,h-2*n);
+   GdipFillRectangleI(p->graphics,(GpBrush *)ink,w-n,n,n,h-2*n);
+   GdipDeleteBrush((GpBrush *)ink);
 }
 static bool paintBuffer(View *v, PixelExtent size) {
    Platform *p = v->platform;
-   if (!prepareBuffer(&p->buffer,size) || GdipCreateFromHDC(p->buffer.dc,&p->graphics) != Ok) return false;
+   if (!samePixels(size,p->buffer.pixels)) p->rows.valid = false;
+   if (!prepareBuffer(&p->buffer,size)) return false;
+   bool plain = v->setup < 0 && v->pin < 0 && v->list < 0 && !v->field && !v->panel.mode;
+   bool reuse = plain && !v->dirty && v->animate && p->rows.valid && samePixels(size,p->rows.pixels);
+   if (reuse) motionRows(&p->rows,&p->buffer,false,v->animate);
+   if (GdipCreateFromHDC(p->buffer.dc,&p->graphics) != Ok) return false;
    GdipSetPageUnit(p->graphics,UnitPixel);
    GdipSetSmoothingMode(p->graphics,SmoothingModeAntiAlias);
    GdipSetTextRenderingHint(p->graphics,TextRenderingHintAntiAliasGridFit);
    GdipSetPixelOffsetMode(p->graphics,PixelOffsetModeHalf);
-   GdipScaleWorldTransform(p->graphics,(REAL)size.w/MT_GUI_W,(REAL)size.h/MT_GUI_H,MatrixOrderPrepend);
+   p->scaleX = (REAL)size.w/MT_GUI_W;
+   p->scaleY = (REAL)size.h/MT_GUI_H;
+   GdipScaleWorldTransform(p->graphics,p->scaleX,p->scaleY,MatrixOrderPrepend);
    Canvas c = {.native = p};
-   drawEditor(v,&c);
+   if (!reuse) {
+      v->deferMotion = plain;
+      drawEditor(v,&c);
+      v->deferMotion = false;
+      p->rows.valid = plain && prepareMotion(v,&p->rows,size) && GdipFlush(p->graphics,FlushIntentionSync) == Ok;
+      if (p->rows.valid) motionRows(&p->rows,&p->buffer,true,~0u);
+   }
+   if (plain) drawMotion(v,&c,reuse ? v->animate : ~0u);
+   if (!reuse && ui_focused(v)) focusFrame(p,size);
+#ifdef MT_DIAGNOSTICS
+   if (reuse && v->diag) ++v->diag->ui.reused;
+#endif
+   v->animate = 0;
    GdipDeleteGraphics(p->graphics);
    p->graphics = NULL;
    return true;
@@ -125,9 +185,11 @@ static void repaint(View *v, HDC dest, bool print) {
          if (p->presenter.device) closePresenter(&p->presenter);
          p->retry = 0;
       } else if (seconds() >= p->retry) {
-         bool ready = p->presenter.device ||
-                      openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_HARDWARE) ||
-                      openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_WARP);
+         bool ready = p->presenter.device != NULL;
+         if (!ready) {
+            p->warp = !openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_HARDWARE);
+            ready = !p->warp || openPresenter(&p->presenter,p->window,D3D_DRIVER_TYPE_WARP);
+         }
          if (ready && paintBuffer(v,size) && uploadPixels(&p->presenter,client,&p->buffer)) return;
          closePresenter(&p->presenter);
          p->retry = seconds() + 5;
@@ -164,13 +226,27 @@ static int keyCode(WPARAM vk, LPARAM data) {
    case VK_DELETE: return UI_DELETE;
    case VK_NEXT: return UI_NEXT;
    case VK_PRIOR: return UI_PREV;
-   case VK_OEM_2: return '/';
+   case VK_SPACE: case VK_RETURN: case VK_ESCAPE: case VK_BACK: case VK_TAB: return (int)vk;
+   case VK_OEM_2: case VK_DIVIDE: return kSlash;
+   case VK_OEM_1: return ';';
+   case VK_OEM_3: return '`';
+   case VK_OEM_4: return '[';
+   case VK_OEM_5: case VK_OEM_102: return '\\';
+   case VK_OEM_6: return ']';
+   case VK_OEM_7: return '\'';
+   case VK_OEM_PLUS: return '=';
+   case VK_OEM_MINUS: return '-';
+   case VK_OEM_COMMA: return ',';
+   case VK_OEM_PERIOD: return '.';
    }
+   if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return '0' + (int)(vk-VK_NUMPAD0);
    unsigned sc = (data >> 16) & 255;
    if (sc >= 2 && sc <= 9) return '1' + sc-2;
    if (sc >= 16 && sc <= 23) return "QWERTYUI"[sc-16];
    if (sc >= 30 && sc <= 32) return "ASD"[sc-30];
-   return vk < 128 ? (int)vk : 0;
+   if (sc == 53) return '/';
+   /* Function and navigation key numbers can also be printable ASCII. */
+   return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ? (int)vk : 0;
 }
 static void winChar(View *v, WCHAR ch) {
    Platform *p = v->platform;
@@ -181,6 +257,55 @@ static void winChar(View *v, WCHAR ch) {
                                 p->surrogate ? 2 : 1,utf,sizeof utf-1,NULL,NULL);
    p->surrogate = 0;
    if (n > 0) { utf[n] = 0; typeText(v,utf); }
+}
+#include "win_input.h"
+#include "win_scroll.h"
+/* The window, its compositor, key ownership and track meters belong to
+ * the instrument. Finish edits on the old track before loading the new
+ * controls. The old frame remains on screen until the full redraw. */
+void mt_gui_rebind(void *gui, const clap_plugin_t *plugin, MtUi *ui) {
+   View *v = gui;
+   Platform *p = v->platform;
+   const uint32_t width = v->width, height = v->height;
+   const bool keys = v->keys, visible = v->visible;
+   MtWaveBrowser *b = mt_ui_wave_browser(v->p);
+   const bool waves = b && b->open;
+   double meters[SU_TRACKS][2];
+   memcpy(meters,v->meter,sizeof meters);
+   const double meterAt = v->meterAt;
+#ifdef MT_DIAGNOSTICS
+   const bool childFocus = p && p->window && GetFocus() == p->window;
+   const bool switching = v->p != plugin;
+#endif
+   atomic_store(&v->ui->learn_input,false);
+   ui_closeEditing(v);
+   if (waves) b->open = true;
+   const bool focused = v->focused;
+   memset(v,0,sizeof *v);
+   v->platform = p;
+   v->width = width;
+   v->height = height;
+   initView(v,plugin,ui);
+   v->keys = keys;
+   v->visible = visible;
+   v->focus = v->focused = focused;
+   v->meterAt = meterAt;
+   memcpy(v->meter,meters,sizeof meters);
+   atomic_store(&ui->learn_input,visible && !keys);
+   if (!p) return;
+   p->rows.valid = false;
+   p->wheel = (WinWheel){0};
+   p->surrogate = 0;
+   if (!visible || !p->window) return;
+#ifdef MT_DIAGNOSTICS
+   if (v->diag) {
+      if (switching) ++v->diag->ui.switches;
+      else ++v->diag->ui.refreshes;
+      if (childFocus && GetFocus() != p->window) ++v->diag->ui.focusLost;
+      p->awaitingPaint = true;
+   }
+#endif
+   InvalidateRect(p->window,NULL,FALSE);
 }
 static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
    View *v = (View *)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
@@ -200,7 +325,20 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
    case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd,&ps);
+#ifdef MT_DIAGNOSTICS
+      uint64_t before = mt_diag_clock();
+#endif
       if (v->visible) repaint(v,dc,false);
+#ifdef MT_DIAGNOSTICS
+      if (v->visible && v->diag) {
+         double ms = 1e3*(mt_diag_clock()-before)/v->diag->hz;
+         MtUiTiming *u = &v->diag->ui;
+         ++u->paints;
+         if (p->awaitingPaint) { ++u->repaints; p->awaitingPaint = false; }
+         u->paintMs += ms;
+         u->maxPaint = fmax(u->maxPaint,ms);
+      }
+#endif
       EndPaint(hwnd,&ps);
       return 0;
    }
@@ -209,19 +347,35 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       p->checkMonitor = p->retry = 0;
       v->dirty = true;
       break;
-   case WM_TIMER:
+   case WM_TIMER: {
       if (!v->visible || w != 1) return 0;
+#ifdef MT_DIAGNOSTICS
+      uint64_t before = mt_diag_clock();
+#endif
       checkMonitor(v);
       ui_tick(v);
+#ifdef MT_DIAGNOSTICS
+      if (v->diag) {
+         ++v->diag->ui.ticks;
+         v->diag->ui.tickMs += 1e3*(mt_diag_clock()-before)/v->diag->hz;
+         if (before >= v->diag->next) diagWrite(v->diag,v,"sample",false);
+      }
+#endif
       break;
-   case WM_SETFOCUS: case WM_KILLFOCUS: focusChanged(v,msg == WM_SETFOCUS); break;
+   }
+   case WM_SETFOCUS: case WM_KILLFOCUS: winFocus(v,msg == WM_SETFOCUS); break;
    case WM_GETDLGCODE: return DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS;
    case WM_KEYDOWN: case WM_KEYUP: {
-      UiEvent e = {.keyCode = keyCode(w,l),.modifierFlags = modifiers(),.isARepeat = (l & (1u<<30)) != 0};
-      if (!handleKey(v,e,msg == WM_KEYDOWN) && !v->field && !v->panel.edit) return DefWindowProcW(hwnd,msg,w,l);
+      if (!winKey(v,keyCode(w,l),modifiers(),msg == WM_KEYDOWN,(l & (1u<<30)) != 0,false,0))
+         return DefWindowProcW(hwnd,msg,w,l);
       break;
    }
    case WM_CHAR: winChar(v,(WCHAR)w); break;
+#ifdef MT_DIAGNOSTICS
+   case WM_MOUSEHWHEEL:
+      if (v->diag) ++v->diag->ui.horizontal;
+      return DefWindowProcW(hwnd,msg,w,l);
+#endif
    case WM_MOUSELEAVE:
       p->tracking = false;
       pointer(v,POINTER_LEAVE,0,(UiEvent){.pos = {-1,-1}});
@@ -239,13 +393,20 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
          }
          pointer(v,POINTER_MOVE,w & MK_LBUTTON ? 1 : w & MK_RBUTTON ? 3 : 0,e);
       } else if (msg == WM_MOUSEWHEEL) {
-         e.scrollingDeltaY = (double)GET_WHEEL_DELTA_WPARAM(w)/WHEEL_DELTA;
-         pointer(v,POINTER_WHEEL,0,e);
+#ifdef MT_DIAGNOSTICS
+         if (v->diag) ++v->diag->ui.nativeWheel;
+#endif
+         if (!winScroll(v,pt,e.modifierFlags | ((w & MK_SHIFT) ? KEY_SHIFT : 0),
+                        (double)GET_WHEEL_DELTA_WPARAM(w)/WHEEL_DELTA)) return DefWindowProcW(hwnd,msg,w,l);
       } else if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) {
          pointer(v,POINTER_UP,msg == WM_LBUTTONUP ? 1 : 3,e);
          if (GetCapture() == hwnd) ReleaseCapture();
       } else {
+#ifdef MT_DIAGNOSTICS
+         if (v->diag) ++v->diag->ui.clicks;
+#endif
          SetFocus(hwnd);
+         if (GetFocus() == hwnd && !v->focused) winFocus(v,true);
          SetCapture(hwnd);
          pointer(v,POINTER_DOWN,msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ? 1 : 3,e);
       }
@@ -253,7 +414,7 @@ static LRESULT CALLBACK editorProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
    }
    default: return DefWindowProcW(hwnd,msg,w,l);
    }
-   if (v->dirty && v->visible) InvalidateRect(hwnd,NULL,FALSE);
+   if ((v->dirty || v->animate) && v->visible) InvalidateRect(hwnd,NULL,FALSE);
    return 0;
 }
 static void platformResize(View *v) {
@@ -267,21 +428,29 @@ static void platformResize(View *v) {
 static void platformVisible(View *v, bool show) {
    HWND h = v->platform->window;
    if (!h) return;
+#ifdef MT_DIAGNOSTICS
+   diagVisible(v,show);
+#endif
+   if (!show) winFocus(v,false);
    ShowWindow(h,show ? SW_SHOWNOACTIVATE : SW_HIDE);
    if (show) InvalidateRect(h,NULL,FALSE);
 }
 static void platformClose(View *v) {
    Platform *p = v->platform;
    if (!p) return;
+#ifdef MT_DIAGNOSTICS
+   diagVisible(v,false);
+#endif
    closePresenter(&p->presenter);
    discardBuffer(&p->buffer);
+   free(p->rows.data);
    if (p->window) {
       KillTimer(p->window,1);
       SetWindowLongPtrW(p->window,GWLP_USERDATA,0);
       DestroyWindow(p->window);
    }
    if (p->atom) UnregisterClassW(p->className,p->module);
-   for (int b = 0; b < 2; ++b) for (int i = 0; i <= 64; ++i)
+   for (int b = 0; b < 2; ++b) for (int i = 0; i <= 256; ++i)
       if (p->fonts[b][i]) GdipDeleteFont(p->fonts[b][i]);
    for (int i = 0; i < 3; ++i) if (p->format[i]) GdipDeleteStringFormat(p->format[i]);
    if (p->family) GdipDeleteFontFamily(p->family);
@@ -294,11 +463,16 @@ bool mt_gui_set_parent(void *gui, void *parent) {
    if (!parent || v->platform || !IsWindow((HWND)parent)) return false;
    Platform *p = v->platform = calloc(1,sizeof *p);
    if (!p) return false;
-   static const WCHAR title[] = L"Mono Super";
+   static const WCHAR title[] =
+#ifdef MT_DIAGNOSTICS
+      L"Mono Super Test";
+#else
+      L"Mono Super";
+#endif
    GdiplusStartupInput input = {.GdiplusVersion = 1};
    if (GdiplusStartup(&p->gdip,&input,NULL) != Ok) goto fail;
-   if (GdipCreateFontFamilyFromName(L"Consolas",NULL,&p->family) != Ok &&
-       GdipGetGenericFontFamilyMonospace(&p->family) != Ok) goto fail;
+   p->fallback = GdipCreateFontFamilyFromName(L"Consolas",NULL,&p->family) != Ok;
+   if (p->fallback && GdipGetGenericFontFamilyMonospace(&p->family) != Ok) goto fail;
    /* GenericTypographic returns a shared format. Each alignment needs
     * an independently owned object, including across plug-in instances. */
    const INT flags = StringFormatFlagsNoWrap | StringFormatFlagsNoFitBlackBox;

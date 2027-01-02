@@ -42,11 +42,31 @@ static void ui_openKit(View *v, const Ctl *c) {
 }
 static void ui_openKitLink(View *v, const Ctl *c) {
    showDialog(v,D_SLOTS,c->r.origin);
-   Panel *d = &v->panel;
-   d->pattern = v->cursor;
-   d->operation = K_LINK;
-   d->slot = mt_ui_pattern_kit(v->p,v->cursor);
-   if (d->slot < 0) d->slot = mt_ui_kit(v->p);
+   v->panel.kits = kitGrid(v->p,K_LINK,v->cursor);
+#ifdef MT_DIAGNOSTICS
+   if (v->diag) ++v->diag->ui.grid;
+#endif
+}
+static void kitChoose(View *v, int action) {
+#ifdef MT_DIAGNOSTICS
+   if (v->diag) {
+      if (action == KG_CANCEL || action == KG_CLOSE) ++v->diag->ui.cancel;
+      if (action == KG_APPLY) ++v->diag->ui.applied;
+   }
+#endif
+   v->dirty = true;
+   if (kitAction(&v->panel.kits,v->p,action,seconds())) {
+      v->hasAt = 0;
+      ui_closePanel(v);
+   }
+}
+static Rect kitRect(KitRect r) { return rect(r.x,r.y,r.w,r.h); }
+static void kitFill(void *g, KitRect r, unsigned color, double alpha, int radius) {
+   fillRound(g,kitRect(r),radius,C(color,alpha));
+}
+static void kitOutline(void *g, KitRect r) { strokeRound(g,kitRect(r),10,1,C(MUTED,.65)); }
+static void kitText(void *g, KitRect r, const char *s, int size, unsigned color, bool center) {
+   drawText(g,s,kitRect(r),size,center || size >= 13 ? SEMI : MEDIUM,C(color,1),center ? CENTER : LEFT);
 }
 static void ui_openTrackMenu(View *v, const Ctl *c, Point pt) {
    showDialog(v,D_TRACK,point(pt.x,pt.y-272));
@@ -113,6 +133,9 @@ static void menuBreak(View *v, Point *p) {
 static void drawPopup(View *v) {
    Panel *d = &v->panel;
    double height = d->mode == D_MENU ? 480 : d->mode == D_KIT ? 280 : d->mode == D_TRACK ? 280 : 208;
+#ifdef MT_DIAGNOSTICS
+   if (d->mode == D_MENU) height += 32;
+#endif
    Point p = point(fmin(d->anchor.x,MT_GUI_W-292),fmax(4,fmin(d->anchor.y,MT_GUI_H-height-4)));
    Rect frame = rect(p.x,p.y,286,height);
    fillRound(v->canvas,shiftRect(frame,2,4),7,C(0,0.5));
@@ -172,6 +195,12 @@ static void drawPopup(View *v) {
    menuItem(v,&p,"DigiPRO Manager...",A_WAVES,0,false);
    menuItem(v,&p,"Export User Waveforms as SysEx...",waves ? A_EXPORT_WAVES : 0,0,false);
    menuItem(v,&p,"Erase User Waveforms...",waves ? A_CLEAR_WAVES : 0,0,false);
+#ifdef MT_DIAGNOSTICS
+   if (d->mode == D_MENU) {
+      menuBreak(v,&p);
+      menuItem(v,&p,"Show Diagnostic Log Folder...",A_LOG,0,false);
+   }
+#endif
 }
 static void frameDialog(View *v, const char *title) {
    fillRound(v->canvas,rect(0,0,MT_GUI_W,MT_GUI_H),0,C(0,0.68));
@@ -186,35 +215,21 @@ static void drawGrid(View *v) {
    Panel *d = &v->panel;
    const bool dest = d->mode == D_DEST, bulk = d->mode == D_BULK;
    const bool pat = dest ? d->group == MT_IN_PATTERN : bulk && d->kind > MT_SX_KITS;
-   char line[144], code[8], name[MT_KIT_NAME+1];
-   const char *choices[] = {"LOAD KIT","SAVE KIT AS","CLEAR KIT","LINK KIT","SAVE AND LINK"};
+   char line[144], code[8];
    if (dest) frameDialog(v,d->destination < 0 ? "Place selected items starting at" : "Choose destination");
-   else if (bulk) {
+   else {
       frameDialog(v,"Export Bulk SysEx");
       const char *modes[] = {"ALL KITS + PATTERNS","KITS","PATTERNS + KITS","PATTERNS ONLY"};
       for (int k = 0; k < 4; ++k) button(v,rect(222+190*k,80,183,27),modes[k],A_TYPE,k,k == d->kind);
-   } else {
-      char id[4]; patternName(d->pattern,id);
-      snprintf(line,sizeof line,"%s   %s",choices[d->operation],d->operation >= K_LINK ? id : "");
-      frameDialog(v,line);
-      if (d->operation >= K_LINK) {
-         button(v,rect(222,80,145,27),"LINK SAVED KIT",A_LINK_SAVE,0,d->operation == K_LINK);
-         button(v,rect(375,80,185,27),"SAVE PLAYING + LINK",A_LINK_SAVE,1,d->operation == K_SAVE_LINK);
-         button(v,rect(568,80,188,27),"KEEP CURRENT / UNLINK",A_UNLINK,0,false);
-         int link = mt_ui_pattern_kit(v->p,d->pattern);
-         if (link >= 0) snprintf(line,sizeof line,"Linked to kit %02d",link+1);
-         else strcpy(line,"Unlinked");
-         labelAt(v,line,785,86,320,12,NOTE);
-      } else labelAt(v,"Choose a slot. Saved kits have a blue dot.",222,88,780,12,LABEL);
    }
    if (dest) labelAt(v,"Orange dots mark occupied slots. Confirm the full plan on the review screen.",222,88,800,12,LABEL);
    for (int k = 0; k < UI_PATTERNS; ++k) {
       Rect r = rect(222 + (k%16)*58,124 + (k/16)*37,53,32);
-      bool used = dest ? d->incoming->occupied[d->group][k] : !bulk && mt_ui_kit_info(v->p,k,NULL);
+      bool used = dest && d->incoming->occupied[d->group][k];
       if (pat) patternName(k,code); else snprintf(code,sizeof code,"%02d",k+1);
       bool on = bulk ? (k >= d->first && k <= d->last) : d->slot == k;
       button(v,r,code,bulk && d->kind == MT_SX_ALL ? 0 : A_SLOT,k,on);
-      if (used) fillRound(v->canvas,rect(maxX(r)-9,minY(r)+4,5,5),2.5,C(on ? DARK : dest ? LOCK : NOTE,1));
+      if (used) fillRound(v->canvas,rect(maxX(r)-9,minY(r)+4,5,5),2.5,C(on ? DARK : LOCK,1));
    }
    if (bulk) {
       char lo[16],hi[16];
@@ -226,18 +241,8 @@ static void drawGrid(View *v) {
       button(v,rect(355,438,125,27),line,d->kind ? A_RANGE : 0,1,d->range);
       labelAt(v,d->kind ? "Choose an endpoint, then click a slot." : "Includes empty slots.",500,445,450,11,LABEL);
       button(v,rect(989,476,156,31),"REVIEW EXPORT",A_EXPORT,d->kind,true);
-   } else if (dest) {
+   } else {
       button(v,rect(222,439,120,28),"BACK",A_BACK,0,false);
       button(v,rect(989,476,156,31),"USE SELECTION",A_APPLY,0,true);
-   } else {
-      bool used = mt_ui_kit_info(v->p,d->slot,name);
-      bool save = d->operation == K_SAVE || d->operation == K_SAVE_LINK;
-      snprintf(line,sizeof line,"Kit %02d   %s%s",d->slot+1,used ? (*name ? name : "Saved") : "Empty",
-               d->slot == mt_ui_kit(v->p) ? "   /   Playing" : "");
-      labelAt(v,line,222,434,750,13,VALUE);
-      if (d->operation >= K_LINK) labelAt(v,mt_ui_pattern_trigs(v->p,d->pattern) ?
-         "The link takes effect on the next selection." : "Empty pattern. Use NOW to recall.",222,458,740,11,MUTED);
-      else if (save && used) labelAt(v,"Saving replaces the kit for every pattern that uses it.",222,458,750,11,LOCK);
-      button(v,rect(968,476,177,31),choices[d->operation],save || used ? A_APPLY : 0,0,save || used);
    }
 }

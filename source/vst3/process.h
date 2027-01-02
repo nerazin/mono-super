@@ -193,6 +193,11 @@ static Result VCALL process(void *self, ProcessData *d) {
    if (!s->p || !d || d->numSamples < 0 || d->numSamples > s->setup.maxSamplesPerBlock ||
        d->numInputs < 0 || d->numOutputs < 0 || (d->numInputs && !d->inputs) || (d->numOutputs && !d->outputs)) return INVALID;
    if (d->numSamples && (!s->active || !s->processing || d->symbolicSampleSize != s->setup.symbolicSampleSize)) return NO;
+#ifdef MT_DIAGNOSTICS
+   MtDiagnostics *diag = mt_diag_instrument(s->p);
+   diag->adapterStart = atomic_load_explicit(&diag->state,memory_order_relaxed) ? mt_diag_clock() : 0;
+   diag->outputs = s->output[0] + s->output[1] + s->output[2];
+#endif
    if (!prepare_block(s, d)) return INVALID;
    const clap_input_events_t in = {s, input_size, input_get};
    const clap_output_events_t out = {&s->block, reply};

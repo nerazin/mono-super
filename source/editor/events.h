@@ -27,6 +27,14 @@ static void drawEditor(View *v, Canvas *g) {
 static void pointer(View *v, int type, int buttonCode, UiEvent e) {
    Panel *d = &v->panel;
    if (!v->visible) return;
+   if (d->mode == D_SLOTS) {
+      int hit = kitHit(&d->kits,e.pos.x,e.pos.y);
+      if (type == POINTER_DOWN && e.clickCount <= 1) kitChoose(v,buttonCode == 3 ? KG_CANCEL : hit);
+      else if (type == POINTER_MOVE || type == POINTER_LEAVE) {
+         if (d->kits.hover != hit) { d->kits.hover = hit; v->dirty = true; }
+      }
+      return;
+   }
    if (d->mode) {
       d->mouse = type == POINTER_LEAVE ? point(-1,-1) : e.pos;
       d->hot = -1;
@@ -123,13 +131,23 @@ static bool handleKey(View *v, UiEvent e, bool down) {
    }
    if (v->field || d->edit) return entryKey(v,k,e.modifierFlags);
    const int dx = (k == UI_RIGHT) - (k == UI_LEFT), dy = (k == UI_DOWN) - (k == UI_UP);
+   if (d->mode == D_SLOTS) {
+      if (e.modifierFlags & (KEY_CTRL|KEY_ALT|KEY_SUPER)) return false;
+      int action = k == 27 ? KG_CANCEL : k == '\r' ? KG_APPLY :
+         dx ? (dx < 0 ? KG_LEFT : KG_RIGHT) : dy ? (dy < 0 ? KG_UP : KG_DOWN) :
+         k == 8 ? KG_BACK : k >= '0' && k <= '9' ? KG_DIGIT + k-'0' : -1;
+      if (action < 0) return false;
+      if (!e.isARepeat || dx || dy || k == 8) kitChoose(v,action);
+      return true;
+   }
    if (d->mode) {
+      if (e.modifierFlags & (KEY_CTRL|KEY_ALT|KEY_SUPER)) return false;
       if (k == 27) { if (!e.isARepeat) cancelPanel(v); }
       else if (d->mode == D_WAVES && (dx || dy)) {
          int slot = mt_ui_wave_browser(v->p)->slot + dx + 8*dy;
          if (d->from < 0 && (unsigned)slot < MT_WAVE_SLOTS) selectWave(v,slot,false);
       } else if (d->mode == D_WAVES && k == kSpace && !e.isARepeat) previewWave(v,!d->playing);
-      else if ((d->mode == D_SLOTS || d->mode == D_DEST) && (dx || dy)) {
+      else if (d->mode == D_DEST && (dx || dy)) {
          int next = d->slot + dx + 16*dy;
          if ((unsigned)next < MT_KITS) d->slot = next;
       } else if (d->mode == D_REPORT || d->mode == D_IMPORT || d->mode == D_FILES) {
@@ -139,7 +157,7 @@ static bool handleKey(View *v, UiEvent e, bool down) {
          d->hot = d->hot < 0 ? (dy < 0 ? d->count-1 : 0) : (d->hot+dy+d->count)%d->count;
       else if (k == '\r' && !e.isARepeat) {
          if (d->hot >= 0 && d->hot < d->count) panelAction(v,d->buttons[d->hot].action,d->buttons[d->hot].arg,false);
-         else if (d->mode == D_SLOTS || d->mode == D_DEST) applyDialog(v,false);
+         else if (d->mode == D_DEST) applyDialog(v,false);
          else if (d->mode == D_NOTICE) ui_closePanel(v);
       }
       return true;
@@ -187,13 +205,19 @@ static bool handleKey(View *v, UiEvent e, bool down) {
 static void platformClose(View *v);
 static void platformResize(View *v);
 static void platformVisible(View *v, bool show);
+static void initView(View *v, const clap_plugin_t *p, MtUi *ui) {
+#ifdef MT_DIAGNOSTICS
+   v->diag = mt_diag_track(p);
+#endif
+   ui_initWithPlugin(v,p,ui);
+   MtWaveBrowser *b = mt_ui_wave_browser(p);
+   if (b && b->open) openWaves(v);
+}
 void *mt_gui_create(const clap_plugin_t *p, MtUi *ui) {
    View *v = calloc(1,sizeof *v);
    if (!v) return NULL;
    v->width = MT_GUI_W; v->height = MT_GUI_H;
-   ui_initWithPlugin(v,p,ui);
-   MtWaveBrowser *b = mt_ui_wave_browser(p);
-   if (b && b->open) openWaves(v);
+   initView(v,p,ui);
    return v;
 }
 void mt_gui_destroy(void *gui) {
@@ -211,7 +235,27 @@ void mt_gui_set_size(void *gui, uint32_t w, uint32_t h) {
    v->dirty = true;
    if (v->platform) platformResize(v);
 }
-int mt_gui_dragged(void *gui, bool w, bool h) { (void)gui; (void)w; (void)h; return 0; }
+int mt_gui_dragged(void *gui, uint32_t width, uint32_t height) {
+   View *v = gui;
+   if (!v->visible || !v->platform) return 0;
+   /* Some hosts keep the opposite dimension fixed at the start of
+    * a side drag. Others use the last constrained rectangle. */
+   const bool w = width != v->width, h = height != v->height;
+   const double now = seconds();
+   int edge = w != h ? (w ? 1 : 2) : 0;
+   if (!edge && now-v->proposedAt < kResizePause) {
+      if (v->edge == 1 && height == v->proposalH) edge = 1;
+      if (v->edge == 2 && width == v->proposalW) edge = 2;
+   }
+#ifdef _WIN32
+   if (!edge && w && h && GetKeyState(VK_LBUTTON) < 0) edge = 3;
+#endif
+   v->proposalW = width;
+   v->proposalH = height;
+   v->proposedAt = now;
+   v->edge = edge;
+   return edge;
+}
 void mt_gui_resized(void *gui) { ui_resized(gui); }
 void mt_gui_loaded(void *gui) {
    View *v = gui;
@@ -228,6 +272,7 @@ void mt_gui_show(void *gui) {
 }
 void mt_gui_hide(void *gui) {
    View *v = gui;
+   if (v->focused) focusChanged(v,false);
    v->visible = false;
    atomic_store(&v->ui->learn_input,false);
    ui_closeEditing(v);

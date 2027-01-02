@@ -64,7 +64,12 @@ VST_TYPE(Event);
 
 /* This ID identifies the instrument in projects. Keep it across versions.
  * SMTG_INLINE_UID handles the COM byte order on Windows. */
+#ifdef MT_DIAGNOSTICS
+/* The local test instrument can coexist with the release in one DAW. */
+static const UID mono_super_cid = SMTG_INLINE_UID(0xD6742498, 0x327B445F, 0xA91485F7, 0x5E0F84F1);
+#else
 static const UID mono_super_cid = SMTG_INLINE_UID(0x145EF174, 0xE78E4A8F, 0x9080365B, 0xFD2EACC4);
+#endif
 #if defined(__APPLE__)
 #define VIEW_API Steinberg_kPlatformTypeNSView
 #elif defined(_WIN32)

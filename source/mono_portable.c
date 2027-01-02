@@ -9,6 +9,7 @@
 #include <time.h>
 #include "mono_track_ui.h"
 #include "mono_version.h"
+#include "mono_diagnostics.h"
 #include "mono_lfo_graph.h"
 #ifndef MT_COMMIT
 #define MT_COMMIT "unknown"
@@ -28,7 +29,6 @@ static double seconds(void);
 static uint32_t defaultWidth = MT_GUI_W;
 static void followSettings(void);
 #include "editor/files.h"
-#include "editor/dialog.h"
 #include "editor/view.h"
 #include "editor/graphics.h"
 #include "editor/methods.h"

@@ -302,6 +302,14 @@ int mt_ui_sysex_kit(const clap_plugin_t *p, uint8_t *out);   /* the kit being pl
 #define MT_WINDOW_API CLAP_WINDOW_API_COCOA
 #elif defined(_WIN32)
 #define MT_WINDOW_API CLAP_WINDOW_API_WIN32
+/* Keep the embedded window when changing the track it displays. */
+void mt_gui_rebind(void *gui, const clap_plugin_t *p, MtUi *ui);
+#ifdef MT_VST3
+void *mt_vst3_window(const clap_plugin_t *instrument);
+bool mt_gui_host_key(void *gui, bool down, uint16_t ch, int code, unsigned mods);
+void mt_gui_host_focus(void *gui, bool focused);
+bool mt_gui_host_wheel(void *gui, double distance);
+#endif
 #else
 #define MT_WINDOW_API CLAP_WINDOW_API_X11
 void mt_gui_pump(void *gui, clap_id timer);
@@ -314,7 +322,7 @@ void *mt_gui_create(const clap_plugin_t *p, MtUi *ui);
 void mt_gui_destroy(void *gui);
 bool mt_gui_set_parent(void *gui, void *parent);
 void mt_gui_set_size(void *gui, uint32_t w, uint32_t h);
-int mt_gui_dragged(void *gui, bool w, bool h);   /* adjust_size asks with another width, height: the sides that this drag of the window has moved (1 width, 2 height); 0: no drag */
+int mt_gui_dragged(void *gui, uint32_t width, uint32_t height);   /* proposed size, returns 1 for width, 2 height, 3 corner, 0 to fit */
 void mt_gui_resized(void *gui);   /* the host gave it a new size */
 void mt_gui_loaded(void *gui);   /* a state was loaded under it */
 void mt_gui_show(void *gui);

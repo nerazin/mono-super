@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 #include <stdio.h>
+#include "../source/mono_version.h"
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -29,7 +30,7 @@ static void *module_open(const char *arg) {
 #if defined(__APPLE__)
       suffix = "/Contents/MacOS/Mono Super";
 #elif defined(_WIN32)
-      if (!strcmp(arg+n-5, ".vst3")) suffix = "/Contents/x86_64-win/Mono Super.vst3";
+      if (!strcmp(arg+n-5, ".vst3")) suffix = "/Contents/x86_64-win/" MT_NAME ".vst3";
 #else
       if (!strcmp(arg+n-5, ".vst3")) suffix = "/Contents/x86_64-linux/Mono Super.so";
 #endif

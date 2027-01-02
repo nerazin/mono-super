@@ -67,6 +67,9 @@ def check_binary(system, data):
         offset, = struct.unpack_from("<I", data, 0x3c)
         require(data.startswith(b"MZ") and data[offset:offset+6] == b"PE\0\0\x64\x86"
                 and struct.unpack_from("<H", data, offset + 22)[0] & 0x2000, "expected an x64 DLL")
+        # Also reject a diagnostic module renamed to match a release filename.
+        require(b"Mono Super Test" not in data and "Mono Super Test".encode("utf-16le") not in data,
+                "diagnostic module in release archive")
 
 
 def archive(directory, system, fmt):

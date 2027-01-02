@@ -7,11 +7,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "mono_version.h"
+#include "mono_diagnostics.h"
 #include "vst3/api.h"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #elif defined(_WIN32)
+#include "mono_track_ui.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif

@@ -37,15 +37,17 @@
 
 /* Plug-ins share one host process, and Objective-C classes one namespace: the version keeps builds apart. */
 #ifdef MT_VST3
-#define MTEditorView MonoSuperVST3EditorView_1_0_0
-#define MTBulkView MonoSuperVST3BulkView_1_0_0
-#define MTWaveView MonoSuperVST3WaveView_1_0_0
-#define MTImportView MonoSuperVST3ImportView_1_0_0
+#define MTEditorView MonoSuperVST3EditorView_1_0_1_50
+#define MTBulkView MonoSuperVST3BulkView_1_0_1_50
+#define MTWaveView MonoSuperVST3WaveView_1_0_1_50
+#define MTKitView MonoSuperVST3KitView_1_0_1_50
+#define MTImportView MonoSuperVST3ImportView_1_0_1_50
 #else
-#define MTEditorView MonoSuperEditorView_1_0_0
-#define MTBulkView MonoSuperBulkView_1_0_0
-#define MTWaveView MonoSuperWaveView_1_0_0
-#define MTImportView MonoSuperImportView_1_0_0
+#define MTEditorView MonoSuperEditorView_1_0_1_50
+#define MTBulkView MonoSuperBulkView_1_0_1_50
+#define MTWaveView MonoSuperWaveView_1_0_1_50
+#define MTKitView MonoSuperKitView_1_0_1_50
+#define MTImportView MonoSuperImportView_1_0_1_50
 #endif
 
 enum { C_TITLE, C_KNOB, C_TAB, C_SLIDER, C_SWITCH, C_KEYS, C_PAD, C_CLEAR, C_COPY, C_PASTE, C_LEN, C_SPEED, C_PAGE, C_PCOPY, C_PPASTE, C_PLOCKS, C_REC, C_ERASE, C_SETUP, C_CLOSE, C_MENU, C_KEEP, C_PATTERN, C_GRID, C_GCOPY, C_GPASTE, C_PCHANGE, C_LANE, C_TRACK, C_MACHINE, C_LANES,
@@ -390,12 +392,14 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
 - (void)stopRefresh;
 - (void)closeEditing;
 - (void)closeWaves;
+- (void)closeKits;
 - (void)takeKeys;
 - (void)resized;
 - (void)holdEdges;
 - (int)draggedWidth:(BOOL)w height:(BOOL)h;
 @end
 
+#include "mono_kit_view.h"
 #include "mono_digipro_view.h"
 #include "mono_sysex_view.h"
 
@@ -408,6 +412,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    int _n, _tab;
    uint64_t _sig[C_MAX];
    BOOL _keys, _tookSpace;
+   BOOL _reserved[128];  /* unassigned typing keys down in this view */
    BOOL _focus;         /* the window had the keys when last drawn */
    unsigned _heldMouse, _heldKey, _heldLatch, _edited, _downShift;   /* step masks; _downShift: pressed with Shift */
    uint32_t _keySeen;                    /* the host notes seen (MtUi.keys_count) */
@@ -430,6 +435,7 @@ static void drawIcon(int machine, NSPoint o, NSColor *color) {
    unsigned _routeHot;
    NSMenu *_menu;       /* the pop-up menu while it is open */
    MTWaveView *_manager;
+   MTKitView *_kitChooser;
    unsigned _recall;    /* ignore an open file or link panel after a state restore */
    int _list, _listId, _listNow, _listRow;   /* a list open on control _list, for parameter _listId: the value shown, the line under the pointer, */
    uint64_t _listSteps; /* or the locks of these steps, held when it opened, */
@@ -1598,61 +1604,29 @@ static NSRect faderRail(const Ctl *c) {
    drawText(text, NSMakeRect(NSMinX(c->r)+6, NSMinY(c->r)+4, 106, 14), 10, NSFontWeightSemibold, C(color, 1), NSTextAlignmentCenter);
    drawText("▾", NSMakeRect(NSMaxX(c->r)-22, NSMinY(c->r)+2, 16, 16), 12, NSFontWeightMedium, C(color, 1), NSTextAlignmentCenter);
 }
-- (void)assignPatternKit:(NSMenuItem *)item {
-   if (!self.superview) return;
-   const int k = [item.representedObject intValue], kit = (int)item.tag;
-   if (kit == -2) {
-      MTEditorView *me = self;
-      const unsigned recall = _recall;
-      NSAlert *ask = [NSAlert new];
-      ask.messageText = [NSString stringWithFormat:@"Save playing kit and link %@", patternTitle(k)];
-      ask.informativeText = @"Enter a kit number from 1 to 128. Saving replaces that slot for every pattern that uses it.";
-      NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 22)];
-      field.integerValue = mt_ui_kit(_p)+1;
-      ask.accessoryView = field;
-      [ask addButtonWithTitle:@"Save and Link"];
-      [ask addButtonWithTitle:@"Cancel"];
-      ask.window.initialFirstResponder = field;
-      if ([ask runModal] != NSAlertFirstButtonReturn || !me.superview || recall != me->_recall) return;
-      NSScanner *number = [NSScanner scannerWithString:field.stringValue];
-      NSInteger n;
-      if (![number scanInteger:&n] || !number.isAtEnd || n < 1 || n > MT_KITS || !mt_ui_save_link(me->_p, k, (int)n-1)) { NSBeep(); return; }
-   } else if (!mt_ui_link_kit(_p, k, kit)) { NSBeep(); return; }
+- (void)openKits:(int)op pattern:(int)pattern {
+   if (_kitChooser || _manager || _track < 0 || !self.superview) return;
+   [self closeField:2];
+   [self closeList];
+   [self endScroll];
+   [self endOwn];
+   [self letKeysGo];
+   _heldMouse = _heldLatch = 0;
+   _kitChooser = [[MTKitView alloc] initWithPlugin:_p op:op pattern:pattern];
+   [self addSubview:_kitChooser];
+   [self.window makeFirstResponder:_kitChooser];
+}
+- (void)closeKits {
+   if (!_kitChooser) return;
+   [_kitChooser removeFromSuperview];
+   _kitChooser = nil;
    _hasAt = 0;
-   [self tick:nil];
+   [self takeKeys];
+   self.needsDisplay = YES;
 }
 - (void)openKitLink:(const Ctl *)c {
-   MTEditorView *me = self;
-   [self endScroll];
-   [self letKeysGo];
-   const int k = _cursor, linked = mt_ui_pattern_kit(_p, k), playing = mt_ui_kit(_p);
-   NSMenu *menu = [NSMenu new];
-   menu.autoenablesItems = NO;
-   NSString *title = [NSString stringWithFormat:@"%@   ·   %@", patternTitle(k), mt_ui_pattern_trigs(_p,k) ?
-                         @"On next selection" : @"Empty pattern  ·  Use NOW to recall"];
-   [menu addItemWithTitle:title action:nil keyEquivalent:@""].enabled = NO;
-   void (^choice)(NSString *, int) = ^(NSString *text, int kit) {
-      NSMenuItem *it = [menu addItemWithTitle:text action:@selector(assignPatternKit:) keyEquivalent:@""];
-      it.target = me;
-      it.representedObject = @(k);
-      it.tag = kit;
-      if (kit == linked) it.state = NSControlStateValueOn;
-   };
-   choice(@"Keep Current Kit (Unlink)", -1);
-   choice(@"Save Playing Kit and Link…", -2);
-   BOOL first = YES;
-   for (int n = 0; n < MT_KITS; ++n) {
-      char name[MT_KIT_NAME+1];
-      const BOOL saved = mt_ui_kit_info(_p, n, name);
-      if (!saved && n != linked) continue;
-      if (first) { [menu addItem:NSMenuItem.separatorItem]; first = NO; }
-      choice([NSString stringWithFormat:@"Kit %02d%@%@", n+1, *name ? [@"   " stringByAppendingString:@(name)] : @"",
-              !saved ? @"   (missing)" : n == playing ? @"   (playing)" : @""], n);
-      menu.itemArray.lastObject.enabled = saved;
-   }
-   _menu = menu;
-   [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(c->r), NSMaxY(c->r)+2) inView:self];
-   me->_menu = nil;
+   (void)c;
+   [self openKits:K_LINK pattern:_cursor];
 }
 - (void)moveCursor:(int)k {
    if (k < 0 || k >= UI_PATTERNS || k == _cursor) return;
@@ -2026,7 +2000,7 @@ static NSRect faderRail(const Ctl *c) {
    [self setHover:i >= 0 && _c[i].kind == C_MENU ? i : [self valueHit:pt]];
 }
 - (void)mouseMoved:(NSEvent *)e {
-   if (_manager) return;
+   if (_kitChooser || _manager) return;
    _scrollTouch = NO;   /* no finger scrolls while the pointer moves: no hold is left on if its end never came */
    if (_pinLoose) [self movePin:[self convertPoint:e.locationInWindow fromView:nil]];
    else if (_list >= 0) [self hoverList:[self convertPoint:e.locationInWindow fromView:nil]];
@@ -2634,7 +2608,7 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
 }
 - (void)openWaves:(NSMenuItem *)m {
    (void)m;
-   if (_manager || _track < 0 || !self.superview) return;
+   if (_kitChooser || _manager || _track < 0 || !self.superview) return;
    [self closeField:2];
    [self closeList];
    [self showSetup:-1];
@@ -2718,21 +2692,7 @@ static int percent(double width) { return (int)lround(100 * width / MT_GUI_W); }
 - (BOOL)saveKitNumber:(int)n { return mt_ui_kit_save(_p, n - 1); }
 - (BOOL)clearKitNumber:(int)n { return mt_ui_kit_clear(_p, n - 1); }
 - (void)askKit:(NSMenuItem *)m {
-   const BOOL save = m.tag == 1, clear = m.tag == 2;
-   MTEditorView *me = self;
-   NSAlert *ask = [NSAlert new];
-   ask.messageText = clear ? @"Clear kit number" : save ? @"Save the kit being played as kit number" : @"Load kit number";
-   ask.informativeText = clear ? @"1 to 128. That kit is emptied in the memory, as the unit's CLEAR KIT does. The kit being played stays as it is."
-                       : save ? @"1 to 128. What that kit held is replaced." : @"1 to 128. What was changed in the kit being played and not saved is lost.";
-   NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 22)];
-   field.integerValue = mt_ui_kit(_p) + 1;
-   ask.accessoryView = field;
-   [ask addButtonWithTitle:clear ? @"Clear" : save ? @"Save" : @"Load"];
-   [ask addButtonWithTitle:@"Cancel"];
-   ask.window.initialFirstResponder = field;
-   if ([ask runModal] != NSAlertFirstButtonReturn || !me.superview) return;
-   const int n = (int)field.integerValue;
-   if (!(clear ? [me clearKitNumber:n] : save ? [me saveKitNumber:n] : [me loadKitNumber:n])) NSBeep();   /* no such number, or nothing was put there */
+   [self openKits:(int)m.tag pattern:-1];
 }
 - (void)exportPattern:(NSMenuItem *)m {
    (void)m;
@@ -3182,6 +3142,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 /* Up, Down and Return move in a list and pick from it. Esc closes a list, else puts back a pin being dragged, else closes a setup window, else lets go of latched trigs, else of a selected page, else closes the editor. A monitor sees it whatever has the window's keys,
  * so Esc and the capture shortcut work with KEYBOARD CAPTURE off too. Leave text entry to the field. */
 - (NSEvent *)escape:(NSEvent *)e {
+   if (_kitChooser) return self.window && e.window == self.window && [_kitChooser handleKey:e] ? nil : e;
    if (_manager) return self.window && e.window == self.window && [_manager handleKey:e] ? nil : e;
    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
    if (!(e.modifierFlags & mods) && self.window && e.window == self.window && !_menu && !_field &&
@@ -3250,7 +3211,8 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 /* Does not make the window key: the editor takes keys only once its window has the focus. */
 - (void)takeKeys {
-   if (_manager) [_manager takeKeys];
+   if (_kitChooser) [self.window makeFirstResponder:_kitChooser];
+   else if (_manager) [_manager takeKeys];
    else if (_keys && !_field) [self.window makeFirstResponder:self];
 }
 /* A key released while another window has focus never arrives. */
@@ -3266,12 +3228,14 @@ static uint64_t mixText(uint64_t h, const char *t) {
 
 /* The window is going away: no trig stays held and no gesture stays open. */
 - (void)closeEditing {
+   [self closeKits];
    [self closeWaves];
    [self closeList];
    [_menu cancelTrackingWithoutAnimation];
    [self closeField:2];
    [self endPin:NO];
    _heldMouse = _heldKey = _heldLatch = 0;
+   memset(_reserved,0,sizeof _reserved);
    _tookSpace = NO;
    _pageSel = NO;
    if (_dragId >= 0) [self endDrag];
@@ -3457,6 +3421,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 /* A state loaded meanwhile stays as it is: what a pin would put back is the old one's. */
 - (void)loaded {
+   [self closeKits];
    ++_recall;
    [_menu cancelTrackingWithoutAnimation];
    [_manager resign];   /* drop any pending name or drag before the editor rebuild */
@@ -3656,6 +3621,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 - (void)letKeysGo {
    _heldKey = 0;
+   memset(_reserved,0,sizeof _reserved);
    _tookSpace = NO;
    [self erase:NO by:2];
    [self rec:NO by:2];
@@ -3691,6 +3657,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
    if (!self.window.isKeyWindow) [self.window makeKeyAndOrderFront:nil];
 }
 - (void)rightMouseDown:(NSEvent *)e {
+   if (_kitChooser) return;
    [self selectWindow];
    if (_rhythmScroll >= 0) [self endScroll];
    if (_list >= 0) { [self closeList]; return; }
@@ -3710,6 +3677,7 @@ static uint64_t mixText(uint64_t h, const char *t) {
 }
 - (void)rightMouseUp:(NSEvent *)e { (void)e; [self endLane]; }
 - (void)mouseDown:(NSEvent *)e {
+   if (_kitChooser) return;
    const NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
    if (_rhythmScroll >= 0) [self endScroll];
    if (_list >= 0) {   /* a click on a line picks it, anywhere else closes the list */
@@ -4074,6 +4042,7 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
    [self tick:nil];
 }
 - (void)scrollWheel:(NSEvent *)e {
+   if (_kitChooser) return;
    if (_list >= 0) return;   /* the knob under it stays */
    const double px = [self scrolled:e];
    _scrollTouch = (e.phase & (NSEventPhaseBegan | NSEventPhaseStationary | NSEventPhaseChanged)) != 0;
@@ -4172,6 +4141,7 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
    return -1;
 }
 - (void)keyDown:(NSEvent *)e {
+   if (_kitChooser) return;
    if (_manager) { [super keyDown:e]; return; }
    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
    if (e.keyCode == kSpace) {
@@ -4188,7 +4158,18 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
       return;
    }
    const int k = e.modifierFlags & mods ? -1 : [self padForKey:e];
-   if (k < 0) { [super keyDown:e]; return; }   /* every other key stays the host's */
+   if (k < 0) {
+      /* Keep the unused typing keys silent while the editor has capture.
+       * Leave text fields, transport, function keys and shortcuts alone. */
+      if (_keys && !_field && self.window.firstResponder == self &&
+          !(e.modifierFlags & (mods | NSEventModifierFlagShift)) &&
+          e.keyCode < 128 && e.charactersIgnoringModifiers.length == 1) {
+         unichar c = [e.charactersIgnoringModifiers characterAtIndex:0];
+         if (c > ' ' && c < 127) { _reserved[e.keyCode] = YES; return; }
+      }
+      [super keyDown:e];
+      return;
+   }
    if (e.isARepeat) return;
    if (k < UI_PAGE) {
       _heldKey |= 1u << k;
@@ -4202,7 +4183,9 @@ static double controlDelta(const Ctl *c, NSEvent *e, double distance, double ran
 }
 /* A release is taken with any modifier, or a hold would not end. */
 - (void)keyUp:(NSEvent *)e {
+   if (_kitChooser) return;
    if (_manager) { [super keyUp:e]; return; }
+   if (e.keyCode < 128 && _reserved[e.keyCode]) { _reserved[e.keyCode] = NO; return; }
    if (e.keyCode == kSpace && _tookSpace) { _tookSpace = NO; return; }
    const int k = [self padForKey:e];
    if (k < 0 || (k < UI_PAGE && !(_heldKey >> k & 1))) { [super keyUp:e]; return; }
@@ -4243,7 +4226,10 @@ void mt_gui_set_size(void *gui, uint32_t w, uint32_t h) {
    v.needsDisplay = YES;
    [v holdEdges];
 }
-int mt_gui_dragged(void *gui, bool w, bool h) { return [(__bridge MTEditorView *)gui draggedWidth:w height:h]; }
+int mt_gui_dragged(void *gui, uint32_t w, uint32_t h) {
+   MTEditorView *v = (__bridge MTEditorView *)gui;
+   return [v draggedWidth:w != v.frame.size.width height:h != v.frame.size.height];
+}
 void mt_gui_resized(void *gui) { [(__bridge MTEditorView *)gui resized]; }
 void mt_gui_loaded(void *gui) { [(__bridge MTEditorView *)gui loaded]; }
 void mt_gui_show(void *gui) {
