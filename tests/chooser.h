@@ -32,6 +32,7 @@ static HWND chooser_window(const char *title) {
 static WCHAR selected_name[4352];
 static void choose_file(const char *title, const char *suggestion, bool cancel) {
    HWND w = chooser_window(title);
+   HWND button = GetDlgItem(w,cancel ? IDCANCEL : IDOK);
    if (!cancel) {
       HWND edit = NULL;
       for (int i = 0; i < 80 && !edit; ++i) {
@@ -52,14 +53,20 @@ static void choose_file(const char *title, const char *suggestion, bool cancel) 
       CHECK(MultiByteToWideChar(CP_ACP,0,test_home,-1,dir,4096),"test directory");
       swprintf(selected_name,4352,L"%ls\\Kit + \u00c9\u0436.syx",dir);
       WCHAR actual[4352];
-      SendMessageW(edit,WM_SETTEXT,0,(LPARAM)selected_name);
+      /* Edit the selection as a user would. The shell's ComboBox needs
+       * the change notification before activating its default button. */
+      SendMessageW(edit,EM_SETSEL,0,-1);
+      SendMessageW(edit,EM_REPLACESEL,TRUE,(LPARAM)selected_name);
+      pump();
       CHECK(SendMessageW(edit,WM_GETTEXT,4352,(LPARAM)actual) && !wcscmp(actual,selected_name),
-            "set Unicode filename (%lu)",(unsigned long)GetLastError());
+            "set Unicode filename for %s (%lu)",title,(unsigned long)GetLastError());
    }
-   int button = cancel ? IDCANCEL : IDOK;
-   PostMessageW(w,WM_COMMAND,MAKEWPARAM(button,BN_CLICKED),(LPARAM)GetDlgItem(w,button));
+   CHECK(button && IsWindowEnabled(button) && PostMessageW(button,BM_CLICK,0,0),
+         "activate %s in %s",cancel ? "Cancel" : "OK",title);
    for (int i = 0; i < 300 && IsWindow(w); ++i) pump();
-   CHECK(!IsWindow(w),"Windows chooser still open");
+   CHECK(!IsWindow(w),"%s still open after %s (%s, enabled %d, popup %d)",title,
+         cancel ? "Cancel" : "OK",suggestion ? suggestion : "open",
+         IsWindowEnabled(w),GetLastActivePopup(w) != w);
    for (int i = 0; i < 4; ++i) pump();
 }
 static FILE *open_selection(void) { return _wfopen(selected_name,L"rb"); }
