@@ -90,7 +90,12 @@ static void gesture_test(void) {
          ProcessData data = {.symbolicSampleSize=V_F32,.numSamples=256};
          for (int j = 0; j < 12; ++j) CHECK(!pair.proc->lpVtbl->process(pair.proc,&data),"drag audio");
       }
-      pump(); flush_gestures();
+      /* Allow the controller's UI timer to run even when a redraw
+       * consumed an entire iteration of the host event loop. */
+      for (int j = 0; j < 12; ++j) {
+         pump(); flush_gestures();
+         if (edits.values >= i) break;
+      }
       CHECK(edits.begins == 1 && edits.open && !edits.ends && edits.values == i &&
             !edits.restarts && !edits.dirty,"split or missing edit on move %d (%d/%d/%d, refresh %d, dirty %d)",
             i,edits.begins,edits.values,edits.ends,edits.restarts,edits.dirty);
@@ -139,17 +144,28 @@ static State project_snapshot(void) {
    return snapshot;
 }
 /* The DAW can take the view away before button-up. */
+static double interrupted_value;
 static void interrupted_drag(void) {
    pump(); flush_gestures();
    watch_edits(FILTER_BASE);
+   const double original = read_value(FILTER_BASE);
    parent_input(DOWN,529,102);
-   parent_input(DRAG,529,read_value(FILTER_BASE) < 64 ? 89 : 115);
-   pump(); flush_gestures();
-   CHECK(edits.open && edits.begins == 1 && edits.values == 1,"start interrupted drag");
+   parent_input(DRAG,529,original < 64 ? 89 : 115);
+#ifdef __linux__
+   pump();  /* deliver queued X events */
+#endif
+   flush_gestures();
+   interrupted_value = read_value(FILTER_BASE);
+   /* The move may still be queued until the next timer or removal. */
+   CHECK(edits.open && edits.begins == 1 && edits.values <= 1 && original != interrupted_value,
+         "start interrupted drag %d/%d/%d, %g -> %g",edits.begins,edits.values,edits.ends,original,interrupted_value);
 }
 static void check_interrupted_drag(void) {
    flush_gestures();
-   CHECK(!edits.open && edits.begins == 1 && edits.ends == 1,"unbalanced gesture on hide or removal");
+   CHECK(!edits.open && edits.begins == 1 && edits.values == 1 && edits.ends == 1 &&
+         fabs(edits.after[0]-interrupted_value) < 1e-6,
+         "interrupted drag %d/%d/%d, final %g expected %g",edits.begins,edits.values,edits.ends,
+         edits.after[0],interrupted_value);
    edits.watch = false;
 }
 static void recall(State *snapshot) {
@@ -184,12 +200,20 @@ static void lock_test(void) {
          "two-step lock drag touched the knob or sent %d dirty notifications",edits.dirty);
    /* Lock both pads at the lower end. A second drag against the
     * same stop leaves every byte as it was. */
+   State limit;
    for (int i = 0; i < 2; ++i) {
       parent_input(DOWN,529,102);
       parent_input(DRAG,529,333);
       parent_input(UP,529,333);
       pump();
+      State now = project_snapshot();
+      if (!i) limit = now;
+      else {
+         CHECK(limit.size == now.size && !memcmp(limit.data,now.data,now.size),"identical locks changed state");
+         free(now.data);
+      }
    }
+   free(limit.data);
    CHECK(edits.dirty == 2,"identical locks sent another edit (%d total)",edits.dirty);
    recall(&before);
    recall(&locked);

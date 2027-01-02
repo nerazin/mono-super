@@ -40,8 +40,13 @@ static void choose_file(const char *title, const char *suggestion, bool cancel) 
       }
       CHECK(edit,"Windows file name field");
       if (suggestion) {
-         char initial[128];
-         CHECK(GetWindowTextA(edit,initial,sizeof initial) && !strcmp(initial,suggestion),"save name: %s",initial);
+         /* Explorer can hide the default extension in the edit control.
+          * Check the selected file on disk with its full .syx name. */
+         char initial[128] = {0};
+         size_t n = strlen(suggestion);
+         CHECK(GetWindowTextA(edit,initial,sizeof initial) &&
+               (!strcmp(initial,suggestion) || (n > 4 && !strcmp(suggestion+n-4,".syx") &&
+                strlen(initial) == n-4 && !strncmp(initial,suggestion,n-4))),"save name: %s",initial);
       }
       WCHAR dir[4096];
       CHECK(MultiByteToWideChar(CP_ACP,0,test_home,-1,dir,4096),"test directory");
