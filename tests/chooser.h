@@ -91,14 +91,54 @@ static void start_desktop(void) {
          sd_bus_request_name(desktop,"org.freedesktop.portal.Desktop",0) > 0,"use a private dbus-run-session");
    snprintf(selected_name,sizeof selected_name,"%s/Kit + \u00c9\u0436.syx",test_home);
 }
-static void choose_file(const char *title, const char *suggestion, bool cancel) {
+static void await_request(void) {
    for (int i = 0; i < 300 && !request; ++i) {
       pump();
       CHECK(sd_bus_process(desktop,NULL) >= 0,"portal connection");
       usleep(3000);
    }
+   CHECK(request,"portal request");
+}
+static bool closed;
+static int close_request(sd_bus_message *m, void *data, sd_bus_error *error) {
+   (void)data; (void)error;
+   closed = sd_bus_message_is_method_call(m,"org.freedesktop.portal.Request","Close") > 0;
+   return 1;
+}
+/* Hold the reply while the editor is destroyed. Close must address
+ * the same object that the desktop would return. */
+static void hold_request(void) {
+   await_request();
+   CHECK(sd_bus_message_skip(request,"ss") > 0 &&
+         sd_bus_message_enter_container(request,'a',"{sv}") > 0,"held options");
+   while (sd_bus_message_enter_container(request,'e',"sv") > 0) {
+      const char *key, *token;
+      CHECK(sd_bus_message_read(request,"s",&key) > 0,"held key");
+      if (!strcmp(key,"handle_token")) {
+         char path[256];
+         CHECK(sd_bus_message_read(request,"v","s",&token) > 0 && *token,"request token");
+         snprintf(path,sizeof path,"/org/freedesktop/portal/desktop/request/%s/%s",
+                  sd_bus_message_get_sender(request)+1,token);
+         for (char *s = path; *s; ++s) if (*s == '.') *s = '_';
+         CHECK(sd_bus_add_object(desktop,NULL,path,close_request,NULL) >= 0,"held request path");
+         return;
+      }
+      CHECK(sd_bus_message_skip(request,"v") > 0 && sd_bus_message_exit_container(request) >= 0,"held value");
+   }
+   CHECK(false,"missing request token");
+}
+static void check_request_closed(void) {
+   for (int i = 0; i < 300 && !closed; ++i) {
+      CHECK(sd_bus_process(desktop,NULL) >= 0,"close connection");
+      usleep(3000);
+   }
+   CHECK(closed,"unanswered portal request survived editor removal");
+   request = sd_bus_message_unref(request);
+}
+static void choose_file(const char *title, const char *suggestion, bool cancel) {
+   await_request();
    const char *parent, *actual;
-   CHECK(request && !strcmp(sd_bus_message_get_member(request),suggestion ? "SaveFile" : "OpenFile") &&
+   CHECK(!strcmp(sd_bus_message_get_member(request),suggestion ? "SaveFile" : "OpenFile") &&
          sd_bus_message_read(request,"ss",&parent,&actual) > 0 &&
          !strncmp(parent,"x11:",4) && strtoul(parent+4,NULL,16) && !strcmp(actual,title),"portal: %s",title);
    bool filters = false, name = false, folder = false;

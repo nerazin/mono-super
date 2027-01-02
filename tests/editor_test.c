@@ -631,13 +631,22 @@ static void test_clap(void) {
       click(28,27); click(120,350);
       dialog = chooser_window("Import SysEx");
    }
+#elif defined(__linux__)
+   if (getenv("MONO_TEST_DIALOGS")) {
+      click(28,27); click(120,350);
+      hold_request();
+   }
 #endif
    g->destroy(p);
 #ifdef _WIN32
    if (dialog) {
       for (int i = 0; i < 100 && (IsWindow(dialog) || !IsWindowEnabled(owner)); ++i) parent_idle();
-      CHECK(!IsWindow(dialog) && IsWindowEnabled(owner),"orphaned chooser or disabled owner after editor removal");
+      CHECK(!IsWindow(dialog) && IsWindowEnabled(owner),
+            "after editor removal: dialog alive %d, visible %d, owner alive %d, enabled %d",
+            IsWindow(dialog),IsWindowVisible(dialog),IsWindow(owner),IsWindowEnabled(owner));
    }
+#elif defined(__linux__)
+   if (getenv("MONO_TEST_DIALOGS")) check_request_closed();
 #endif
    CHECK(!child_count(),"CLAP child left after destroy");
 #ifdef __linux__

@@ -7,6 +7,7 @@
 struct FilePicker {
    HMODULE module;
    HWND owner;
+   DWORD thread;
    _Atomic int refs, status;
    _Atomic bool cancel;
    IFileDialog *dialog;
@@ -16,8 +17,18 @@ struct FilePicker {
 static void pickerRelease(FilePicker *q) {
    if (atomic_fetch_sub(&q->refs,1) == 1) free(q);
 }
+/* Wake the modal shell loop immediately, including while it is still
+ * initializing the folder view. Only target this request's own dialog. */
+static BOOL CALLBACK cancelPicker(HWND w, LPARAM arg) {
+   FilePicker *q = (FilePicker *)arg;
+   WCHAR cls[32];
+   if (GetWindow(w,GW_OWNER) != q->owner || !GetClassNameW(w,cls,32) || wcscmp(cls,L"#32770")) return TRUE;
+   PostMessageW(w,WM_CLOSE,0,0);
+   return FALSE;
+}
 static void pickerDismiss(FilePicker *q) {
    atomic_store(&q->cancel,true);
+   if (atomic_load(&q->status) == PICK_WAIT) EnumThreadWindows(q->thread,cancelPicker,(LPARAM)q);
    pickerRelease(q);
 }
 /* Show runs the STA message loop. Close must run on that same thread. */
@@ -99,7 +110,7 @@ static FilePicker *pickerStart(View *v, const char *title, const char *saveAs) {
       return NULL;
    }
    for (WCHAR *s = q->folder; *s; ++s) if (*s == '/') *s = '\\';
-   HANDLE thread = CreateThread(NULL,0,runPicker,q,0,NULL);
+   HANDLE thread = CreateThread(NULL,0,runPicker,q,0,&q->thread);
    if (!thread) { FreeLibrary(q->module); free(q); return NULL; }
    CloseHandle(thread);
    return q;

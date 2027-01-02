@@ -3,14 +3,15 @@
  * inside the host, or leaving callbacks there when the view is removed.
  * SPDX-License-Identifier: GPL-3.0-only */
 #include <systemd/sd-bus.h>
+#include <systemd/sd-id128.h>
 
 #define PORTAL "org.freedesktop.portal.Desktop"
 #define DESKTOP "/org/freedesktop/portal/desktop"
 #define REQUEST "org.freedesktop.portal.Request"
 struct FilePicker {
    sd_bus *bus;
-   sd_bus_message *early;
-   char handle[256], path[PATH_CAP];
+   sd_bus_message *pending, *early;
+   char token[SD_ID128_STRING_MAX], handle[256], path[PATH_CAP];
    int status;
 };
 static int hexDigit(char c) {
@@ -87,6 +88,16 @@ static int portalOwner(sd_bus_message *m, void *data, sd_bus_error *error) {
    return 0;
 }
 static void pickerDismiss(FilePicker *q) {
+   /* If the host removes the view before the method reply, the request
+    * can still be open. The portal defines its path from our bus name
+    * and handle_token. Never wait for the connection on teardown. */
+   const char *sender;
+   if (q->status == PICK_WAIT && !q->pending && !*q->handle && q->bus && sd_bus_is_ready(q->bus) > 0 &&
+       sd_bus_get_unique_name(q->bus,&sender) >= 0 && *sender == ':') {
+      int n = snprintf(q->handle,sizeof q->handle,DESKTOP "/request/%s/%s",sender+1,q->token);
+      if (n < 0 || (size_t)n >= sizeof q->handle) *q->handle = 0;
+      for (char *s = q->handle; *s; ++s) if (*s == '.') *s = '_';
+   }
    if (q->status == PICK_WAIT && *q->handle) {
       sd_bus_message *m = NULL;
       if (sd_bus_message_new_method_call(q->bus,&m,PORTAL,q->handle,REQUEST,"Close") >= 0) {
@@ -95,6 +106,7 @@ static void pickerDismiss(FilePicker *q) {
       }
       sd_bus_message_unref(m);
    }
+   sd_bus_message_unref(q->pending);
    sd_bus_message_unref(q->early);
    sd_bus_close_unref(q->bus);
    free(q);
@@ -105,10 +117,11 @@ static FilePicker *pickerStart(View *v, const char *title, const char *saveAs) {
    FilePicker *q = calloc(1,sizeof *q);
    if (!q) return NULL;
    sd_bus_message *m = NULL;
+   sd_id128_t id;
    char parent[48];
    snprintf(parent,sizeof parent,"x11:%lx",p->parent);
    /* Install the response match before asking the desktop to show anything. */
-   if (sd_bus_open_user(&q->bus) < 0 ||
+   if (sd_id128_randomize(&id) < 0 || sd_bus_open_user(&q->bus) < 0 ||
        sd_bus_match_signal_async(q->bus,NULL,PORTAL,NULL,REQUEST,"Response",portalResponse,NULL,q) < 0 ||
        sd_bus_add_match_async(q->bus,NULL,"type='signal',sender='org.freedesktop.DBus',"
           "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" PORTAL "'",
@@ -117,6 +130,7 @@ static FilePicker *pickerStart(View *v, const char *title, const char *saveAs) {
                                       *saveAs ? "SaveFile" : "OpenFile") < 0 ||
        sd_bus_message_append(m,"ss",parent,title) < 0 ||
        sd_bus_message_open_container(m,'a',"{sv}") < 0 ||
+       sd_bus_message_append(m,"{sv}","handle_token","s",sd_id128_to_string(id,q->token)) < 0 ||
        sd_bus_message_append(m,"{sv}","filters","a(sa(us))",2,"MIDI SysEx (*.syx)",1,0U,"*.[sS][yY][xX]",
                              "All files",1,0U,"*") < 0 ||
        (*saveAs && sd_bus_message_append(m,"{sv}","current_name","s",saveAs) < 0)) goto fail;
@@ -127,17 +141,26 @@ static FilePicker *pickerStart(View *v, const char *title, const char *saveAs) {
         sd_bus_message_open_container(m,'v',"ay") < 0 ||
         sd_bus_message_append_array(m,'y',folder,strlen(folder)+1) < 0 ||
         sd_bus_message_close_container(m) < 0 || sd_bus_message_close_container(m) < 0)) goto fail;
-   if (sd_bus_message_close_container(m) < 0 ||
-       sd_bus_call_async(q->bus,NULL,m,portalReply,q,0) < 0) goto fail;
-   sd_bus_message_unref(m);
+   if (sd_bus_message_close_container(m) < 0) goto fail;
+   q->pending = m;
    return q;
 fail:
+   q->status = PICK_ERROR;
    sd_bus_message_unref(m);
    pickerDismiss(q);
    return NULL;
 }
 static int pickerPoll(View *v, FilePicker *q, char *path) {
    for (int i = 0; i < 16 && q->status == PICK_WAIT; ++i) {
+      /* Do not send a request until we can also address its Close,
+       * even if the host tears down the view within this same tick. */
+      if (q->pending && sd_bus_is_ready(q->bus) > 0) {
+         if (sd_bus_call_async(q->bus,NULL,q->pending,portalReply,q,0) < 0) {
+            q->status = PICK_ERROR;
+            break;
+         }
+         q->pending = sd_bus_message_unref(q->pending);
+      }
       int r = sd_bus_process(q->bus,NULL);
       if (r < 0) q->status = PICK_ERROR;
       if (r <= 0) break;
